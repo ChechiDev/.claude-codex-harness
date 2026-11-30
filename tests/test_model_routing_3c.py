@@ -61,6 +61,14 @@ def test_every_model_change_is_asked(rel: str) -> None:
     assert "Never change a model without asking the user" in _flat(rel)
 
 
+def test_the_frontmatter_model_of_the_implementer_names_the_approved_exception() -> None:
+    text = _section("lib/WORKFLOW.md", "### Parallel sessions")
+    assert (
+        "keep the model of their own frontmatter, unless the user approves Opus for "
+        'the implementer after 2 `code` gate rejections (see "Model routing")' in text
+    )
+
+
 def test_the_cycle_points_a_rejected_code_gate_to_the_rule() -> None:
     cycle = _section("agents/leader.md", "## Per-subtask cycle")
     assert 'after the 2nd rejection in a row, see "Model routing"' in cycle

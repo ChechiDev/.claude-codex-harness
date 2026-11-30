@@ -125,7 +125,9 @@ A parallel Claude session that executes a task or subtask is launched through
 every word shell-quoted. A unit at risk (`files:` matching `high_risk_paths`, or a
 spec rated `- risk: high`, declared or sealed) is only named: it never raises them. The
 worktree must already exist: the launcher never creates one. The implementer and
-claude-planner subagents keep the model of their own frontmatter.
+claude-planner subagents keep the model of their own frontmatter, unless the user
+approves Opus for the implementer after 2 `code` gate rejections (see "Model
+routing").
 
 ### Task flow and phases broken down whole
 
