@@ -50,8 +50,8 @@ Subtask spec (docs/plan/phase-01-users/1.1.1-email-value-object.md):
 `risk:` / `surfaces:` (issue #44) are read by _review_risk.py, not written to
 feature_list.json: they raise the Codex effort of the subtask's plan and code gates
 and add checklists (harness.toml [review.risk.<level>] / [review.surfaces.<name>]);
-`risk: high` also launches its session with [sessions] high_risk_model/high_risk_effort
-(session_launch.sh, issue #106). A `files:` entry matching high_risk_paths or a
+session_launch.sh names a `risk: high` or a [sessions] high_risk_paths match at launch
+(issue #106) without changing the model. A `files:` entry matching high_risk_paths or a
 surface's `paths` raises the rating whatever the spec says; the rating the gate seals
 is a floor. Without them the subtask reviews and launches exactly as before.
 

@@ -42,12 +42,13 @@
   [sessions]                             parallel Claude sessions (harness/session_launch.sh)
   model = "sonnet"                       model of a session that executes a task/subtask
   effort = "medium"                      its effort: low | medium | high | xhigh | max
-  high_risk_model = "opus"               model when the task's files: match high_risk_paths
-  high_risk_effort = "high"              effort in that case
   high_risk_paths = ["migrations/**"]    project-relative globs (* within a dir, ** across);
-                                         only * ? ** (no [..] {..}); default none. Unknown
-                                         keys fail closed, so a typo
-                                         cannot silently drop the escalation.
+                                         only * ? ** (no [..] {..}); default none. They rate
+                                         the review gates and name the risk at launch.
+                                         Unknown keys fail closed, so a typo
+                                         cannot silently drop the rating.
+                                         high_risk_model / high_risk_effort are obsolete:
+                                         accepted and ignored (the launcher warns).
 
 The gates ignore the old HARNESS_CODEX_* / HARNESS_GH / HARNESS_AUTO_PR environment
 overrides (issue #90): these values live here, where Claude cannot change them.
@@ -82,9 +83,9 @@ RE_TICKET = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 # A model alias or id (sonnet, claude-opus-5-5, opus[1m]): no spaces, no leading dash.
 RE_MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9]+\])?$")
 SESSION_EFFORTS = ("low", "medium", "high", "xhigh", "max")
-SESSION_KEYS = frozenset(
-    {"model", "effort", "high_risk_model", "high_risk_effort", "high_risk_paths"}
-)
+SESSION_KEYS = frozenset({"model", "effort", "high_risk_paths"})
+# No automatic escalation anymore: still accepted, so existing files keep loading.
+OBSOLETE_SESSION_KEYS = frozenset({"high_risk_model", "high_risk_effort"})
 # Review policy by risk and surface (issue #44).
 RISKS = ("low", "medium", "high")
 CODEX_EFFORTS = ("low", "medium", "high", "xhigh")
@@ -135,9 +136,8 @@ class Config:
     gh: str = "gh"
     session_model: str = "sonnet"
     session_effort: str = "medium"
-    session_high_risk_model: str = "opus"
-    session_high_risk_effort: str = "high"
     session_high_risk_paths: tuple[str, ...] = ()
+    session_obsolete_keys: tuple[str, ...] = ()  # present in [sessions], ignored
     review_risk: dict[str, ReviewRule] = field(default_factory=lambda: dict(DEFAULT_RISK_RULES))
     review_surfaces: dict[str, ReviewRule] = field(
         default_factory=lambda: dict(DEFAULT_SURFACE_RULES)
@@ -287,7 +287,7 @@ def _risk_glob(glob: object) -> str | None:
 
 
 def _sessions(section: dict[str, Any]) -> dict[str, Any]:
-    unknown = set(section) - SESSION_KEYS
+    unknown = set(section) - SESSION_KEYS - OBSOLETE_SESSION_KEYS
     if unknown:
         raise ConfigError(f"{CONFIG_FILE}: [sessions] unknown key(s) {sorted(unknown)}")
     raw = section.get("high_risk_paths", [])
@@ -300,9 +300,8 @@ def _sessions(section: dict[str, Any]) -> dict[str, Any]:
     return {
         "session_model": _session_model(section, "model", "sonnet"),
         "session_effort": _session_effort(section, "effort", "medium"),
-        "session_high_risk_model": _session_model(section, "high_risk_model", "opus"),
-        "session_high_risk_effort": _session_effort(section, "high_risk_effort", "high"),
         "session_high_risk_paths": tuple(p for p in paths if p is not None),
+        "session_obsolete_keys": tuple(sorted(OBSOLETE_SESSION_KEYS & set(section))),
     }
 
 
