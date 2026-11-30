@@ -5,12 +5,13 @@ gate produces and what to check before approving the next step. Install first
 (see the [README](../README.md#install)).
 
 Open Claude Code at the project root. `CLAUDE.md` makes Claude act as the
-**leader** (Opus 5.5 / high); it stops after every gate and waits for your OK.
+**leader** (sonnet / medium: pass both flags, the main session does not take them from
+`agents/leader.md`); it stops after every gate and waits for your OK.
 The plan itself is written by the `claude-planner` subagent (Opus 5.5 / xhigh)
-from the leader's brief; you never switch models by hand.
+from the leader's brief; a model only changes when you say so.
 
 ```bash
-cd /path/to/project && claude
+cd /path/to/project && claude --model sonnet --effort medium
 ```
 
 ## 0. Create a new Python project (py-init, then the harness)

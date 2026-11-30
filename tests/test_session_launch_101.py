@@ -1,9 +1,10 @@
 """Parallel-session launch (issue #101): harness.toml [sessions] + harness/session_launch.sh.
 
-The launcher resolves the model and effort of a parallel Claude session from the
-`files:` of the task/subtask it will execute: sonnet/medium by default, opus/high when
-a file matches [sessions] high_risk_paths. It prints the exact `claude` command, with
-every word shell-quoted, so nothing in a task title reaches the shell.
+A parallel Claude session runs on [sessions] `model` / `effort` (default
+sonnet/medium). A file of its task/subtask matching [sessions] high_risk_paths only
+names the risk in the output: it never raises the model or the effort (delivery 3c).
+The launcher prints the exact `claude` command, with every word shell-quoted, so
+nothing in a task title reaches the shell.
 """
 
 from __future__ import annotations
@@ -101,7 +102,7 @@ RISKY = '[sessions]\nhigh_risk_paths = ["migrations/**", "src/*/auth/*.py"]\n'
 def test_defaults_without_a_sessions_section(tmp_path: Path) -> None:
     cfg = _config.load(tmp_path)
     assert (cfg.session_model, cfg.session_effort) == ("sonnet", "medium")
-    assert (cfg.session_high_risk_model, cfg.session_high_risk_effort) == ("opus", "high")
+    assert cfg.session_obsolete_keys == ()
     assert cfg.session_high_risk_paths == ()
 
 
@@ -113,7 +114,7 @@ def test_sessions_section_is_read(tmp_path: Path) -> None:
     )
     cfg = _config.load(tmp_path)
     assert (cfg.session_model, cfg.session_effort) == ("haiku", "low")
-    assert (cfg.session_high_risk_model, cfg.session_high_risk_effort) == ("claude-opus-5-5", "max")
+    assert cfg.session_obsolete_keys == ("high_risk_effort", "high_risk_model")
     assert cfg.session_high_risk_paths == ("lib/_guard.py", "migrations/**")
 
 
@@ -122,13 +123,10 @@ def test_sessions_section_is_read(tmp_path: Path) -> None:
     [
         "sessions = 1",
         '[sessions]\neffort = "huge"',
-        '[sessions]\nhigh_risk_effort = "turbo"',
         "[sessions]\neffort = 3",
         '[sessions]\nmodel = ""',
         '[sessions]\nmodel = "opus --dangerously-skip-permissions"',
         "[sessions]\nmodel = \"opus'; rm -rf ~; '\"",
-        '[sessions]\nhigh_risk_model = "-x"',
-        "[sessions]\nhigh_risk_model = 5",
         '[sessions]\nhigh_risk_paths = "migrations/**"',
         '[sessions]\nhigh_risk_paths = [""]',
         "[sessions]\nhigh_risk_paths = [1]",
@@ -140,7 +138,7 @@ def test_sessions_section_is_read(tmp_path: Path) -> None:
         '[sessions]\nhigh_risk_paths = ["src/{a,b}/**"]',
         '[sessions]\nmodel = "sonnet\\n"',
         '[sessions]\nhigh_risk_paths = ["src/\\u001bx\\u0007/**"]',
-        # A typo must not silently drop the escalation.
+        # A typo must not silently drop the risk report.
         '[sessions]\nhigh_risk_path = ["migrations/**"]',
     ],
 )
@@ -178,54 +176,70 @@ def test_no_high_risk_match_stays_default(tmp_path: Path) -> None:
     assert (_flag(argv, "--model"), _flag(argv, "--effort")) == ("sonnet", "medium")
 
 
-def test_a_subtask_matching_high_risk_paths_escalates(tmp_path: Path) -> None:
+def _at_default_with_risk(res: subprocess.CompletedProcess[str], motive: str) -> None:
+    argv = _argv(res)
+    assert (_flag(argv, "--model"), _flag(argv, "--effort")) == ("sonnet", "medium")
+    assert f"sonnet/medium, risk high: {motive}" in res.stderr, res.stderr
+
+
+def test_a_subtask_matching_high_risk_paths_is_named_not_escalated(tmp_path: Path) -> None:
     _features(tmp_path)
     _toml(tmp_path, RISKY)
     res = _launch(tmp_path, "1.1.2")  # ./migrations/... normalizes to migrations/...
-    argv = _argv(res)
-    assert (_flag(argv, "--model"), _flag(argv, "--effort")) == ("opus", "high")
-    assert "migrations/versions/0001_users.py" in res.stderr
+    _at_default_with_risk(res, "migrations/versions/0001_users.py matches ")
 
 
 def test_single_star_does_not_cross_directories(tmp_path: Path) -> None:
     _features(tmp_path)
     _toml(tmp_path, '[sessions]\nhigh_risk_paths = ["src/*.py"]\n')
-    argv = _argv(_launch(tmp_path, "1.1.1"))
-    assert _flag(argv, "--model") == "sonnet"
+    res = _launch(tmp_path, "1.1.1")
+    assert "(default)" in res.stderr
+    assert "risk high" not in res.stderr
 
 
-def test_issue_subtask_escalates(tmp_path: Path) -> None:
+@pytest.mark.parametrize("target", ["ISS-7.1", "ISS-7", "1.1"])
+def test_issues_and_tasks_report_the_risk_of_their_subtasks(tmp_path: Path, target: str) -> None:
     _features(tmp_path)
     _toml(tmp_path, RISKY)
-    argv = _argv(_launch(tmp_path, "ISS-7.1"))
-    assert _flag(argv, "--model") == "opus"
+    res = _launch(tmp_path, target)
+    argv = _argv(res)
+    assert (_flag(argv, "--model"), _flag(argv, "--effort")) == ("sonnet", "medium")
+    assert "sonnet/medium, risk high: " in res.stderr
 
 
-def test_a_task_escalates_when_any_of_its_subtasks_matches(tmp_path: Path) -> None:
-    _features(tmp_path)
-    _toml(tmp_path, RISKY)
-    argv = _argv(_launch(tmp_path, "1.1"))
-    assert (_flag(argv, "--model"), _flag(argv, "--effort")) == ("opus", "high")
-
-
-def test_an_issue_resolves_from_its_subtasks(tmp_path: Path) -> None:
-    _features(tmp_path)
-    _toml(tmp_path, RISKY)
-    argv = _argv(_launch(tmp_path, "ISS-7"))
-    assert _flag(argv, "--model") == "opus"
-
-
-def test_custom_models_and_efforts_are_used(tmp_path: Path) -> None:
+def test_custom_model_and_effort_apply_whatever_the_risk(tmp_path: Path) -> None:
     _features(tmp_path)
     _toml(
         tmp_path,
-        '[sessions]\nmodel = "haiku"\neffort = "low"\nhigh_risk_model = "fable"\n'
-        'high_risk_effort = "xhigh"\nhigh_risk_paths = ["migrations/**"]\n',
+        '[sessions]\nmodel = "haiku"\neffort = "low"\nhigh_risk_paths = ["migrations/**"]\n',
     )
-    low = _argv(_launch(tmp_path, "1.1.1"))
-    high = _argv(_launch(tmp_path, "1.1.2"))
-    assert (_flag(low, "--model"), _flag(low, "--effort")) == ("haiku", "low")
-    assert (_flag(high, "--model"), _flag(high, "--effort")) == ("fable", "xhigh")
+    for target in ("1.1.1", "1.1.2"):
+        argv = _argv(_launch(tmp_path, target))
+        assert (_flag(argv, "--model"), _flag(argv, "--effort")) == ("haiku", "low")
+
+
+# ── obsolete keys (delivery 3c) ──────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        'high_risk_model = "opus"',
+        'high_risk_effort = "high"',
+        # Ignored, so even a value that used to be invalid does not break the project.
+        'high_risk_effort = "turbo"',
+        "high_risk_model = 5",
+    ],
+)
+def test_an_obsolete_key_is_accepted_with_a_warning(tmp_path: Path, body: str) -> None:
+    _features(tmp_path)
+    _toml(tmp_path, f'[sessions]\n{body}\nhigh_risk_paths = ["migrations/**"]\n')
+    key = body.split()[0]
+    assert _config.load(tmp_path).session_obsolete_keys == (key,)
+    res = _launch(tmp_path, "1.1.2")
+    _at_default_with_risk(res, "migrations/")
+    warn = [line for line in res.stderr.splitlines() if "[WARN]" in line]
+    assert len(warn) == 1 and key in warn[0] and "obsolete" in warn[0], res.stderr
 
 
 def test_an_id_from_the_plan_must_be_well_formed(tmp_path: Path) -> None:
@@ -412,6 +426,13 @@ def test_exec_and_hook_are_exclusive(tmp_path: Path) -> None:
 # ── docs and the leader rule ─────────────────────────────────────────────────
 
 
+def test_the_configuration_doc_marks_the_old_keys_obsolete() -> None:
+    text = (TOOLKIT / "docs/configuration.md").read_text(encoding="utf-8")
+    section = text.split("## Parallel sessions", 1)[1].split("\n## ", 1)[0]
+    assert "obsolete" in section
+    assert 'high_risk_model = "opus"' not in section
+
+
 def test_leader_and_workflow_require_the_launcher() -> None:
     for doc in ("agents/leader.md", "lib/WORKFLOW.md"):
         text = (TOOLKIT / doc).read_text(encoding="utf-8")
@@ -432,8 +453,7 @@ def test_dot_segments_in_a_glob_are_normalized(tmp_path: Path) -> None:
     _toml(tmp_path, '[sessions]\nhigh_risk_paths = ["./migrations/**"]\n')
     assert _config.load(tmp_path).session_high_risk_paths == ("migrations/**",)
     _features(tmp_path)
-    argv = _argv(_launch(tmp_path, "1.1.2"))
-    assert _flag(argv, "--model") == "opus"
+    _at_default_with_risk(_launch(tmp_path, "1.1.2"), "migrations/")
 
 
 def _with_files(root: Path, files: list[str]) -> None:
@@ -446,8 +466,7 @@ def _with_files(root: Path, files: list[str]) -> None:
 def test_dot_dot_in_declared_files_is_canonicalized(tmp_path: Path) -> None:
     _with_files(tmp_path, ["src/../migrations/0001.py"])
     _toml(tmp_path, RISKY)
-    argv = _argv(_launch(tmp_path, "1.1.1"))
-    assert _flag(argv, "--model") == "opus"
+    _at_default_with_risk(_launch(tmp_path, "1.1.1"), "migrations/0001.py matches ")
 
 
 @pytest.mark.parametrize("files", ["migrations/0001.py", [1], None, "missing"])

@@ -1,10 +1,7 @@
-"""Issue #106: the session launcher also escalates on the unit's spec `- risk: high`,
-and the spec format documents `- risk:` / `- surfaces:` (follow-up of #44).
-
-- `risk: high` in a unit's spec (declared, or sealed by its phase/task/issue gate)
-  picks high_risk_model/high_risk_effort, the same as a high_risk_paths match;
-- `low`/`medium`, or no rating, keep the default model;
-- an invalid rating fails closed (the launcher prints no command).
+"""Issue #106: the session launcher also reads the unit's spec `- risk: high`, declared
+or sealed (the sealed rating is a floor). Delivery 3c: the risk is only named in the
+output (`sonnet/medium, risk high: <why>`), never raises the model or the effort. An
+invalid rating still fails closed, and an unreadable one is reported as high with a WARN.
 """
 
 from __future__ import annotations
@@ -90,17 +87,24 @@ def _model(res: subprocess.CompletedProcess[str]) -> tuple[str, str]:
 
 
 HIGH = "- risk: high\n"
+DEFAULT = ("sonnet", "medium")
+
+
+def _risk(res: subprocess.CompletedProcess[str]) -> str:
+    """The risk the launcher names ("" when none); the session stays on the default."""
+    assert _model(res) == DEFAULT
+    _, found, why = res.stderr.partition("sonnet/medium, risk high: ")
+    assert found or "(default)" in res.stderr, res.stderr
+    return why.strip()
 
 
 # ── the spec's risk escalates the session ───────────────────────────────────
 
 
-def test_a_subtask_whose_spec_is_high_risk_escalates(tmp_path: Path) -> None:
+def test_a_subtask_whose_spec_is_high_risk_is_named_not_escalated(tmp_path: Path) -> None:
     _project(tmp_path, first=HIGH)
-    res = _launch(tmp_path, "1.1.1")
-    assert _model(res) == ("opus", "high")
-    assert "risk high" in res.stderr
-    assert f"{SPEC_DIR}/1.1.1-a.md" in res.stderr
+    why = _risk(_launch(tmp_path, "1.1.1"))
+    assert why == f"{SPEC_DIR}/1.1.1-a.md declares risk high"
 
 
 @pytest.mark.parametrize(
@@ -108,61 +112,59 @@ def test_a_subtask_whose_spec_is_high_risk_escalates(tmp_path: Path) -> None:
 )
 def test_a_spec_not_rated_high_keeps_the_default(tmp_path: Path, rating: str) -> None:
     _project(tmp_path, first=rating)
-    res = _launch(tmp_path, "1.1.1")
-    assert _model(res) == ("sonnet", "medium")
-    assert "(default)" in res.stderr
+    assert _risk(_launch(tmp_path, "1.1.1")) == ""
 
 
-def test_a_task_escalates_when_any_subtask_spec_is_high_risk(tmp_path: Path) -> None:
+def test_a_task_is_high_risk_when_any_subtask_spec_is(tmp_path: Path) -> None:
     _project(tmp_path, second=HIGH)
-    assert _model(_launch(tmp_path, "1.1")) == ("opus", "high")
-    assert _model(_launch(tmp_path, "1.1.1")) == ("sonnet", "medium")
+    assert "risk high" in _risk(_launch(tmp_path, "1.1"))
+    assert _risk(_launch(tmp_path, "1.1.1")) == ""
 
 
-def test_an_issue_and_its_subtask_escalate_on_the_spec_risk(tmp_path: Path) -> None:
+def test_an_issue_and_its_subtask_report_the_spec_risk(tmp_path: Path) -> None:
     _project(tmp_path, issue=HIGH)
-    assert _model(_launch(tmp_path, "ISS-7.1")) == ("opus", "high")
-    assert _model(_launch(tmp_path, "ISS-7")) == ("opus", "high")
-    assert _model(_launch(tmp_path, "1.1")) == ("sonnet", "medium")
+    assert _risk(_launch(tmp_path, "ISS-7.1"))
+    assert _risk(_launch(tmp_path, "ISS-7"))
+    assert _risk(_launch(tmp_path, "1.1")) == ""
 
 
-def test_the_spec_risk_uses_the_configured_high_risk_model(tmp_path: Path) -> None:
+def test_obsolete_keys_never_pick_the_model_of_a_high_risk_spec(tmp_path: Path) -> None:
     _project(tmp_path, first=HIGH)
     toml = '[sessions]\nhigh_risk_model = "fable"\nhigh_risk_effort = "xhigh"\n'
     (tmp_path / "harness.toml").write_text(toml, encoding="utf-8")
-    assert _model(_launch(tmp_path, "1.1.1")) == ("fable", "xhigh")
+    res = _launch(tmp_path, "1.1.1")
+    assert _risk(res)
+    assert "fable" not in res.stdout
+    assert "high_risk_model is obsolete" in res.stderr
+    assert "high_risk_effort is obsolete" in res.stderr
 
 
 def test_a_risk_line_after_the_first_section_is_not_a_rating(tmp_path: Path) -> None:
     _project(tmp_path, tail="\n## Description\n- risk: high\n")
-    assert _model(_launch(tmp_path, "1.1.1")) == ("sonnet", "medium")
+    assert _risk(_launch(tmp_path, "1.1.1")) == ""
 
 
 def test_the_case_of_the_key_does_not_hide_the_rating(tmp_path: Path) -> None:
     _project(tmp_path, first="- Risk: high\n")
-    assert _model(_launch(tmp_path, "1.1.1")) == ("opus", "high")
+    assert _risk(_launch(tmp_path, "1.1.1"))
 
 
-def test_a_high_risk_paths_match_still_escalates_and_is_named(tmp_path: Path) -> None:
+def test_a_high_risk_paths_match_is_the_named_motive(tmp_path: Path) -> None:
     _project(tmp_path, first=HIGH)
     toml = '[sessions]\nhigh_risk_paths = ["src/app/**"]\n'
     (tmp_path / "harness.toml").write_text(toml, encoding="utf-8")
-    res = _launch(tmp_path, "1.1.1")
-    assert _model(res) == ("opus", "high")
-    assert "src/app/m.py matches src/app/**" in res.stderr
+    assert _risk(_launch(tmp_path, "1.1.1")) == "src/app/m.py matches src/app/**"
 
 
 def test_the_sealed_rating_is_a_floor(tmp_path: Path) -> None:
     # The task gate sealed `risk: high`; the spec lowered it afterwards (make check
-    # fails until the gate re-seals): the session still gets the high-risk model.
+    # fails until the gate re-seals): the session is still reported as high risk.
     _project(tmp_path, first="- risk: low\n")
     spec = f"{SPEC_DIR}/1.1.1-a.md"
     seal = tmp_path / "progress" / "plan_task_1.1.sha256"
     seal.parent.mkdir()
     seal.write_text(f"{'0' * 64}  {spec}\nhigh;-  rating:{spec}\n", encoding="utf-8")
-    res = _launch(tmp_path, "1.1.1")
-    assert _model(res) == ("opus", "high")
-    assert "sealed" in res.stderr
+    assert "sealed" in _risk(_launch(tmp_path, "1.1.1"))
 
 
 @pytest.mark.parametrize(
@@ -192,7 +194,7 @@ def test_an_unreadable_sealed_rating_fails_closed(tmp_path: Path) -> None:
 def test_a_missing_spec_file_keeps_the_default(tmp_path: Path) -> None:
     _project(tmp_path, first=HIGH)
     (tmp_path / SPEC_DIR / "1.1.2-b.md").unlink()
-    assert _model(_launch(tmp_path, "1.1.2")) == ("sonnet", "medium")
+    assert _risk(_launch(tmp_path, "1.1.2")) == ""
 
 
 # ── the spec format documents the fields ────────────────────────────────────
@@ -211,7 +213,8 @@ def test_the_spec_format_documents_risk_and_surfaces(rel: str) -> None:
     assert "- risk: " in text and "low | medium | high" in text
     assert "- surfaces: " in text
     assert "[review.surfaces." in text
-    assert "high_risk_model" in text
+    assert "high_risk_paths" in text
+    assert "high_risk_model" not in text
 
 
 def test_both_plan_templates_document_the_fields_identically() -> None:
@@ -226,7 +229,7 @@ def test_both_plan_templates_document_the_fields_identically() -> None:
     assert py and py == section("templates-c/docs/plan/PLAN.md")
 
 
-def test_the_leader_rates_specs_and_launches_on_the_spec_risk() -> None:
+def test_the_leader_rates_specs_and_names_the_launcher_risk() -> None:
     text = _read("agents/leader.md")
     assert "- risk:" in text and "- surfaces:" in text
     assert "`risk: high`" in text
@@ -254,21 +257,19 @@ def _rate(plan: Plan, rel: str, old: str, new: str) -> None:
     assert plan.run_py("sync_plan.py").returncode == 0
 
 
-def test_a_rating_written_by_the_plan_pipeline_escalates_and_its_seal_is_a_floor(
+def test_a_rating_written_by_the_plan_pipeline_is_reported_and_its_seal_is_a_floor(
     plan: Plan,
 ) -> None:
     spec = "docs/plan/phase-01-p01/1.1.1-s.md"
     plan.phase("01", "1.1").sub("1.1.1").sub("1.1.2").approve_roadmap().sync()
     _rate(plan, spec, "- layer: domain\n", "- layer: domain\n- risk: high\n")
-    assert _model(_launch(plan.root, "1.1.1")) == ("opus", "high")
-    assert _model(_launch(plan.root, "1.1.2")) == ("sonnet", "medium")
+    assert _risk(_launch(plan.root, "1.1.1"))
+    assert _risk(_launch(plan.root, "1.1.2")) == ""
     plan.approve_phase("01")
     res = plan.run_py("_guard.py", "seal", "phase", "01")
     assert res.returncode == 0, res.stdout + res.stderr
     _rate(plan, spec, "- risk: high\n", "- risk: low\n")  # lowered after the seal
-    res = _launch(plan.root, "1.1")
-    assert _model(res) == ("opus", "high")
-    assert "sealed" in res.stderr
+    assert "sealed" in _risk(_launch(plan.root, "1.1"))
 
 
 # ── every rating is checked before any escalation (Codex R1) ────────────────
@@ -303,7 +304,7 @@ def test_a_surface_added_in_harness_toml_is_known(tmp_path: Path) -> None:
     _project(tmp_path, first="- surfaces: payments\n")
     toml = '[review.surfaces.payments]\nchecklists = ["security"]\n'
     (tmp_path / "harness.toml").write_text(toml, encoding="utf-8")
-    assert _model(_launch(tmp_path, "1.1.1")) == ("sonnet", "medium")
+    assert _risk(_launch(tmp_path, "1.1.1")) == ""
 
 
 def test_an_unknown_sealed_surface_fails_closed(tmp_path: Path) -> None:
@@ -317,7 +318,7 @@ def test_an_unknown_sealed_surface_fails_closed(tmp_path: Path) -> None:
 
 # ── a rating that cannot be read launches as high risk (Codex final) ───────
 # Plans older than docs/plan (#105) may lack `spec` or the owner: the session is
-# still launched, never with the low model, and a WARN names the missing key.
+# still launched, reported as high risk, and a WARN names the missing key.
 
 
 def _edit_plan(root: Path, edit: Any) -> None:
@@ -327,14 +328,14 @@ def _edit_plan(root: Path, edit: Any) -> None:
     path.write_text(json.dumps(data), encoding="utf-8")
 
 
-def _escalated_with_warning(res: subprocess.CompletedProcess[str], key: str) -> None:
-    assert _model(res) == ("opus", "high")
+def _high_with_warning(res: subprocess.CompletedProcess[str], key: str) -> None:
+    assert "unreadable rating" in _risk(res)
     warn = [line for line in res.stderr.splitlines() if "[WARN]" in line]
     assert warn and all(key in line and "1.1.1" in line for line in warn), res.stderr
 
 
 @pytest.mark.parametrize("value", [None, "", 7])
-def test_a_subtask_without_a_spec_path_launches_as_high_risk(tmp_path: Path, value: object) -> None:
+def test_a_subtask_without_a_spec_path_is_reported_high_risk(tmp_path: Path, value: object) -> None:
     _project(tmp_path)
 
     def edit(data: dict[str, Any]) -> None:
@@ -346,12 +347,12 @@ def test_a_subtask_without_a_spec_path_launches_as_high_risk(tmp_path: Path, val
 
     _edit_plan(tmp_path, edit)
     for target in ("1.1.1", "1.1"):
-        _escalated_with_warning(_launch(tmp_path, target), "`spec`")
-    assert _model(_launch(tmp_path, "1.1.2")) == ("sonnet", "medium")
+        _high_with_warning(_launch(tmp_path, target), "`spec`")
+    assert _risk(_launch(tmp_path, "1.1.2")) == ""
 
 
 @pytest.mark.parametrize("value", [None, ""])
-def test_a_task_without_its_phase_launches_as_high_risk(tmp_path: Path, value: object) -> None:
+def test_a_task_without_its_phase_is_reported_high_risk(tmp_path: Path, value: object) -> None:
     _project(tmp_path)
 
     def edit(data: dict[str, Any]) -> None:
@@ -362,11 +363,11 @@ def test_a_task_without_its_phase_launches_as_high_risk(tmp_path: Path, value: o
             task["phase"] = value
 
     _edit_plan(tmp_path, edit)
-    _escalated_with_warning(_launch(tmp_path, "1.1.1"), "`phase`")
+    _high_with_warning(_launch(tmp_path, "1.1.1"), "`phase`")
 
 
 def test_a_complete_record_prints_no_warning(tmp_path: Path) -> None:
     _project(tmp_path)
     res = _launch(tmp_path, "1.1")
-    assert _model(res) == ("sonnet", "medium")
+    assert _risk(res) == ""
     assert "[WARN]" not in res.stderr

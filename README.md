@@ -36,7 +36,7 @@ task-by-task breakdown and the close gates: [task flow](docs/design/task-flow.md
 
 | Role | Runs on | Does |
 |------|---------|------|
-| `leader` (`agents/leader.md`) | Claude, `opus` | talks to you, runs every gate, never writes the plan or code |
+| `leader` (`agents/leader.md`) | Claude, `sonnet` | talks to you, runs every gate, never writes the plan or code |
 | `claude-planner` (`agents/claude-planner.md`) | Claude, `opus` | writes `PLAN.md`, phases, task kickoffs and subtask specs |
 | `implementer` (`agents/implementer.md`) | Claude, `sonnet` | TDD on one subtask until `make verify` is green |
 | `codex-planner` (`codex/codex-planner.md`) | Codex, `gpt-6-astra` / `high` | roadmap, phase, task, task-close and phase-close gates |
@@ -166,7 +166,7 @@ Open Claude Code at the project root. It acts as the **leader** and stops after
 every gate for your OK:
 
 ```bash
-cd /path/to/project && claude
+cd /path/to/project && claude --model sonnet --effort medium
 ```
 
 1. **Plan:** describe what to build, e.g. `Let's plan a library with a single

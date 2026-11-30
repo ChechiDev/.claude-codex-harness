@@ -110,8 +110,8 @@ Immutable value object that validates and normalizes an email address…
 - `risk:` (optional) ∈ `low | medium | high` and `surfaces:` (optional) the
   `harness.toml` `[review.surfaces.<name>]` names it touches (built in:
   `security`, `data`, `migrations`), or `none`. They raise the Codex effort and
-  add checklists to its plan and code gates; `risk: high` also launches its
-  parallel session with `[sessions]` `high_risk_model` / `high_risk_effort`.
+  add checklists to its plan and code gates; the parallel-session launcher names a
+  `risk: high` unit but never changes its model.
   A `files:` entry matching `high_risk_paths` or a surface's `paths` raises the
   rating whatever the spec says, and lowering a sealed rating fails `make check`.
 - `## Context` (real paths the implementer must read), `## Out of scope` and

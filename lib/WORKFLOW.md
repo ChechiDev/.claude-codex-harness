@@ -97,15 +97,19 @@ authorized (the single `in_progress` leaf's cycle, a close/PR retry, a review ga
 
 ### Model routing
 
-Every actor has a fixed model, set in its own file; nothing is switched by hand.
-The main session is the leader: start it with `claude --model opus` (the
-leader's frontmatter does not set the main session's model). claude-planner
+Every actor has a default model, set in its own file. Never change a model without
+asking the user first.
+The main session is the leader: start it with
+`claude --model sonnet --effort medium` (the leader's frontmatter sets neither for the
+main session: without the flags it takes your own defaults). claude-planner
 runs on Opus 5.5 / xhigh (Fable 5.2 needs usage credits on Pro; switch its
-frontmatter `model:` if you have them).
+frontmatter `model:` if you have them). The implementer runs on sonnet / medium, also
+on `risk: high`; after 2 `code` gate rejections in a row the leader asks whether a new
+implementer runs on Opus 5.5 / high.
 
 | Actor | Model / effort |
 |-------|----------------|
-| leader (main session) | Opus 5.5 / high |
+| leader (main session) | sonnet / medium |
 | claude-planner (`.claude/agents/claude-planner.md`) | Opus 5.5 / xhigh |
 | implementer (`.claude/agents/implementer.md`) | sonnet / medium |
 | codex-planner (`codex-planner.md`: `stack`, `roadmap`, `phase`, `task`, `task-close`, `phase-close`, `releases` gates) | gpt-6-astra / high |
@@ -116,10 +120,10 @@ frontmatter `model:` if you have them).
 
 A parallel Claude session that executes a task or subtask is launched through
 `harness/session_launch.sh <id> --worktree <path>`, never with a hand-written
-`claude` command. It picks the model and effort from `harness.toml [sessions]`
-(sonnet / medium by default; opus / high when the unit's `files:` match
-`high_risk_paths` or one of its specs is rated `- risk: high`, declared or sealed)
-and prints the command with every word shell-quoted. The
+`claude` command. It takes the model and effort from `harness.toml [sessions]`
+(sonnet / medium by default), always passes both flags, and prints the command with
+every word shell-quoted. A unit at risk (`files:` matching `high_risk_paths`, or a
+spec rated `- risk: high`, declared or sealed) is only named: it never raises them. The
 worktree must already exist: the launcher never creates one. The implementer and
 claude-planner subagents keep the model of their own frontmatter.
 

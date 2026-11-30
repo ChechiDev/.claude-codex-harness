@@ -2,18 +2,19 @@
 """Launch command of a parallel Claude session (issue #101).
 
 The model and effort of a session that executes a task or subtask come from
-harness.toml [sessions]: `model`/`effort` (default sonnet/medium), escalated to
-`high_risk_model`/`high_risk_effort` (default opus/high) when any `files:` of the
-unit matches a `high_risk_paths` glob, or when any of its specs is rated `- risk: high`
-(issue #106): declared in the spec, or sealed by its phase/task/issue gate (a floor, as
-in _review_risk.py). For a task (N.M) or an issue (ISS-n) the files and specs are those
-of all its subtasks. An invalid rating or an unknown surface fails closed, like the
-review gates; every rating is checked before any escalation.
+harness.toml [sessions]: `model`/`effort` (default sonnet/medium), always passed as
+`--model` and `--effort`. Risk never raises them (a stronger model is the user's call):
+the unit is named as high risk when any of its `files:` matches a `high_risk_paths`
+glob, or when any of its specs is rated `- risk: high` (issue #106): declared in the
+spec, or sealed by its phase/task/issue gate (a floor, as in _review_risk.py). For a
+task (N.M) or an issue (ISS-n) the files and specs are those of all its subtasks. An
+invalid rating or an unknown surface fails closed, like the review gates; every rating
+is checked before the risk is named.
 The plan, specs and seals are read in the cwd (the checkout where `make plan` runs),
 never in --worktree, the same as the files: of #101.
 A leaf whose rating cannot be read (feature_list.json without its `spec` or its owner
-`phase`/issue `id`, as in plans older than docs/plan) launches as high risk with a WARN
-that names the missing key: never refused, never downgraded.
+`phase`/issue `id`, as in plans older than docs/plan) is reported as high risk with a
+WARN that names the missing key: never refused, never reported as lower.
 
 Usage: python3 _session_launch.py <id> [--worktree PATH] [--prompt TEXT] [--exec | --hook PROG]
   <id>        subtask (N.M.K, ISS-n.k), task (N.M) or issue (ISS-n)
@@ -25,13 +26,14 @@ Usage: python3 _session_launch.py <id> [--worktree PATH] [--prompt TEXT] [--exec
               terminal/pane hook that opens the session somewhere else)
 
 Without --exec/--hook it prints the command on stdout, every word shell-quoted, so
-a task title or a prompt never reaches the shell as code. The reason for the
-model goes to stderr. An invalid harness.toml or an unknown id fails closed.
+a task title or a prompt never reaches the shell as code. The model, effort and risk
+go to stderr. An invalid harness.toml or an unknown id fails closed.
 """
 
 from __future__ import annotations
 
 import argparse
+import itertools
 import os
 import posixpath
 import re
@@ -65,7 +67,7 @@ class Unit:
 class Choice:
     model: str
     effort: str
-    why: str | None  # what escalated, if anything
+    risk: str | None  # why the unit is high risk, if it is
     warnings: tuple[str, ...] = ()
 
 
@@ -94,7 +96,7 @@ def _glob_regex(glob: str) -> re.Pattern[str]:
 
 def _normalize(rel: str) -> str:
     """The project-relative path, `.`/`..` resolved lexically. Raises ValueError when it
-    leaves the project: a path the globs cannot see must not dodge the escalation."""
+    leaves the project: a path the globs cannot see must not dodge the risk rating."""
     if any(unicodedata.category(c).startswith("C") for c in rel):
         raise ValueError(f"files: {_one_line(rel)!r} has control characters")
     path = posixpath.normpath(rel)
@@ -111,23 +113,23 @@ def matches(path: str, glob: str) -> bool:
 
 
 def resolve(unit: Unit, cfg: _config.Config, root: Path | None = None) -> Choice:
-    """The session's model and effort. Every rating of the unit is checked first, so a
-    path match or a high spec never hides an invalid one. Raises ValueError on a rating
-    that cannot be trusted (the launcher fails closed)."""
+    """The session's model and effort, and why the unit is high risk. Every rating of
+    the unit is checked first, so a path match or a high spec never hides an invalid
+    one. Raises ValueError on a rating that cannot be trusted (the launcher fails
+    closed)."""
     high_specs = _high_risk_specs(unit, cfg, Path.cwd() if root is None else root)
-    high = (cfg.session_high_risk_model, cfg.session_high_risk_effort)
     # A rating that cannot be read (feature_list.json without `spec` or the owner, as
-    # in plans older than docs/plan) is treated as high: launched, never downgraded.
-    warnings = tuple(f"{gap}: launched as high risk" for gap in unit.gaps)
-    for path in unit.files:
-        for glob in cfg.session_high_risk_paths:
-            if matches(path, glob):
-                return Choice(*high, f"{path} matches {glob}", warnings)
-    if high_specs:
-        return Choice(*high, high_specs[0], warnings)
-    if unit.gaps:
-        return Choice(*high, f"unreadable rating: {unit.gaps[0]}", warnings)
-    return Choice(cfg.session_model, cfg.session_effort, None)
+    # in plans older than docs/plan) is reported as high: launched, never lower.
+    warnings = tuple(f"{gap}: rated as high risk" for gap in unit.gaps)
+    matched = (
+        f"{path} matches {glob}"
+        for path in unit.files
+        for glob in cfg.session_high_risk_paths
+        if matches(path, glob)
+    )
+    unreadable = (f"unreadable rating: {gap}" for gap in unit.gaps)
+    risk = next(itertools.chain(matched, high_specs, unreadable), None)
+    return Choice(cfg.session_model, cfg.session_effort, risk, warnings)
 
 
 def _high_risk_specs(unit: Unit, cfg: _config.Config, root: Path) -> list[str]:
@@ -283,6 +285,21 @@ def _fail(message: str) -> int:
     return 1
 
 
+def _report(target: Unit, choice: Choice, obsolete: tuple[str, ...]) -> None:
+    """What the session runs on, on stderr: stdout only carries the command."""
+    for key in obsolete:
+        say(
+            "WARN",
+            f"{_config.CONFIG_FILE}: [sessions] {key} is obsolete and ignored (risk no "
+            "longer raises the model or effort): the human can remove it",
+            sys.stderr,
+        )
+    for warning in choice.warnings:
+        say("WARN", warning, sys.stderr)
+    risk = " (default)" if choice.risk is None else f", risk high: {choice.risk}"
+    say("OK", f"{target.kind} {target.id}: {choice.model}/{choice.effort}{risk}", sys.stderr)
+
+
 def main(args: list[str]) -> int:
     opts = _parser().parse_args(args)
     if not _harness.FEATURES_FILE.exists():
@@ -301,10 +318,7 @@ def main(args: list[str]) -> int:
     prompt = default_prompt(target) if opts.prompt is None else opts.prompt
     if not prompt.strip() or prompt.lstrip().startswith("-"):
         return _fail("the prompt must be non-empty and must not start with '-'")
-    why = choice.why or "default"
-    for warning in choice.warnings:
-        say("WARN", warning, sys.stderr)
-    say("OK", f"{target.kind} {target.id}: {choice.model}/{choice.effort} ({why})", sys.stderr)
+    _report(target, choice, cfg.session_obsolete_keys)
     words = argv(choice, prompt)
     line = command_line(words, worktree)
     if opts.exec_:
