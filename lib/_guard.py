@@ -172,6 +172,12 @@ MSG_SEAL = (
     "human in manual mode), never by Claude. The changelog activation (install.sh "
     "--changelog) and `_changelog.py consolidate --apply` are the human's too."
 )
+MSG_DELEGATED = (
+    "BLOCKED: '{cmd}' runs work in another terminal, pane or agent session, where neither "
+    "this guard nor the project's hooks see it. Claude never drives a multiplexer or pane "
+    "manager (herdr, tmux, screen, zellij, …) nor starts an agent CLI (claude, codex) from "
+    "Bash: the harness's own launchers (harness/session_launch.sh, the Codex gates) do it."
+)
 MSG_ATTRIBUTION = (
     "BLOCKED: the commit/PR contains agent attribution (Co-Authored-By / 'Generated with' / "
     "mention of Claude/Codex). Present it as the human author's work, with no attribution."
@@ -304,6 +310,11 @@ AGENT_WRITE_SCOPES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
 
 class Blocked(Exception):
     """A guard decision to block, carrying the message Claude reads."""
+
+
+class Refused(Blocked):
+    """A block that holds even inside a project script read leniently for its commits:
+    a sealing call or delegated execution (BashAnalyzer.lenient never skips it)."""
 
 
 @cache
@@ -722,10 +733,51 @@ UV_RUN_FLAGS = frozenset(
 OPAQUE_FLAGS = frozenset({"-S", "--split-string"})  # env: the value is the command line
 SEALER_NAMES = (
     r"(_legacy|_guard|_verdict|_oracle|_contract|_gate_run|legacy_inventory|review_with_codex"
-    r"|_changelog|_releases|install\.sh)\b"
+    r"|_resume|_changelog|_releases|install\.sh)\b"
 )
 RE_SEALER_NAME = re.compile(r"(^|[\s/'\"=])" + SEALER_NAMES)
 RE_SEALER_ANYWHERE = re.compile(SEALER_NAMES)
+# A sealer in code: imported as a module (`import sys, _guard`, `from _verdict import`,
+# `import_module("_legacy")`), or its script named (`'harness/_legacy.py'`). A lookalike
+# module of the project (`app._contract`) or a data file (`legacy_inventory.json`) is not.
+SEALER_STEMS = SEALER_NAMES.replace(r"|install\.sh)", r"|install)")
+RE_SEALER_IMPORT = re.compile(
+    r"\b(?:import|from)\s+(?:[\w.]+\s*,\s*)*(?:lib\.|harness\.)?" + SEALER_STEMS
+    + r"|(?:import_module|__import__)\(\s*['\"](?:lib\.|harness\.)?" + SEALER_STEMS
+)  # fmt: skip
+RE_SEALER_SCRIPT = re.compile(r"(?<![\w.-])" + SEALER_STEMS.removesuffix(r"\b") + r"\.(py|sh)\b")
+RE_SEALER_MODULE_ARG = re.compile(r"(?:^|\s)-\w*m\s*(?:lib\.|harness\.)?" + SEALER_STEMS)
+# Code that runs something else: a sealer script or a delegator it names only counts
+# next to one of these (reading `harness/_guard.py` or printing "tmux" does not).
+RE_EXEC = re.compile(
+    r"\b(?:runpy|exec\w*|compile|subprocess|system|popen|Popen|spawn\w*|pty|child_process"
+    r"|eval|IPC|qx)\b|`"
+)
+
+# Delegated execution: programs that run work in another terminal, pane or agent
+# session, out of this guard's sight (an agent CLI may also skip the project's hooks).
+# Blocked for Claude, fail closed. The harness's own launchers (session_launch.sh, the
+# Codex gates) are toolkit scripts the guard does not follow, so they keep working.
+DELEGATORS = frozenset(
+    {"herdr", "tmux", "screen", "zellij", "byobu", "dtach", "abduco", "kitty", "wezterm",
+     "claude", "codex"}
+)  # fmt: skip
+DELEGATOR_INFO = (["--version"], ["--help"])  # the only calls allowed: they print and exit
+RE_DELEGATOR = re.compile(r"(?<![\w.-])(" + "|".join(sorted(DELEGATORS)) + r")(?![\w.-])")
+# Programs that run a command given in their arguments, which the guard does not parse:
+# one that names a delegator or a sealer is blocked (fail closed on a mention).
+RUNNERS = frozenset(
+    {"watch", "parallel", "ssh", "su", "runuser", "doas", "pkexec", "chroot", "unshare",
+     "nsenter", "firejail", "bwrap", "strace", "ltrace", "valgrind", "gdb", "busybox", "at",
+     "batch", "systemd-run", "xvfb-run", "dbus-run-session", "chrt", "taskset", "numactl",
+     "prlimit", "faketime", "proxychains", "proxychains4", "torsocks", "unbuffer", "rlwrap",
+     "expect", "entr", "catchsegv", "cgexec", "sg", "sshpass", "coverage", "xterm",
+     "gnome-terminal", "konsole", "alacritty", "foot", "tilix", "terminator", "urxvt",
+     "x-terminal-emulator"}
+)  # fmt: skip
+# python -m modules that run another script or module named in their arguments.
+PY_RUNNER_MODULES = frozenset({"runpy", "pdb", "trace", "cProfile", "profile", "coverage"})
+SCRIPT_READ_LIMIT = 4 * 1024 * 1024  # a Python file larger than this is not read
 
 
 def _skip_flags(
@@ -1004,10 +1056,14 @@ SEAL_WITH_FLAG: dict[str, tuple[str, str]] = {
 SEAL_ANYWHERE = frozenset({"_changelog.py"})
 
 
-def _seals(script: str, tail: list[str]) -> bool:
-    """`script tail…` is a sealing call of a SEALERS script."""
+def _seals(script: str, tail: list[str], unknown: frozenset[str] = frozenset()) -> bool:
+    """`script tail…` is a sealing call of a SEALERS script. A word of `unknown` (a
+    substitution, an operand xargs or find supplies) where the sealing subcommand or
+    flag may stand counts as one: fail closed."""
     sub, flag = SEAL_WITH_FLAG.get(script, ("\0", ""))
     anywhere = script in SEAL_ANYWHERE
+    if unknown.intersection(tail if anywhere or flag else tail[:1]):
+        return True
     if flag and flag in tail and (not sub or (sub in tail if anywhere else tail[:1] == [sub])):
         return True
     if anywhere:
@@ -1072,24 +1128,53 @@ def _python_module(args: list[str]) -> tuple[str | None, list[str], bool]:
     return None, [], False
 
 
-def _is_seal(name: str, args: list[str]) -> bool:
+def _runs_sealer(text: str, command: bool) -> bool:
+    """`text` (a command line, else code) loads or runs a harness sealer."""
+    if RE_SEALER_IMPORT.search(text):
+        return True
+    if command and RE_SEALER_MODULE_ARG.search(text):
+        return True
+    return bool(RE_SEALER_SCRIPT.search(text)) and (command or bool(RE_EXEC.search(text)))
+
+
+def _runs_delegator(text: str, command: bool) -> str | None:
+    """The delegator `text` (a command line, else code) runs, if any."""
+    found = RE_DELEGATOR.search(text)
+    if found is None or not (command or RE_EXEC.search(text)):
+        return None
+    return found.group(1)
+
+
+def _sealer_names(word: str) -> list[str]:
+    """The SEALERS scripts a word runs: its basename, or each one its glob matches
+    (`_change?og.py`, `review_with_codex*.sh`)."""
+    base = os.path.basename(word)
+    if base in SEALERS:
+        return [base]
+    if re.search(r"[*?\[]", base):
+        return [name for name in SEALERS if fnmatch.fnmatchcase(name, base)]
+    return []
+
+
+def _is_seal(name: str, args: list[str], unknown: frozenset[str] = frozenset()) -> bool:
     """A sealing command, run directly, through a shell/python or as `python -m`: `seal` of
     review_with_codex.sh or _guard.py, and `create|review|seal` of the legacy
-    inventory (legacy_inventory.sh / _legacy.py; `verify` stays allowed)."""
-    if name in SEALERS:
-        return _seals(name, args)
+    inventory (legacy_inventory.sh / _legacy.py; `verify` stays allowed). `unknown`:
+    words whose value the guard cannot know (see _seals)."""
+    if scripts := _sealer_names(name):
+        return any(_seals(script, args, unknown) for script in scripts)
     if name.startswith("python") and INTERPRETERS.match(name):
         module, tail, unsure = _python_module(args)  # python -IBm_legacy seal
         if unsure and RE_SEALER_ANYWHERE.search(" ".join(args)):  # also -m_legacy
             return True  # fail-closed: an unknown python flag may hide the module form
         script = f"{module.rpartition('.')[2]}.py" if module is not None else ""
         if script in SEALERS:  # also a dotted name: python -m lib._verdict
-            return _seals(script, tail)
+            return _seals(script, tail, unknown)
     if name in SHELLS or INTERPRETERS.match(name):
         return any(
-            _seals(os.path.basename(a), args[i + 1 :])
+            _seals(script, args[i + 1 :], unknown)
             for i, a in enumerate(args)
-            if os.path.basename(a) in SEALERS
+            for script in _sealer_names(a)
         )
     return False
 
@@ -1333,6 +1418,7 @@ class BashAnalyzer:
         self._stdin: list[str] = []  # here-doc / here-string bodies of the current command
         self._stdin_expands: list[bool] = []  # per body: Bash expands `$…` in it
         self._stdin_code: str | None = None  # the stdin code _python_code returned
+        self._in_files: list[str] = []  # the current command's `<` input files, as spelled
         # I8: git config set earlier on this line (key -> value; None: unknown value)
         self._git_config: dict[str, str | None] = {}
         # I8: a script read for its commits keeps going past a blocked write
@@ -1362,6 +1448,8 @@ class BashAnalyzer:
         """Run one analysis step; a lenient analyser skips a step's write block."""
         try:
             call()
+        except Refused:
+            raise  # a sealing call or delegated execution: never skipped
         except Blocked:
             if not self.lenient:
                 raise
@@ -1445,6 +1533,7 @@ class BashAnalyzer:
         self._dynamic = dynamic | {t for t, d in targets if d}
         self._stdin = simple.stdin
         self._stdin_expands = simple.stdin_expands
+        self._in_files = [word.raw for word in simple.in_targets]
         for body, expands in zip(simple.stdin, simple.stdin_expands, strict=True):
             for inner in _shell.substitutions(body) if expands else ():
                 self._nested(inner, depth, everything=True)  # Bash runs them first
@@ -1458,7 +1547,7 @@ class BashAnalyzer:
                     for w in words[: len(words) - len(stripped)]
                 )
                 if unsure and RE_SEALER_NAME.search(" ".join(words)):
-                    raise Blocked(MSG_SEAL)  # fail-closed: an unknown wrapper flag may hide it
+                    raise Refused(MSG_SEAL)  # fail-closed: an unknown wrapper flag may hide it
                 if stripped:
                     self._command(stripped, depth)
         finally:
@@ -1534,6 +1623,8 @@ class BashAnalyzer:
             "xargs": self._xargs,
             "dd": self._dd,
         }.get(name)
+        self._delegation(name, words)
+        self._indirect_seal(name, args, frozenset(a for a in args if a in self._dynamic))
         self.found.mentions_protected |= any(self._is_protected(a) for a in args)
         body = _shell_body(args) if name in SHELLS else None
         self._scripts(name, words, body, depth)
@@ -1547,8 +1638,6 @@ class BashAnalyzer:
             self.run(" ".join(args), depth + 1)
         elif name in ("patch",):
             raise Blocked(MSG_SHELL_OPAQUE.format(cmd=name))
-        elif _is_seal(name, args):
-            raise Blocked(MSG_SEAL)
         elif name in DECLARERS or name in ("unset", "read", "printf", "for", "select"):
             self._variables(name, args)
             self._file_verbs(name, args)
@@ -1556,6 +1645,72 @@ class BashAnalyzer:
             self.frame.tainted = True
         else:
             self._file_verbs(name, args)
+
+    def _delegation(self, name: str, words: list[str]) -> None:
+        """Delegated execution (MSG_DELEGATED): a delegator run directly, as a command
+        whose name is a substitution, through a runner, or from an interpreter's code."""
+        args = words[1:]
+        if name in DELEGATORS and args not in DELEGATOR_INFO:
+            raise Refused(MSG_DELEGATED.format(cmd=name))
+        if words[0] in self._dynamic and RE_DELEGATOR.search(words[0]):
+            raise Refused(MSG_DELEGATED.format(cmd=words[0]))
+        runs = self._runs_text(name, args)
+        if runs is not None and (found := _runs_delegator(*runs)):
+            raise Refused(MSG_DELEGATED.format(cmd=f"{name} … {found}"))
+
+    def _runs_text(self, name: str, args: list[str]) -> tuple[str, bool] | None:
+        """(text, is a command line) of what a runner, a python -m runner module or an
+        interpreter's inline code runs: the guard judges it by what it names, fail
+        closed. None for anything else, such as a Python script file (_python_file)
+        or `python -m` of an ordinary module."""
+        if name in RUNNERS:
+            return " ".join(args), True
+        if not INTERPRETERS.match(name):
+            return None
+        if name.startswith("python"):
+            if _python_script(args) is not None:
+                return None
+            module, tail, _ = _python_module(args)
+            if module is not None:
+                return (" ".join(tail), True) if module in PY_RUNNER_MODULES else None
+        return "\n".join([" ".join(args), *self._stdin]), False
+
+    def _indirect_seal(self, name: str, args: list[str], unknown: frozenset[str]) -> None:
+        """A sealing call (MSG_SEAL), also through a glob, a substitution, an operand that
+        xargs/find supply, a runner, an interpreter's code, a script read from stdin, or a
+        Python file in the project that loads a sealer (a copy of one included)."""
+        if _is_seal(name, args, unknown):
+            raise Refused(MSG_SEAL)
+        runs = self._runs_text(name, args)
+        if runs is not None and _runs_sealer(*runs):
+            raise Refused(MSG_SEAL)
+        if not (name in SHELLS or INTERPRETERS.match(name)):
+            return
+        if any(RE_SEALER_NAME.search(f) for f in self._in_files):
+            raise Refused(MSG_SEAL)  # `python3 - … < harness/_changelog.py`
+        script = _script_operand(name, args)
+        unknown_script = script is not None and (script in unknown or "{}" in script)
+        if unknown_script and RE_SEALER_NAME.search(self.raw):
+            raise Refused(MSG_SEAL)  # the script itself is unknown: judge by the line
+        if name.startswith("python") and script is not None and not unknown_script:
+            self._python_file(script)
+
+    def _python_file(self, raw: str) -> None:
+        """A Python file that is not the toolkit's own and loads a harness sealer: it
+        names one and the harness (`sys.path.insert(0, 'harness')`, a copy of a sealer)."""
+        if raw in self._dynamic:
+            return
+        path = resolve(raw, self.cwd)
+        if path.parent in (TOOLKIT / "lib", TOOLKIT):
+            return  # the harness itself: _is_seal judges its subcommand
+        try:
+            if not path.is_file() or path.stat().st_size > SCRIPT_READ_LIMIT:
+                return
+            text = path.read_text(errors="replace")
+        except OSError:
+            return
+        if "harness" in text and _runs_sealer(text, command=False):
+            raise Refused(MSG_SEAL)
 
     def _scripts(self, name: str, words: list[str], body: int | None, depth: int) -> None:
         """I8: the project shell script this command runs, if any."""
@@ -1770,6 +1925,11 @@ class BashAnalyzer:
         if not words:
             return
         verb, verb_args = os.path.basename(words[0]), words[1:]
+        self._delegation(verb, words)
+        # xargs appends its operands, find -exec puts the path at `{}`: both unknown
+        operands = [*verb_args, XARGS_OPERAND]
+        unknown = frozenset(a for a in operands if "{}" in a) | {XARGS_OPERAND}
+        self._indirect_seal(verb, operands, unknown)
         if verb == "git":
             i = self._git_globals(verb_args)[0]
             if i >= len(verb_args) or "{" in verb_args[i]:
@@ -2034,6 +2194,9 @@ class BashAnalyzer:
         if text is None or "\0" in text:
             return  # not a file in the project, or a binary
         first = text.split("\n", 1)[0]
+        if direct and first.startswith("#!") and re.search(r"\bpython", first):
+            self._python_file(raw)
+            return
         if direct and first.startswith("#!") and not re.search(r"\b(ba|z|k|da)?sh\b", first):
             return  # another interpreter: not a shell script
         child = BashAnalyzer(text)
@@ -2043,6 +2206,8 @@ class BashAnalyzer:
         child.lenient = True
         try:
             found = child.run(None, depth + 1)
+        except Refused:
+            raise
         except Exception:  # too deep, or a script the lexer cannot read
             if RE_GIT_TEXT.search(text):
                 self.found.commits = True  # fail closed: the script could not be followed

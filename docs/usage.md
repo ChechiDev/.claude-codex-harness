@@ -434,8 +434,9 @@ later.
   *activated*). They belong to the project: no install overwrites them, not even
   `--force`.
 - **Projects installed before** keep working as they are; `make check` only warns
-  with the command that activates it (human-only, from your own shell or with `!`
-  in the Claude console):
+  with the command that activates it (human-only, from your own terminal: `--apply`
+  refuses a call with no terminal or from an agent session, `!` in the Claude
+  console included):
 
   ```bash
   ~/.claude-codex-harness/install.sh <project> --changelog                 # dry-run: the plan
