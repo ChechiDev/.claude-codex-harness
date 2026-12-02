@@ -38,9 +38,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import _changelog
 from _status import Kind, say
 
 REQUIRED_DENY = ("./progress", "./harness", "./.claude", "./tests/acceptance")
+# Denied only once the changelog is activated: the toolkit settings cannot list them,
+# or an unactivated project's own changelog would be read-only too (rel1rev #8).
+CHANGELOG_DENY = ("./CHANGELOG.md", "./changelog.d")
 REQUIRED_TOOLS = ("bwrap", "socat")
 INSTALL_HINT = "sudo apt-get install bubblewrap socat"
 DESIGN = "docs/design/I3c-sandbox.md"
@@ -226,7 +230,7 @@ def _host_findings(host: Host) -> list[Finding]:
     return []
 
 
-def _settings_findings(eff: Effective) -> list[Finding]:
+def _settings_findings(eff: Effective, changelog: bool = False) -> list[Finding]:
     found: list[Finding] = [("WARN", f"Bash sandbox: {e}") for e in eff.errors]
     for key, wanted in REQUIRED_SCALARS:
         value, label = eff.scalars.get(key, (None, "no settings file"))
@@ -271,6 +275,16 @@ def _settings_findings(eff: Effective) -> list[Finding]:
                 ".claude/settings.json with install.sh <project>",
             )
         )
+    missing = [p for p in CHANGELOG_DENY if changelog and p not in eff.deny_write]
+    if missing:
+        found.append(
+            (
+                "WARN",
+                f"Bash sandbox: the changelog is activated but filesystem.denyWrite lacks "
+                f"{' '.join(missing)}. Fix: add them to sandbox.filesystem.denyWrite in "
+                ".claude/settings.local.json",
+            )
+        )
     return found
 
 
@@ -279,24 +293,21 @@ def is_on(eff: Effective) -> bool:
     return eff.scalars.get(ENABLED, (None, ""))[0] is True
 
 
-def findings(eff: Effective, host: Host) -> list[Finding]:
+def findings(eff: Effective, host: Host, changelog: bool = False) -> list[Finding]:
     """Every finding for this host and these settings; one OK line when all is well.
-    Nothing at all while the sandbox is off."""
+    Nothing at all while the sandbox is off. `changelog`: the project's changelog is
+    activated, so its paths must be denied too."""
     if not is_on(eff):
         return []
     found = _platform_findings(host)
     if not found:
         found = _host_findings(host)
-    found += _settings_findings(eff)
+    found += _settings_findings(eff, changelog)
     if not any(kind == "WARN" for kind, _ in found):
         bwrap = host.tools.get("bwrap", "bwrap")
         detail = "" if host.inside_sandbox else f" (bwrap: {bwrap})"
-        found.append(
-            (
-                "OK",
-                f"Bash sandbox: on{detail}, denyWrite {' '.join(REQUIRED_DENY)}",
-            )
-        )
+        denied = (*REQUIRED_DENY, *(CHANGELOG_DENY if changelog else ()))
+        found.append(("OK", f"Bash sandbox: on{detail}, denyWrite {' '.join(denied)}"))
     return found
 
 
@@ -326,7 +337,9 @@ def main() -> int:
         project = Path(os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
         managed = MANAGED.get(sys.platform, MANAGED["linux"])
         sources = load_sources(project, _user_settings(), managed)
-        report: list[Finding] = findings(effective(sources), detect_host())
+        eff = effective(sources)
+        changelog = is_on(eff) and _changelog.activated(project)
+        report: list[Finding] = findings(eff, detect_host(), changelog)
     except Exception as exc:  # a doctor check never breaks env-check
         report = [("WARN", f"Bash sandbox: the check could not run ({exc!r})")]
     for kind, message in report:

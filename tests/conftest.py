@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import pty
 import re
 import shlex
 import subprocess
@@ -343,6 +344,44 @@ class Plan:
 
     def validate(self) -> subprocess.CompletedProcess[str]:
         return self.run_py("_harness.py", "validate")
+
+
+# Variables an agent session sets (lib/_changelog.py AGENT_ENV): a human's terminal
+# has none of them.
+AGENT_ENV = (
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CODEX_SANDBOX",
+    "CODEX_SANDBOX_NETWORK_DISABLED",
+)
+
+
+def human_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    """`env` (default: this process's) without the agent session markers."""
+    base = dict(os.environ if env is None else env)
+    return {k: v for k, v in base.items() if k not in AGENT_ENV}
+
+
+def run_as_human(
+    cmd: Sequence[str], cwd: Path, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Run `cmd` as the human does from a terminal: stdin is a pseudo-terminal and no
+    agent marker is set. Nothing is typed: a command that asks would time out."""
+    master, slave = pty.openpty()
+    try:
+        return subprocess.run(
+            list(cmd),
+            cwd=cwd,
+            env=human_env(env),
+            stdin=slave,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=600,
+        )
+    finally:
+        os.close(slave)
+        os.close(master)
 
 
 @pytest.fixture

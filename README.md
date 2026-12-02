@@ -36,7 +36,7 @@ task-by-task breakdown and the close gates: [task flow](docs/design/task-flow.md
 
 | Role | Runs on | Does |
 |------|---------|------|
-| `leader` (`agents/leader.md`) | Claude, `opus` | talks to you, runs every gate, never writes the plan or code |
+| `leader` (`agents/leader.md`) | Claude, `sonnet` | talks to you, runs every gate, never writes the plan or code |
 | `claude-planner` (`agents/claude-planner.md`) | Claude, `opus` | writes `PLAN.md`, phases, task kickoffs and subtask specs |
 | `implementer` (`agents/implementer.md`) | Claude, `sonnet` | TDD on one subtask until `make verify` is green |
 | `codex-planner` (`codex/codex-planner.md`) | Codex, `gpt-6.2-sol` / `high` | roadmap, phase, task, task-close and phase-close gates |
@@ -115,7 +115,7 @@ Expected output, one line per step:
 ```
 Installing harness (python) into /path/to/project
 [symlink] .claude/agents .claude/codex .claude/skills .claude/settings.json harness
-[copy]    CLAUDE.md AGENTS.md Makefile CHECKPOINTS.md docs progress
+[copy]    CLAUDE.md AGENTS.md Makefile CHECKPOINTS.md docs progress CHANGELOG.md changelog.d/README.md docs/releases.md .harness/changelog.json
 [python]  pyproject.toml src/my_pkg/__init__.py src/my_pkg/py.typed README.md tests/unit/
 [gen]     feature_list.json .gitignore
 [uv]      uv sync --all-groups
@@ -142,6 +142,11 @@ without `--force`, never runs `git init` or commits, and keeps the
 machine-local symlinks out of git via `.git/info/exclude`. Commit the rest
 yourself. Details: [installing into an existing repo](docs/configuration.md#installing-into-an-existing-repo).
 
+**Changelog of a project installed before it** (human-only; Claude never runs
+it): `install.sh <project> --changelog` prints the plan, `--apply` does it (a
+branch, the files, one commit and a PR, merged only with its checks green) and
+`--apply --yes` asks nothing; `--apply` runs only from your own terminal. Details: [usage, step 11](docs/usage.md#11-changelog-and-releases).
+
 ### 3. Check the result
 
 ```bash
@@ -161,7 +166,7 @@ Open Claude Code at the project root. It acts as the **leader** and stops after
 every gate for your OK:
 
 ```bash
-cd /path/to/project && claude
+cd /path/to/project && claude --model sonnet --effort medium
 ```
 
 1. **Plan:** describe what to build, e.g. `Let's plan a library with a single

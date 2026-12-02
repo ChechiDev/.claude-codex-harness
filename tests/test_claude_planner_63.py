@@ -61,7 +61,7 @@ def test_claude_planner_states_its_scope() -> None:
 def test_leader_delegates_planning() -> None:
     text = (AGENTS / "leader.md").read_text()
     assert 'subagent_type: "claude-planner"' in text
-    assert _frontmatter(AGENTS / "leader.md")["model"] == "opus"
+    assert _frontmatter(AGENTS / "leader.md")["model"] == "sonnet"
     assert "one question at a time" in text
     # Planning rules live in claude-planner.md, not duplicated here.
     assert "## Micro-task granularity" not in text
@@ -119,7 +119,7 @@ def test_workflow_lists_six_actors_without_model_switch() -> None:
     text = (TOOLKIT / "lib/WORKFLOW.md").read_text()
     assert "/model" not in text
     for actor, model in (
-        ("leader", "Opus 5.5 / high"),
+        ("leader", "sonnet / medium"),
         ("claude-planner", "Opus 5.5 / xhigh"),
         ("implementer", "sonnet / medium"),
         ("codex-planner", "gpt-6.2-sol / high"),
