@@ -375,15 +375,15 @@ passes to the CLI as `--model` and `-c model_reasoning_effort=…`:
 
 ```yaml
 ---
-codex_model: gpt-6.2-sol
+codex_model: gpt-6-sol
 codex_effort: high
 ---
 ```
 
 | Role file | Model / effort | Used by gates |
 |-----------|----------------|---------------|
-| `codex/codex-planner.md` | `gpt-6.2-sol` / `high` | `stack`, `roadmap`, `phase`, `task`, `task-close`, `phase-close`, `releases` |
-| `codex/reviewer.md` | `gpt-6.2-sol` / `high` | `plan`, `code`, `issue`, `issue-draft` |
+| `codex/codex-planner.md` | `gpt-6-sol` / `high` | `stack`, `roadmap`, `phase`, `task`, `task-close`, `phase-close`, `releases` |
+| `codex/reviewer.md` | `gpt-6-sol` / `high` | `plan`, `code`, `issue`, `issue-draft` |
 | `codex/documenter.md` | `gpt-6-luna` / `low` | `doc` |
 
 `codex-planner.md` sets its own model and effort in its header. For its planning

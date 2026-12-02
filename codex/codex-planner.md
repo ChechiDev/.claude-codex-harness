@@ -1,7 +1,7 @@
 ---
 # Config read by harness/review_with_codex.sh and passed to the codex CLI.
 # Ids verified against the codex model cache (lowercase).
-codex_model: gpt-6.2-sol
+codex_model: gpt-6-sol
 codex_effort: high
 ---
 

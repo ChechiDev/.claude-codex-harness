@@ -318,7 +318,7 @@ def test_the_manual_task_gate_prints_the_sol_model(
     res = _manual(project, "task", "1.1")
     assert res.returncode == 0, res.stdout + res.stderr
     command = next(ln for ln in res.stdout.splitlines() if ln.startswith("codex exec "))
-    assert "--model gpt-6.2-sol " in command
+    assert "--model gpt-6-sol " in command
     assert f"model_reasoning_effort={effort} " in command + " "
 
 
