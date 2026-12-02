@@ -870,11 +870,37 @@ def _activation_note(act: Activation) -> str:
     )
 
 
+# Set in an agent session's shell: Claude Code's Bash tool (CLAUDECODE,
+# CLAUDE_CODE_ENTRYPOINT) and Codex's sandboxed commands. A human's terminal has none.
+AGENT_ENV = (
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CODEX_SANDBOX",
+    "CODEX_SANDBOX_NETWORK_DISABLED",
+)
+
+
+def require_human(what: str) -> None:
+    """`what` publishes: it runs only from a human's terminal (stdin is a
+    terminal, no agent marker), `--yes` included. A defence behind the Bash guard,
+    which cannot see an indirect call (a Makefile recipe, a copy of this script)."""
+    agent = next((var for var in AGENT_ENV if os.environ.get(var)), None)
+    if agent is not None:
+        raise ChangelogError(
+            f"{what} is the human's: refused inside an agent session ({agent} is set). "
+            "Run it from your own terminal"
+        )
+    if not sys.stdin.isatty():
+        raise ChangelogError(
+            f"{what} is the human's: run it from your own terminal (stdin is not a terminal)"
+        )
+
+
 def _confirm(yes: bool, what: str) -> None:
     if yes:
         return
     if not sys.stdin.isatty():
-        raise ChangelogError("no terminal to confirm: re-run with --apply --yes (human only)")
+        raise ChangelogError("no terminal to confirm (human only)")
     if input(f"{what} [y/N] ").strip().lower() != "y":
         raise ChangelogError("cancelled: nothing changed")
 
@@ -1044,6 +1070,7 @@ def activate(project: Path, apply: bool, yes: bool) -> int:
                 " --apply [--yes] (human only)",
             )
             return 0
+        require_human("the changelog activation")
         _confirm(yes, "apply this plan?")
         return _run(act, yes)
     except ChangelogError as exc:

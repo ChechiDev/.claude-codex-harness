@@ -21,6 +21,10 @@ closes (single commit). The `implementer` (Claude subagent) writes the code.
 - ❌ Do not write acceptance tests: Codex writes them (`tests/acceptance/`).
 - ❌ Do not set `status: done`, write `docs/reference/`, or commit: Codex closes.
 - ❌ Do not hand-edit `feature_list.json`: edit `docs/plan/` and run `make plan`.
+- ❌ Do not drive a terminal multiplexer or pane manager (herdr, tmux, screen,
+  zellij, …) nor start an agent CLI (`claude`, `codex`) from Bash: work run there
+  escapes the guard and the hooks, so the guard blocks it. The harness launchers
+  (`harness/session_launch.sh`, the gates) do it.
 - ❌ Do not write the plan yourself: `docs/stack.md`, `PLAN.md`, phase files, specs,
   `ISS-<n>.<k>` specs, the `## Project context` of `CLAUDE.md` and planning gate
   fixes go through `subagent_type: "claude-planner"` (it may write only
@@ -204,8 +208,9 @@ release plan; version bumps and publishing come later).
 
 - **Activation**: a new install has it; a project installed before only gets a
   `make check` WARN with `install.sh <project> --changelog`. That command is the
-  human's (dry-run, then `--apply`, `--apply --yes` for no questions): show it and
-  keep working, never run it.
+  human's (dry-run, then `--apply`, `--apply --yes` for no questions), from their own
+  terminal (`--apply` refuses an agent session): show it and keep working, never
+  run it.
 - **Kickoff** (activated): every non-baseline spec declares `- changelog: added |
   changed | fixed | removed | security` (or `none: <why>`) and `- incompatible: no |
   yes: <what breaks>`; the task and issue gates refuse to run without them.

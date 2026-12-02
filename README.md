@@ -145,7 +145,7 @@ yourself. Details: [installing into an existing repo](docs/configuration.md#inst
 **Changelog of a project installed before it** (human-only; Claude never runs
 it): `install.sh <project> --changelog` prints the plan, `--apply` does it (a
 branch, the files, one commit and a PR, merged only with its checks green) and
-`--apply --yes` asks nothing. Details: [usage, step 11](docs/usage.md#11-changelog-and-releases).
+`--apply --yes` asks nothing; `--apply` runs only from your own terminal. Details: [usage, step 11](docs/usage.md#11-changelog-and-releases).
 
 ### 3. Check the result
 

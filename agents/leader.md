@@ -166,8 +166,8 @@ When the user gives you an idea, a context or a repository to plan (or
 
 - **Not activated** (`make check` warns `changelog not activated` with an
   `install.sh <project> --changelog` command): show the user that command once
-  (dry-run first; `--apply --yes` runs it without questions, e.g. `!` in this
-  console) and keep working. **You never run it**: the activation is the human's.
+  (dry-run first; `--apply --yes` runs it without questions, from the user's own
+  terminal: `--apply` refuses this console, `!` included) and keep working. **You never run it**: the activation is the human's.
 - **Kickoff** (activated): ask the user what the task or issue changes for the
   project's users (added, changed, fixed, removed, security, or nothing, and
   whether anything breaks) and pass it in the claude-planner brief: every spec

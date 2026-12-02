@@ -29,7 +29,8 @@
 # project activates it with --changelog: dry-run (the plan) unless --apply; with
 # --apply it confirms, works in a temporary worktree of the base branch (branch,
 # files, commit, PR) and merges only with every check green; --yes asks nothing.
-# Relaunchable. Human-only (lib/_changelog.py activate).
+# Relaunchable. Human-only (lib/_changelog.py activate): --apply runs only from a
+# terminal outside an agent session, --yes included.
 #
 # SHARED through the harness/ symlink: the harness Make targets (lib/harness.mk,
 # included by the copied Makefile) and the workflow rules (lib/WORKFLOW.md,

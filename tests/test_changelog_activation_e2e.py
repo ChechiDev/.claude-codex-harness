@@ -10,7 +10,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import TOOLKIT
+from conftest import AGENT_ENV, TOOLKIT, run_as_human
 
 pytestmark = pytest.mark.e2e  # real install.sh (#68)
 
@@ -120,6 +120,15 @@ def _origin_show(env: dict[str, str], spec: str) -> str:
 
 
 def _install(dest: Path, env: dict[str, str], *args: str) -> subprocess.CompletedProcess[str]:
+    """install.sh; `--changelog --apply` is the human's: it runs from a terminal."""
+    cmd = ["bash", str(TOOLKIT / "install.sh"), str(dest), *args]
+    return run_as_human(cmd, Path.cwd(), env) if "--apply" in args else _run(cmd, env)
+
+
+def _install_without_terminal(
+    dest: Path, env: dict[str, str], *args: str
+) -> subprocess.CompletedProcess[str]:
+    env = {k: v for k, v in env.items() if k not in AGENT_ENV}
     return _run(["bash", str(TOOLKIT / "install.sh"), str(dest), *args], env)
 
 
@@ -307,11 +316,24 @@ def test_activation_keeps_an_existing_changelog(tmp_path: Path) -> None:
     assert shown == "# History\n\n## 0.3.0\n- Old.\n"
 
 
-def test_apply_without_a_terminal_needs_yes(tmp_path: Path) -> None:
+@pytest.mark.parametrize("flags", [["--apply"], ["--apply", "--yes"]])
+def test_apply_needs_a_terminal_even_with_yes(tmp_path: Path, flags: list[str]) -> None:
+    """The activation pushes and merges: never from a call with no terminal (P1)."""
     env = _env(tmp_path)
     dest = _started(tmp_path, env)
-    res = _install(dest, env, "--changelog", "--apply")
-    assert res.returncode == 1 and "--apply --yes" in res.stderr
+    res = _install_without_terminal(dest, env, "--changelog", *flags)
+    assert res.returncode == 1 and "your own terminal" in res.stderr, res.stdout + res.stderr
+    assert _git(dest, env, "branch", "--list", BRANCH) == ""
+    assert _gh_calls(env, "create") == [] and _gh_calls(env, "merge") == []
+
+
+def test_apply_refuses_an_agent_session(tmp_path: Path) -> None:
+    """Even from a terminal: Claude Code's Bash sets CLAUDECODE."""
+    env = _env(tmp_path)
+    dest = _started(tmp_path, env)
+    cmd = ["env", "CLAUDECODE=1", "bash", str(TOOLKIT / "install.sh"), str(dest)]
+    res = run_as_human([*cmd, "--changelog", "--apply", "--yes"], Path.cwd(), env)
+    assert res.returncode == 1 and "agent session" in res.stderr, res.stdout + res.stderr
     assert _git(dest, env, "branch", "--list", BRANCH) == ""
 
 
