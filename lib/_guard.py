@@ -648,7 +648,7 @@ WRAPPERS = {"builtin", "nohup"}  # no options: the next word is the command
 # (options taking the next word as their value, options with no value, operands that
 # precede the command). Any other option counts as unknown (see _skip_flags).
 OPTION_WRAPPERS: dict[str, tuple[frozenset[str], frozenset[str], int]] = {
-    "command": (frozenset(), frozenset({"-p"}), 0),
+    "command": (frozenset(), frozenset({"-p", "-v", "-V"}), 0),  # -v/-V: NO_RUN_OPTIONS
     "exec": (frozenset({"-a"}), frozenset({"-c", "-l"}), 0),
     "time": (
         frozenset({"-f", "--format", "-o", "--output"}),
@@ -773,7 +773,7 @@ RUNNERS = frozenset(
      "prlimit", "faketime", "proxychains", "proxychains4", "torsocks", "unbuffer", "rlwrap",
      "expect", "entr", "catchsegv", "cgexec", "sg", "sshpass", "coverage", "xterm",
      "gnome-terminal", "konsole", "alacritty", "foot", "tilix", "terminator", "urxvt",
-     "x-terminal-emulator"}
+     "x-terminal-emulator", "npx", "bunx", "uvx", "pipx"}
 )  # fmt: skip
 # python -m modules that run another script or module named in their arguments.
 PY_RUNNER_MODULES = frozenset({"runpy", "pdb", "trace", "cProfile", "profile", "coverage"})
@@ -825,7 +825,7 @@ def strip_wrappers_checked(words: list[str]) -> tuple[list[str], bool]:
             start = i + 1
             i, unsure = _wrapper_options(name, words, start)
             unknown |= unsure
-            if NO_RUN_OPTIONS.get(name, frozenset()) & set(words[start:i]):
+            if _no_run(name, words[start:i]):
                 return [], unknown  # `command -v git`: prints, runs nothing
         elif name == "script":
             body = _wrapper_body(name, words[i + 1 :])
@@ -833,6 +833,36 @@ def strip_wrappers_checked(words: list[str]) -> tuple[list[str], bool]:
         else:
             break
     return words[i:], unknown
+
+
+def _opaque_wrapper(words: list[str]) -> None:
+    """Fail closed when a wrapper flag the guard cannot parse (`env -S CMD`, an unknown
+    one that may take a value) hides the command: refuse it if the words name a sealer
+    or a delegator."""
+    # `-S'cmd'`: the opaque value starts inside the flag's word
+    joined = " ".join(re.sub(r"^-S(?=.)", "-S ", w) for w in words)
+    if RE_SEALER_NAME.search(joined):
+        raise Refused(MSG_SEAL)
+    if found := RE_DELEGATOR.search(joined):  # `env -S "tmux …"`
+        raise Refused(MSG_DELEGATED.format(cmd=f"{words[0]} … {found.group(1)}"))
+
+
+def _checked_strip(words: list[str]) -> list[str]:
+    """strip_wrappers, failing closed on an opaque wrapper flag (_opaque_wrapper)."""
+    stripped, unsure = strip_wrappers_checked(words)
+    if unsure:
+        _opaque_wrapper(words)
+    return stripped
+
+
+def _no_run(name: str, options: list[str]) -> bool:
+    """The wrapper's options make it print instead of run (`command -v`, `-pV`)."""
+    no_run = NO_RUN_OPTIONS.get(name, frozenset())
+    return any(
+        word in no_run
+        or (word[:1] == "-" and word[:2] != "--" and any(f"-{ch}" in no_run for ch in word[1:]))
+        for word in options
+    )
 
 
 def _wrapper_options(name: str, words: list[str], i: int) -> tuple[int, bool]:
@@ -917,6 +947,34 @@ def strip_wrappers(words: list[str]) -> list[str]:
     return strip_wrappers_checked(words)[0]
 
 
+def _env_chdir(wrappers: list[str]) -> str | None:
+    """The directory `env -C DIR` / `env --chdir[=]DIR` runs the command from, given the
+    wrapper words strip_wrappers_checked dropped; None when no env moves it. Within one
+    env the last -C wins; a nested env's directory is relative to the outer one."""
+    chdir: str | None = None
+    outer: str | None = None  # where the current env starts from
+    in_env, i = False, 0
+    while i < len(wrappers):
+        word = wrappers[i]
+        moved = None
+        if os.path.basename(word) == "env":
+            in_env, outer = True, chdir
+        elif in_env and word in ENV_VALUE_FLAGS:
+            if word in ("-C", "--chdir") and i + 1 < len(wrappers):
+                moved = wrappers[i + 1]
+            i += 1  # its value
+        elif in_env and word.startswith("--chdir="):
+            moved = word.split("=", 1)[1]
+        elif in_env and word.startswith("-C"):
+            moved = word[2:]
+        elif not word.startswith("-") and not RE_ASSIGNMENT.match(word):
+            in_env = False  # the next wrapper
+        if moved is not None:  # within one env the last -C wins
+            chdir = moved if outer is None else os.path.join(outer, moved)
+        i += 1
+    return chdir
+
+
 # ── Bash guard: analysis ─────────────────────────────────────────────────────
 
 
@@ -952,7 +1010,8 @@ DESTRUCTIVE_VERBS = {"rm", "rmdir", "shred", "mv"}
 DEST_ARG_VERBS = {"cp", "install", "ln", "rsync"}
 INPLACE_VERBS = {"sed", "perl"}
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
-INTERPRETERS = re.compile(r"^(python[0-9.]*|perl|ruby|node|deno|php)$")
+INTERPRETERS = re.compile(r"^(python[0-9.]*|perl|ruby|node|deno|php|[gmn]?awk)$")
+AWKS = re.compile(r"^[gmn]?awk$")  # their stdin is data, never their program
 RE_INPLACE_FLAG = re.compile(r"^(-[a-zA-Z]*i.*|--in-place.*)$")
 RE_MENTIONS_STATE = (
     r"tests/acceptance|progress/(plan_review|review|phase_review|roadmap_review|stack_review|releases_review"
@@ -1425,6 +1484,7 @@ class BashAnalyzer:
         self.lenient = False
         self._wrapped_cwd = False  # the current command runs where a wrapper put it
         self._git_config_files: set[str] = set()  # `git config -f FILE` writes (I8)
+        self._written: set[Path] = set()  # write targets of earlier commands on this line
 
     @property
     def cwd(self) -> Path:
@@ -1546,14 +1606,33 @@ class BashAnalyzer:
                     w.split("=", 1)[0] in WRAPPER_CHDIR or w.startswith("-C")
                     for w in words[: len(words) - len(stripped)]
                 )
-                if unsure and RE_SEALER_NAME.search(" ".join(words)):
-                    raise Refused(MSG_SEAL)  # fail-closed: an unknown wrapper flag may hide it
+                # `-S'cmd'`: the opaque value starts inside the flag's word
+                if unsure:
+                    _opaque_wrapper(words)
                 if stripped:
-                    self._command(stripped, depth)
+                    chdir = _env_chdir(words[: len(words) - len(stripped)])
+                    self._command_in(chdir, stripped, depth)
         finally:
             if self.frame is not frame:  # prefix assignments end with the command
                 frame.cwd, frame.cwd_dynamic = self.frame.cwd, self.frame.cwd_dynamic
                 self.frame = frame
+
+    def _command_in(self, chdir: str | None, words: list[str], depth: int) -> None:
+        """Analyse a command that `env -C DIR` runs from DIR; the shell stays put."""
+        if chdir is None:
+            self._command(words, depth)  # a `cd` here moves the shell itself
+            return
+        frame = self.frame
+        cwd, cwd_dynamic = frame.cwd, frame.cwd_dynamic
+        if chdir in self._dynamic:
+            frame.cwd_dynamic = True
+        else:
+            frame.cwd_dynamic &= not os.path.isabs(os.path.expanduser(chdir))
+            frame.cwd = resolve(chdir, cwd)
+        try:
+            self._command(words, depth)
+        finally:
+            frame.cwd, frame.cwd_dynamic = cwd, cwd_dynamic
 
     # ── targets ──────────────────────────────────────────────────────────────
 
@@ -1565,6 +1644,7 @@ class BashAnalyzer:
             self._unresolved(raw)
             return
         for spelled in self._expand(raw):
+            self._written |= {resolve(spelled, self.cwd), _lexical(spelled, self.cwd)}
             kind = protected_kind(resolve(spelled, self.cwd), destructive)
             if kind:
                 raise Blocked(MSG_SHELL_WRITE.format(target=raw, kind=kind))
@@ -1624,7 +1704,7 @@ class BashAnalyzer:
             "dd": self._dd,
         }.get(name)
         self._delegation(name, words)
-        self._indirect_seal(name, args, frozenset(a for a in args if a in self._dynamic))
+        self._indirect_seal(name, args, frozenset(a for a in args if a in self._dynamic), words[0])
         self.found.mentions_protected |= any(self._is_protected(a) for a in args)
         body = _shell_body(args) if name in SHELLS else None
         self._scripts(name, words, body, depth)
@@ -1673,44 +1753,86 @@ class BashAnalyzer:
             module, tail, _ = _python_module(args)
             if module is not None:
                 return (" ".join(tail), True) if module in PY_RUNNER_MODULES else None
-        return "\n".join([" ".join(args), *self._stdin]), False
+        stdin = [] if AWKS.match(name) else self._stdin  # awk's stdin is data
+        return "\n".join([" ".join(args), *stdin]), False
 
-    def _indirect_seal(self, name: str, args: list[str], unknown: frozenset[str]) -> None:
+    def _indirect_seal(
+        self, name: str, args: list[str], unknown: frozenset[str], spelled: str
+    ) -> None:
         """A sealing call (MSG_SEAL), also through a glob, a substitution, an operand that
         xargs/find supply, a runner, an interpreter's code, a script read from stdin, or a
         Python file in the project that loads a sealer (a copy of one included)."""
         if _is_seal(name, args, unknown):
             raise Refused(MSG_SEAL)
+        linked = self._followed_links([spelled, *args], unknown)
+        if linked is not None and _is_seal(os.path.basename(linked[0]), linked[1:], unknown):
+            raise Refused(MSG_SEAL)  # `ln -s harness/_changelog.py x.py; python3 x.py …`
         runs = self._runs_text(name, args)
         if runs is not None and _runs_sealer(*runs):
             raise Refused(MSG_SEAL)
+        if "/" in spelled and not (name in SHELLS or INTERPRETERS.match(name)):
+            self._fresh_script(spelled)  # `ln -s … r.sh && ./r.sh seal`
         if not (name in SHELLS or INTERPRETERS.match(name)):
             return
-        if any(RE_SEALER_NAME.search(f) for f in self._in_files):
+        if not AWKS.match(name) and any(RE_SEALER_NAME.search(f) for f in self._in_files):
             raise Refused(MSG_SEAL)  # `python3 - … < harness/_changelog.py`
         script = _script_operand(name, args)
         unknown_script = script is not None and (script in unknown or "{}" in script)
         if unknown_script and RE_SEALER_NAME.search(self.raw):
             raise Refused(MSG_SEAL)  # the script itself is unknown: judge by the line
+        if name in SHELLS and script is not None and not unknown_script:
+            self._fresh_script(script)
         if name.startswith("python") and script is not None and not unknown_script:
             self._python_file(script)
 
+    def _followed_links(self, words: list[str], unknown: frozenset[str]) -> list[str] | None:
+        """The words with each symbolic link replaced by the file it points to, or None
+        when no word is a link: a link to a sealer is judged as the sealer (M1)."""
+        out, changed = [], False
+        for word in words:
+            if word in unknown or word.startswith("-") or "\n" in word or len(word) > 1024:
+                out.append(word)
+                continue
+            real = resolve(word, self.cwd)
+            changed |= real.name != os.path.basename(word)
+            out.append(str(real) if real.name != os.path.basename(word) else word)
+        return out if changed else None
+
+    def _fresh_script(self, raw: str) -> None:
+        """A script that is not there yet or that an earlier command on this line wrote
+        (`cp harness/_changelog.py y.py && python3 y.py …`, a link made with `ln -s`):
+        the guard cannot read what will run, so it judges by the line, fail closed."""
+        if raw in self._dynamic or _sealer_names(raw):
+            return  # unknown, or a sealer's own name: _is_seal judges its subcommand
+        path = resolve(raw, self.cwd)
+        fresh = not os.path.lexists(_lexical(raw, self.cwd)) or bool(
+            {path, _lexical(raw, self.cwd)} & self._written
+        )
+        if fresh and RE_SEALER_NAME.search(self.raw):
+            raise Refused(MSG_SEAL)
+
     def _python_file(self, raw: str) -> None:
-        """A Python file that is not the toolkit's own and loads a harness sealer: it
-        names one and the harness (`sys.path.insert(0, 'harness')`, a copy of a sealer)."""
+        """A Python file that is not the toolkit's own and loads a harness sealer (it
+        names one, and the harness shows in the file or on the line: `sys.path.insert(0,
+        'harness')`, `PYTHONPATH=harness`, a copy of a sealer) or starts a delegator. A
+        file that is not there yet (made on this line: `cp … && python3 y.py`) is judged
+        by the line, fail closed."""
         if raw in self._dynamic:
             return
         path = resolve(raw, self.cwd)
         if path.parent in (TOOLKIT / "lib", TOOLKIT):
-            return  # the harness itself: _is_seal judges its subcommand
+            return  # the harness itself: _is_seal judges its subcommand, links included
+        self._fresh_script(raw)
         try:
             if not path.is_file() or path.stat().st_size > SCRIPT_READ_LIMIT:
                 return
             text = path.read_text(errors="replace")
         except OSError:
             return
-        if "harness" in text and _runs_sealer(text, command=False):
+        if ("harness" in text or "harness" in self.raw) and _runs_sealer(text, command=False):
             raise Refused(MSG_SEAL)
+        if found := _runs_delegator(text, command=False):
+            raise Refused(MSG_DELEGATED.format(cmd=f"{raw} … {found}"))
 
     def _scripts(self, name: str, words: list[str], body: int | None, depth: int) -> None:
         """I8: the project shell script this command runs, if any."""
@@ -1916,7 +2038,7 @@ class BashAnalyzer:
                 j = i + 1
                 while j < len(args) and args[j] not in (";", "+"):
                     j += 1
-                self._run_verb(strip_wrappers(args[i + 1 : j]), depth)
+                self._run_verb(_checked_strip(args[i + 1 : j]), depth)
                 i = j
             i += 1
 
@@ -1929,7 +2051,7 @@ class BashAnalyzer:
         # xargs appends its operands, find -exec puts the path at `{}`: both unknown
         operands = [*verb_args, XARGS_OPERAND]
         unknown = frozenset(a for a in operands if "{}" in a) | {XARGS_OPERAND}
-        self._indirect_seal(verb, operands, unknown)
+        self._indirect_seal(verb, operands, unknown, words[0])
         if verb == "git":
             i = self._git_globals(verb_args)[0]
             if i >= len(verb_args) or "{" in verb_args[i]:
@@ -1945,7 +2067,7 @@ class BashAnalyzer:
 
     def _xargs(self, args: list[str], depth: int) -> None:
         i, replace = _xargs_options(args)
-        words = strip_wrappers(args[i:]) or ["echo"]
+        words = _checked_strip(args[i:]) or ["echo"]
         verb, verb_args = os.path.basename(words[0]), words[1:]
         body = _shell_body(verb_args) if verb in SHELLS else None
         if body is None:

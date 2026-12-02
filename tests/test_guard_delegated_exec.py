@@ -10,6 +10,7 @@ scripts and copies). Every command here is only passed to the guard, never run.
 from __future__ import annotations
 
 import pytest
+from _guard import MSG_DELEGATED, MSG_SEAL
 from conftest import TOOLKIT, Project, bash_payload
 
 BLOCKED = 2
@@ -191,6 +192,7 @@ ALLOWED = [
     "ls .claude/codex",
     "which claude",
     "command -v codex",
+    "command -v harness/_guard.py",
     "type tmux",
     'echo "run tmux later"',
     "git log --grep=claude",
@@ -243,3 +245,218 @@ def test_a_project_python_script_with_a_lookalike_module_is_allowed(project: Pro
 def test_a_project_script_without_delegation_is_allowed(project: Project) -> None:
     project.write("tools/lint.sh", "#!/bin/sh\n# runs in tmux too\nruff check .\n")
     assert _guard(project, "bash tools/lint.sh") == 0
+
+
+# ── review of #142: each case checks the reason, not only the exit code ─────
+
+SEALED = MSG_SEAL
+DELEGATED_MSG = MSG_DELEGATED.partition("{cmd}'")[2]  # the text after the command name
+
+
+def _reason(project: Project, command: str) -> str:
+    """The guard's refusal text; the call must be blocked."""
+    res = project.run("guard_bash.sh", bash_payload(command))
+    assert res.returncode == BLOCKED, res.stdout + res.stderr
+    return res.stderr
+
+
+def _link(project: Project, rel: str, target: str) -> None:
+    (project.root / rel).symlink_to(TOOLKIT / "lib" / target)
+
+
+# M1: a symbolic link to a sealer is judged by the script it points to.
+@pytest.mark.parametrize(
+    ("target", "command"),
+    [
+        ("_changelog.py", "python3 lnk.py consolidate --apply"),
+        ("_guard.py", "python3 lnk.py seal 1.1.1"),
+        ("_legacy.py", "python3 lnk.py seal"),
+        ("review_with_codex.sh", "bash lnk.py seal 1.1.1"),
+        ("review_with_codex.sh", "./lnk.py seal 1.1.1"),
+        ("review_with_codex.sh", "../lnk.py seal 1.1.1"),
+    ],
+)
+def test_a_link_to_a_sealer_is_blocked(project: Project, target: str, command: str) -> None:
+    _link(project, "lnk.py", target)
+    if command.startswith("../"):  # run from a subdirectory: the path is not the name
+        (project.root / "tools").mkdir()
+        command = f"cd tools && {command}"
+    assert SEALED in _reason(project, command)
+
+
+def test_a_link_to_a_sealer_still_runs_a_read_only_subcommand(project: Project) -> None:
+    _link(project, "lnk.py", "_changelog.py")
+    assert _guard(project, "python3 lnk.py due 1.1.1") == 0
+
+
+# M2: the sealer's location may come from the command line instead of the file.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "PYTHONPATH=harness python3 tools/imp.py consolidate --apply",
+        'cd harness && python3 "$CLAUDE_PROJECT_DIR/tools/imp.py" consolidate --apply',
+    ],
+)
+def test_a_project_script_importing_a_sealer_found_through_the_line_is_blocked(
+    project: Project, command: str
+) -> None:
+    project.write("tools/imp.py", "import _changelog\n_changelog.main()\n")
+    assert SEALED in _reason(project, command)
+
+
+def test_a_project_script_without_a_sealer_import_is_allowed_with_harness_on_the_path(
+    project: Project,
+) -> None:
+    project.write("tools/ok.py", "import json\nprint(json.dumps({}))\n")
+    assert _guard(project, "PYTHONPATH=harness python3 tools/ok.py") == 0
+
+
+# M3: a project Python script that starts a delegator, like its shell twin.
+@pytest.mark.parametrize("runner", ["python3 tools/d.py", "./tools/d.py"])
+def test_a_project_python_script_that_starts_a_multiplexer_is_blocked(
+    project: Project, runner: str
+) -> None:
+    code = (
+        "#!/usr/bin/env python3\nimport subprocess\nsubprocess.run(['tmux', 'new-session', '-d'])\n"
+    )
+    project.write("tools/d.py", code).chmod(0o755)
+    assert DELEGATED_MSG in _reason(project, runner)
+
+
+def test_a_project_python_script_that_only_names_a_multiplexer_is_allowed(
+    project: Project,
+) -> None:
+    project.write("tools/p.py", "print('run it in tmux later')\n")
+    assert _guard(project, "python3 tools/p.py") == 0
+
+
+# M4: an opaque wrapper flag (env -S) hides a delegator too.
+@pytest.mark.parametrize(
+    "command",
+    ['env -S "tmux new-session -d"', "env -S'claude -p x'", 'env --split-string="codex exec x"'],
+)
+def test_an_opaque_wrapper_flag_hiding_a_delegator_is_blocked(
+    project: Project, command: str
+) -> None:
+    assert DELEGATED_MSG in _reason(project, command)
+
+
+def test_an_opaque_wrapper_flag_without_a_delegator_is_allowed(project: Project) -> None:
+    assert _guard(project, 'env -S "ruff check ."') == 0
+
+
+# M5: a copy made and run on the same line is judged before it exists.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cp harness/_changelog.py y.py && python3 y.py consolidate --apply",
+        "cat harness/_guard.py > g.py; python3 g.py seal 1.1.1",
+    ],
+)
+def test_a_copy_of_a_sealer_run_on_the_same_line_is_blocked(project: Project, command: str) -> None:
+    assert SEALED in _reason(project, command)
+
+
+def test_a_missing_python_script_on_a_line_without_a_sealer_is_allowed(project: Project) -> None:
+    assert _guard(project, "python3 tools/new.py --check") == 0
+
+
+# m2: package runners and awk.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "npx @openai/codex exec x",
+        "bunx codex exec x",
+        "uvx --from x claude -p x",
+        "pipx run claude -p x",
+        "awk 'BEGIN{system(\"tmux new-session -d\")}'",
+    ],
+)
+def test_a_package_runner_or_awk_starting_a_delegator_is_blocked(
+    project: Project, command: str
+) -> None:
+    assert DELEGATED_MSG in _reason(project, command)
+
+
+def test_awk_running_a_sealer_is_blocked(project: Project) -> None:
+    command = "awk 'BEGIN{system(\"./harness/review_with_codex.sh seal 1.1.1\")}'"
+    assert SEALED in _reason(project, command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "npx prettier --check .",
+        "uvx ruff check .",
+        "pipx run cowsay hi",
+        "awk '{print $1}' harness/_guard.py",
+        "awk -F: '/seal/ {n++} END {print n}' harness/_legacy.py",
+        "awk '{print}' < harness/_guard.py",
+    ],
+)
+def test_package_runners_and_awk_stay_usable(project: Project, command: str) -> None:
+    assert _guard(project, command) == 0
+
+
+# m4: `env -C dir` runs the script from dir.
+@pytest.mark.parametrize("command", ["env -C tools bash dev.sh", "env --chdir=tools sh dev.sh"])
+def test_env_chdir_is_followed_to_the_script(project: Project, command: str) -> None:
+    project.write("tools/dev.sh", "#!/bin/sh\nruff check .\ntmux new-session -d\n")
+    assert DELEGATED_MSG in _reason(project, command)
+
+
+def test_env_chdir_to_a_script_without_delegation_is_allowed(project: Project) -> None:
+    project.write("tools/lint.sh", "#!/bin/sh\nruff check .\n")
+    assert _guard(project, "env -C tools bash lint.sh") == 0
+
+
+# Codex review of the fixes: a script written earlier on the same line is judged by the
+# line (a link made there, a copy over an existing file); wrappers before xargs / find.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "ln -s harness/review_with_codex.sh r.sh && bash r.sh seal 1.1.1",
+        "ln -s harness/review_with_codex.sh r.sh && ./r.sh seal 1.1.1",
+        "cp harness/_changelog.py tools/ok.py && python3 tools/ok.py consolidate --apply",
+        "ln -sf harness/_changelog.py tools/ok.py; python3 tools/ok.py consolidate --apply",
+    ],
+)
+def test_a_script_written_earlier_on_the_line_is_judged_by_the_line(
+    project: Project, command: str
+) -> None:
+    project.write("tools/ok.py", "print('ok')\n")
+    assert SEALED in _reason(project, command)
+
+
+def test_an_existing_script_next_to_a_routine_gate_call_is_allowed(project: Project) -> None:
+    project.write("tools/ok.py", "print('ok')\n")
+    command = "python3 tools/ok.py && ./harness/review_with_codex.sh plan 1.1.1"
+    assert _guard(project, command) == 0
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'echo x | xargs env -S "tmux new-session -d"',
+        'find tools -name x -exec env -S "claude -p x" ;',
+    ],
+)
+def test_an_opaque_wrapper_behind_xargs_or_find_is_blocked(project: Project, command: str) -> None:
+    project.write("tools/x", "")
+    assert DELEGATED_MSG in _reason(project, command)
+
+
+def test_the_last_env_chdir_wins(project: Project) -> None:
+    project.write("tools/dev.sh", "#!/bin/sh\ntmux new-session -d\n")
+    assert DELEGATED_MSG in _reason(project, "env -C nowhere -C tools bash dev.sh")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "command -pV codex",
+        "awk '{print}' <<'EOF'\nsystem(\"tmux new-session -d\")\nEOF",
+    ],
+)
+def test_lookups_and_awk_data_are_allowed(project: Project, command: str) -> None:
+    assert _guard(project, command) == 0
