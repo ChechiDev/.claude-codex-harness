@@ -382,17 +382,19 @@ codex_effort: high
 
 | Role file | Model / effort | Used by gates |
 |-----------|----------------|---------------|
-| `codex/codex-planner.md` | `gpt-6-astra` / `high` | `stack`, `roadmap`, `phase`, `task`, `task-close`, `phase-close` |
+| `codex/codex-planner.md` | `gpt-6-sol` / `high` | `stack`, `roadmap`, `phase`, `task`, `task-close`, `phase-close`, `releases` |
 | `codex/reviewer.md` | `gpt-6-sol` / `high` | `plan`, `code`, `issue`, `issue-draft` |
 | `codex/documenter.md` | `gpt-6-luna` / `low` | `doc` |
 
-`codex-planner.md` holds no criteria of its own: it applies `reviewer.md`'s common
-criteria, the section of its planning mode and its hard rules with a stronger model.
+`codex-planner.md` sets its own model and effort in its header. For its planning
+modes it applies `reviewer.md`'s common criteria, the section of the mode and its
+hard rules; the `stack` and `releases` modes are defined in `codex-planner.md` itself.
 
 `codex_effort` accepts `low`, `medium`, `high` or `xhigh`; any other value is
-not passed. A subtask's rating may raise the reviewer's effort for its `plan` and
-`code` gates, never lower it (see "Review effort and checklists by risk"). The files are symlinked into every project, so a change here
-applies to all of them.
+not passed. The header effort is the minimum: the risk rating may raise it (to
+`xhigh` with the built-in table) at the `plan`, `code`, `phase`, `task` and `issue`
+gates, never lower it (see "Review effort and checklists by risk"). The files are
+symlinked into every project, so a change here applies to all of them.
 
 ## Hooks and permissions
 

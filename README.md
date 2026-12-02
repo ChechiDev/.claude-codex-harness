@@ -39,7 +39,7 @@ task-by-task breakdown and the close gates: [task flow](docs/design/task-flow.md
 | `leader` (`agents/leader.md`) | Claude, `sonnet` | talks to you, runs every gate, never writes the plan or code |
 | `claude-planner` (`agents/claude-planner.md`) | Claude, `opus` | writes `PLAN.md`, phases, task kickoffs and subtask specs |
 | `implementer` (`agents/implementer.md`) | Claude, `sonnet` | TDD on one subtask until `make verify` is green |
-| `codex-planner` (`codex/codex-planner.md`) | Codex, `gpt-6-astra` / `high` | roadmap, phase, task, task-close and phase-close gates |
+| `codex-planner` (`codex/codex-planner.md`) | Codex, `gpt-6-sol` / `high` | stack, roadmap, phase, task, task-close, phase-close and releases gates |
 | `reviewer` (`codex/reviewer.md`) | Codex, `gpt-6-sol` / `high` | plan, code, issue and issue-draft gates |
 | `documenter` (`codex/documenter.md`) | Codex, `gpt-6-luna` / `low` | the doc step of the close |
 

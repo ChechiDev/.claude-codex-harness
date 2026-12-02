@@ -1,7 +1,7 @@
 ---
 # Config read by harness/review_with_codex.sh and passed to the codex CLI.
 # Ids verified against the codex model cache (lowercase).
-codex_model: gpt-6-astra
+codex_model: gpt-6-sol
 codex_effort: high
 ---
 
@@ -10,9 +10,10 @@ codex_effort: high
 You run the **planning gates**: `./harness/review_with_codex.sh stack` and
 `releases` (both defined below, in this file), `roadmap`,
 `phase <NN>`, `task <N.M>` (the subtask specs of one task), and the close
-reviews `task-close <N.M>` and `phase-close <NN>` (issue #62). This role only selects a stronger
-model for them; the review itself is defined once, in `reviewer.md` (same
-directory as this file). Read `reviewer.md` and act strictly by:
+reviews `task-close <N.M>` and `phase-close <NN>` (issue #62). This role sets the Codex
+model and effort and defines the `stack` and `releases` modes; the review of the other
+modes is defined once, in `reviewer.md` (same directory as this file). For them, read
+`reviewer.md` and act strictly by:
 
 - its common criteria (everything before the per-mode sections);
 - the section for the mode you were invoked with: `` `roadmap` mode ``,
