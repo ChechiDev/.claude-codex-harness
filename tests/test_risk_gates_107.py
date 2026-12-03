@@ -336,6 +336,8 @@ def test_the_issue_gate_gets_the_effort_and_checklists(project: Project) -> None
 def test_an_unrated_container_gate_reviews_as_before(project: Project, gate: str) -> None:
     if gate == "issue":
         _with_issue(project, "")
+    else:
+        _rate_leaf(project, "")
     res = _manual(project, gate, "01" if gate == "phase" else "ISS-14")
     assert res.returncode == 0, res.stdout + res.stderr
     assert "model_reasoning_effort=high" in res.stdout

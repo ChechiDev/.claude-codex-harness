@@ -140,7 +140,8 @@ one at a time only if something no longer fits, and has `claude-planner` write o
 of this task (`docs/plan/phase-01-<slug>/<N.M.K>-<slug>.md`: `files:` with 1-3
 paths, or an empty `files:` only for a spec declaring
 `Test-only verification (no production behaviour change)` that changes no
-production file, acceptance criteria, description), then runs:
+production file, acceptance criteria written `- ACn | <criterion> | <test file>`,
+description, `## Context` with real paths), then runs:
 
 ```bash
 ./harness/review_with_codex.sh task 1.1
@@ -150,6 +151,10 @@ production file, acceptance criteria, description), then runs:
 |----------|------------------------|
 | `progress/task_review_1.1.md` (`TASK_APPROVED`) | every file the code needs is in `files:` (a missing one blocks the implementer later) |
 | `progress/plan_task_1.1.sha256` | acceptance criteria are concrete examples, not prose |
+
+Before calling Codex the gate (like `make check`) runs the
+[plan lint](architecture.md#plan-lint-and-spec-budget): fix what it reports in the
+specs.
 
 ## 4. Plan gate for a subtask
 

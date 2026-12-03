@@ -52,6 +52,13 @@ closes (single commit). The `implementer` (Claude subagent) writes the code.
   subtask may have an empty `files:` only if its spec declares
   `Test-only verification (no production behaviour change)` and it changes no
   production file.
+- ✅ **Plan lint**: `make check` checks every open spec, and the task, issue and
+  whole-phase gates their own (`depends:` cycles; a file shared within a task or issue with no
+  `depends:` order; a criterion not written `- ACn | <criterion> | <test file>`; a
+  missing `## Context` path that no other open subtask creates). FAIL while the gate has not sealed the spec, WARN once
+  sealed; done, baseline and unchanged legacy subtasks are exempt. A spec over ~10 KB
+  or 8 criteria, or with a decision/re-plan history heading, gets a WARN: split it, keep
+  only the current contract.
 
 ### Commit authorization (within the harness)
 

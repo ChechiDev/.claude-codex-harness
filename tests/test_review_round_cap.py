@@ -14,7 +14,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import LEAF_ID, Project
+from conftest import DECLARED, LEAF_ID, Project
 
 
 def _fake_codex(tmp: Path, verdict: str = "APPROVED") -> dict[str, str]:
@@ -50,6 +50,16 @@ def code_ready(project: Project) -> Project:
     project.set_verdict("code", "CHANGES_REQUESTED")
     project.commit_all("base")
     return project
+
+
+def _write_leaf_spec(project: Project) -> None:
+    """The spec file of the fixture's leaf: validate and the phase gate lint it (3b)."""
+    project.write(
+        f"docs/plan/phase-01-users/{LEAF_ID}-user-entity.md",
+        f"# {LEAF_ID} User entity\n- status: in_progress\n- layer: domain\n- depends: none\n"
+        f"- files:\n  - {DECLARED}\n"
+        f"- acceptance:\n  - AC1 | works | tests/acceptance/test_{LEAF_ID}.py::test_ac1\n",
+    )
 
 
 def _code_gate(project: Project, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
@@ -148,6 +158,7 @@ def test_an_approval_resets_the_count(code_ready: Project, tmp_path: Path) -> No
 
 
 def test_phase_gate_is_capped_too(code_ready: Project, tmp_path: Path) -> None:
+    _write_leaf_spec(code_ready)
     _rejected(code_ready, 3, gate="phase", name="phase-01")
     res = code_ready.run("review_with_codex.sh", None, "phase", "01", env=_fake_codex(tmp_path))
     assert res.returncode != 0

@@ -84,6 +84,9 @@ When `harness.toml` `[git]` uses `{ticket}` (for example
 
 ## Description
 Pure function that splits an address at its single '@'…
+
+## Context
+- `include/<name>/` holds the other public headers; follow their style.
 ```
 
 - `status` ∈ `pending | in_progress | done | blocked | baseline` (`baseline`: already built before the harness; only the phase gate reviews it).
@@ -94,7 +97,9 @@ Pure function that splits an address at its single '@'…
   only for a spec declaring `Test-only verification (no production behaviour change)`
   that changes no production file.
   Unit tests (`tests/unit/`) are not declared.
-- `acceptance:` observable criteria, one test each; Codex writes those tests.
+- `acceptance:` observable criteria, one test each, written
+  `- ACn | <criterion> | <test file>[::<selector>]` (a project-relative test file;
+  it need not exist yet). Codex writes those tests.
 - `changelog:` ∈ `added | changed | fixed | removed | security` (comma-separated)
   or `none: <why>`, and `incompatible:` ∈ `no | yes: <what breaks for users>`: what
   the subtask changes for the project's users (`CHANGELOG.md`). Required (the task
@@ -106,6 +111,16 @@ Pure function that splits an address at its single '@'…
   `risk: high` unit but never changes its model.
   A `files:` entry matching `high_risk_paths` or a surface's `paths` raises the
   rating whatever the spec says, and lowering a sealed rating fails `make check`.
+- `## Context` (after `## Description`): bullets naming the real paths the
+  implementer must read.
+- **Plan lint** (`make check` on every open subtask, the task, issue and
+  whole-phase gates on their own; done, baseline and unchanged legacy exempt): no
+  `depends:` cycle; a file two subtasks of one task or issue declare needs a
+  `depends:` order between them; every criterion has its text and test; every path
+  in a `## Context` bullet exists in the project or is (or holds a file) in another
+  open subtask's `files:`. It fails a spec its gate has not sealed yet and warns on a sealed one.
+- **Spec budget** (warning only): at most ~10 KB and 8 criteria (else split the
+  subtask), and no decision or re-plan history headings in the spec.
 
 <!-- plan:index:start -->
 <!-- plan:index:end -->

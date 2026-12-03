@@ -101,6 +101,23 @@ user, never run a gate, never set or change a `status:` (except writing
 
 After writing, run `make plan` and `make check` and fix any plan error they report.
 
+## Spec checklist and budget
+
+`make check` and the task/issue gate check every open spec; a spec its gate has
+not sealed yet FAILs on any of these:
+
+- no `depends:` cycle (a subtask never depends on itself);
+- a file shared by two subtasks of the same task or issue in `files:`: order them
+  with `depends:` (direct or through another subtask), or merge the work;
+- every criterion has its test: `- ACn | <criterion> | <test path>`;
+- every `## Context` path exists in the project, or another open subtask
+  declares it in `files:` (no path outside the project).
+
+Budget (WARN): a spec stays under ~10 KB and 8 criteria; past that, split the
+subtask. A spec states the current contract only: no kickoff decisions, decision
+log or `Re-plan after round N` history (that stays in the verdict files and git);
+a decision the user took is written as the requirement it sets.
+
 ## Missing information: ask, never assume
 
 If the brief does not answer something the plan needs (scope, stack, an id, a
@@ -165,3 +182,6 @@ questions -> <q1> | <q2> | …
   `docs/stack.md`, `docs/releases.md` and the `## Project context` section of `CLAUDE.md`.
 - ❌ Never write `CHANGELOG.md` or `changelog.d/`: Codex writes the fragments.
 - ❌ Never talk to the user: questions go back to the leader.
+- ❌ Never read `harness/` or `.claude/codex/` (the toolkit's code and Codex's
+  roles): the formats are in this file and `docs/plan/PLAN.md`, and `make plan` /
+  `make check` name every problem.
