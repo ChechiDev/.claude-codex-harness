@@ -126,7 +126,18 @@ def test_gate_sh_ignores_approved_substrings(project: Project) -> None:
     assert res.returncode == 1
 
 
+def _write_leaf_spec(project: Project) -> None:
+    """The spec file of the fixture's leaf: validate and the phase gate lint it (3b)."""
+    project.write(
+        f"docs/plan/phase-01-users/{LEAF_ID}-user-entity.md",
+        f"# {LEAF_ID} User entity\n- status: in_progress\n- layer: domain\n- depends: none\n"
+        f"- files:\n  - {DECLARED}\n"
+        f"- acceptance:\n  - AC1 | works | tests/acceptance/test_{LEAF_ID}.py::test_ac1\n",
+    )
+
+
 def test_harness_validate_counts_work_units(project: Project) -> None:
+    _write_leaf_spec(project)
     res = subprocess.run(
         [sys.executable, str(TOOLKIT / "lib/_harness.py"), "validate"],
         cwd=project.root,
