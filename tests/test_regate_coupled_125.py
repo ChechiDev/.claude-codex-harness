@@ -344,25 +344,25 @@ def _flat_text(path: Path) -> str:
 
 
 def test_reviewer_allows_the_regate_exception_in_task_mode_too() -> None:
-    text = _flat_text(TOOLKIT / "codex" / "reviewer.md")
+    text = _flat_text(TOOLKIT / "codex" / "regate-rules.md")  # delivery 4
     assert "in `roadmap`, `phase`, `task` and `issue` modes" in text
 
 
 def test_reviewer_defines_the_cascade_and_the_third_run_of_every_regate() -> None:
-    text = _flat_text(TOOLKIT / "codex" / "reviewer.md")
+    text = _flat_text(TOOLKIT / "codex" / "regate-rules.md")  # delivery 4
     assert "pending re-gates below" in text
     assert "In-progress re-gate, in `roadmap`, `phase`, `task` and `issue` modes" in text
     assert "changed test configuration" in text
 
 
 def test_reviewer_defines_the_replan() -> None:
-    text = _flat_text(TOOLKIT / "codex" / "reviewer.md")
+    text = _flat_text(TOOLKIT / "codex" / "plan-mode.md")  # delivery 4
     assert "**Re-plan" in text
     assert "read-only copy of the sealed oracle" in text
 
 
 def test_planner_stack_mode_takes_the_cascade_and_the_third_run() -> None:
-    text = _flat_text(TOOLKIT / "codex" / "codex-planner.md")
+    text = _flat_text(TOOLKIT / "codex" / "stack-mode.md")  # delivery 4
     assert "pending re-gates below" in text
     assert "in-progress re-gate" in text
 

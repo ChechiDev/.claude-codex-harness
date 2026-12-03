@@ -48,9 +48,17 @@ def _common_section() -> str:
 
 
 def _gate_section(name: str) -> str:
-    match = re.search(rf"^## `{name}` mode$(.*?)(?=^## `|\Z)", REVIEWER.read_text(), re.M | re.S)
+    """A gate's section in codex/<name>-mode.md, plus the spec checks it reads (delivery 4)."""
+    text = (REVIEWER.parent / f"{name}-mode.md").read_text()
+    match = re.search(rf"^## `{name}` mode$(.*?)(?=^## `|\Z)", text, re.M | re.S)
     assert match is not None, name
-    return match.group(1)
+    shared = REVIEWER.parent / "spec-checks.md"
+    return match.group(1) + (shared.read_text() if f"`{shared.name}`" in text else "")
+
+
+def _reviewer_texts() -> str:
+    """Every file of the reviewer roles: the common part, the modes and the shared parts."""
+    return "".join(p.read_text() for p in sorted(REVIEWER.parent.glob("*.md")))
 
 
 def _rules(text: str) -> list[str]:
@@ -112,7 +120,7 @@ def test_red_state_exception_names_both_markers() -> None:
 
 
 def test_red_state_exception_is_self_contained() -> None:
-    assert "AGENTS.md exceptions" not in _flat(REVIEWER.read_text())
+    assert "AGENTS.md exceptions" not in _flat(_reviewer_texts())
 
 
 def test_failing_assertion_for_a_red_state_is_forbidden() -> None:

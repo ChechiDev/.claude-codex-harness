@@ -535,7 +535,8 @@ def test_the_reviewer_checks_the_rating_and_applies_the_checklists() -> None:
 
 
 def test_the_planner_checks_the_rating_at_phase_and_task_gates() -> None:
-    text = (CODEX / "codex-planner.md").read_text(encoding="utf-8")
+    # Delivery 4: the planner reads the common part of reviewer.md, which holds the rule.
+    text = (CODEX / "reviewer.md").read_text(encoding="utf-8")
     assert "## Risk and surfaces (issue #44)" in text
     section = text.split("## Risk and surfaces (issue #44)", 1)[1]
     assert "understated" in section

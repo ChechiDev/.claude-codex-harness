@@ -587,10 +587,11 @@ def test_routing_tables_cover_the_task_flow(doc: str) -> None:
 
 
 def test_reviewer_defines_the_new_modes() -> None:
-    text = (TOOLKIT / "codex/reviewer.md").read_text()
-    assert "## `task` mode" in text
-    assert "## `task-close` and `phase-close` modes" in text
-    assert "traceability matrix" in text.lower()
+    # Delivery 4: one file per mode.
+    assert "## `task` mode" in (TOOLKIT / "codex/task-mode.md").read_text()
+    close = (TOOLKIT / "codex/close-mode.md").read_text()
+    assert "## `task-close` and `phase-close` modes" in close
+    assert "traceability matrix" in close.lower()
 
 
 def test_cost_is_documented() -> None:

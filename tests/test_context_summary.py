@@ -47,7 +47,7 @@ def test_implementer_report_has_summary() -> None:
 
 @pytest.mark.parametrize("mode", ["plan", "code"])
 def test_reviewer_verdict_has_summary_and_mapping(mode: str) -> None:
-    text = REVIEWER.read_text()
+    text = (REVIEWER.parent / f"{mode}-mode.md").read_text()  # delivery 4: one file per mode
     heading = {"plan": "# Plan review — subtask", "code": "# Code review — subtask"}[mode]
     block = text.split(heading, 1)[1].split("```", 1)[0]
     assert "## Summary" in block
@@ -55,8 +55,12 @@ def test_reviewer_verdict_has_summary_and_mapping(mode: str) -> None:
 
 
 def test_reviewer_keeps_verdict_tokens() -> None:
-    text = REVIEWER.read_text()
-    for token in ("PLAN_APPROVED", "APPROVED", "CHANGES_REQUESTED"):
+    for mode, token in (
+        ("plan", "PLAN_APPROVED"),
+        ("code", "APPROVED"),
+        ("plan", "CHANGES_REQUESTED"),
+    ):
+        text = (REVIEWER.parent / f"{mode}-mode.md").read_text()  # delivery 4: one file per mode
         assert re.search(rf"\b{token}\b", text)
 
 

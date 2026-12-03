@@ -386,9 +386,16 @@ codex_effort: high
 | `codex/reviewer.md` | `gpt-6-sol` / `high` | `plan`, `code`, `issue`, `issue-draft` |
 | `codex/documenter.md` | `gpt-6-luna` / `low` | `doc` |
 
-`codex-planner.md` sets its own model and effort in its header. For its planning
-modes it applies `reviewer.md`'s common criteria, the section of the mode and its
-hard rules; the `stack` and `releases` modes are defined in `codex-planner.md` itself.
+`codex-planner.md` sets its own model and effort in its header; the review itself is
+defined once for both roles. `reviewer.md` holds the common part (criteria, risk rating,
+hard rules) and each mode has its own file, `codex/<mode>-mode.md` (`close-mode.md` for
+`task-close` and `phase-close`), which the gate prompt names. Two files are shared:
+`spec-checks.md` (the checks of a subtask spec, for `phase`, `task` and `issue`) and
+`regate-rules.md` (read only when a re-gate reports a counterfactual run). A review gate
+reads its role, its mode's file and what the prompt lists, never the other modes
+(`doc` reads `documenter.md` alone); no gate reads
+`feature_list.json`, `progress/history.md`, `progress/review_history/` or
+`harness/WORKFLOW.md` unless its prompt names one (the roles' "What not to read").
 
 `codex_effort` accepts `low`, `medium`, `high` or `xhigh`; any other value is
 not passed. The header effort is the minimum: the risk rating may raise it (to

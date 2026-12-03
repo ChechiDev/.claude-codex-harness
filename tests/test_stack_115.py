@@ -543,7 +543,7 @@ def test_planner_reads_and_writes_the_stack() -> None:
 
 
 def test_codex_planner_defines_the_stack_mode() -> None:
-    text = (TOOLKIT / "codex/codex-planner.md").read_text()
+    text = (TOOLKIT / "codex/stack-mode.md").read_text()  # delivery 4: one file per mode
     assert "`stack` mode" in text
     for needle in ("STACK_APPROVED", "CHANGES_REQUESTED", "progress/stack_review.md"):
         assert needle in text, needle
@@ -675,7 +675,7 @@ def test_existing_project_with_an_approved_plan_only_warns(plan: Plan, evidence:
 
 
 def test_codex_planner_extends_the_regate_exception_to_stack() -> None:
-    text = (TOOLKIT / "codex/codex-planner.md").read_text()
+    text = (TOOLKIT / "codex/stack-mode.md").read_text()  # delivery 4: one file per mode
     stack = text.split("## `stack` mode", 1)[1]
     assert "overrides" in stack and "HARNESS_ASSUME_APPROVED=stack" in stack
 
