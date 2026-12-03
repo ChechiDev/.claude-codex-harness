@@ -243,6 +243,17 @@ every manifest that owns the file, atomically, and only through the gate:
    file matches its updated owner manifest; an undeclared change still fails.
 5. The guard only lets the seal step rewrite owner manifests for paths in the
    approved, issue-sealed `migrates:` of the leaf being sealed.
+6. **Close commit** (`lib/_close_scope.py`). `migrates:` entries are paths,
+   never subtask ids. The close manifest of the leaf admits the declared oracles
+   and the owner manifests named by its migration record, and only when: the
+   declared list equals the issue snapshot, which matches the issue seal; the
+   complete record of that leaf holds exactly those paths; each oracle hashes to
+   the record's new hash; each owner (a canonical `progress/acceptance_<id>.sha256`)
+   is in `HEAD` listing the oracle with the old hash, and its bytes now are that
+   blob with only those digests replaced. Otherwise none of them is admitted (fail
+   closed); the seal trust model of 3.5 still applies. The record
+   `progress/oracle_migrations/ISS-14.1.json` and its archives
+   `ISS-14.1.superseded-<k>.json` are the leaf's own bookkeeping.
 
 ### 3.5 Draft seal (new issues)
 
@@ -273,6 +284,12 @@ harness issue for all seal types at once (section 10).
    (all pages of the REST listing, no search-index lag), matches the token, and
    finishes with the issue it finds instead of creating a duplicate (final review,
    follow-up c).
+4. on success removes the draft, its verdict, its seal and the verdict's receipt
+   `progress/verdict_issue_draft_review.md.sha256`. The draft gate's history
+   `progress/review_history/issue-draft.md` stays and rides the next close commit
+   (its manifest admits it by that exact name, and a draft receipt only while
+   `progress/issue_draft_review.md` is absent: an orphan left by an older publish,
+   or its removal).
 
 On import (`make issue`), an issue with zero or more than one known type label
 is rejected: the type must be unambiguous.

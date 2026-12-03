@@ -58,6 +58,8 @@ BASE = "origin/main"
 DRAFT = Path("progress/issue_draft.md")
 DRAFT_REVIEW = Path("progress/issue_draft_review.md")
 DRAFT_SEAL = Path("progress/issue_draft.sha256")
+# The gate receipt of the draft verdict (_verdict.receipt_rel): it goes with the verdict.
+DRAFT_RECEIPT = Path("progress/verdict_issue_draft_review.md.sha256")
 TEMPLATE = Path(__file__).resolve().parent / "issue_template.md"
 RE_VERDICT = re.compile(r"^\*\*Verdict:\*\*[ \t]*(\w+)[ \t]*$", re.MULTILINE)
 
@@ -962,7 +964,7 @@ def _published(attempt: Item) -> str | None:
 
 
 def _finish_publish(url: str, note: str) -> int:
-    for path in (DRAFT, DRAFT_REVIEW, DRAFT_SEAL, _publish_marker()):
+    for path in (DRAFT, DRAFT_REVIEW, DRAFT_SEAL, DRAFT_RECEIPT, _publish_marker()):
         path.unlink(missing_ok=True)
     say("OK", f"issue {note}: {url}")
     return 0

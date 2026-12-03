@@ -9,8 +9,19 @@ widens the scope: a foreign path is the human's to move out, not ours to absorb.
 Allowed for subtask X (N.M.K or ISS-n.k), owner O (task N.M or issue ISS-n):
   production   the spec's `files:` (normalized; a path with `..` is never allowed)
   unit tests   anything under tests/unit/ (the implementer's, not tied to one id)
-  oracle       tests/acceptance/test_<id>.<ext> + progress/acceptance_<id>.sha256,
-               for X and every id in its `migrates:`
+  oracle       tests/acceptance/test_<X>.<ext> + progress/acceptance_<X>.sha256
+  migration    (issues lane, docs/design/issues-lane.md 3.4) `migrates:` lists oracle
+               PATHS. Admitted only when the list equals the one frozen at the issue
+               gate (progress/issue_migrations_ISS-n.json) and the complete migration
+               record progress/oracle_migrations/X.json holds exactly those paths: the
+               declared oracles (each at the record's new hash) and the owner manifests
+               the record names (canonical progress/acceptance_<id>.sha256 in HEAD,
+               changed only by those digests; see _migrated). Else nothing admitted.
+               The leaf's own record and its archives X.superseded-<k>.json always.
+  issue draft  (decision 2026-12-03) what `issue.sh publish` leaves of the draft gate:
+               progress/review_history/issue-draft.md, and the receipt
+               progress/verdict_issue_draft_review.md.sha256 only while its verdict
+               progress/issue_draft_review.md is not on disk (an orphan or its removal).
   plan         the leaf spec, docs/plan/PLAN.md, feature_list.json and, for an
                issue, its header docs/plan/issues/ISS-n-<slug>.md
   reference    docs/reference/X-<slug>.md
@@ -52,6 +63,7 @@ Usage (cwd = project root):
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -66,6 +78,12 @@ import _harness
 import _plan_seal
 
 RE_LEAF_ID = re.compile(r"^(?:\d+\.\d+\.\d+|ISS-\d+\.\d+)$")
+# A `migrates:` entry (sync_plan.RE_ACCEPTANCE_PATH) and an owner manifest of one.
+RE_MIGRATED = re.compile(r"tests/acceptance/test_[^/]+")
+RE_OWNER_SEAL = re.compile(r"progress/acceptance_[^/]+\.sha256")
+DRAFT_HISTORY = "progress/review_history/issue-draft.md"
+DRAFT_RECEIPT = "progress/verdict_issue_draft_review.md.sha256"
+DRAFT_VERDICT = "progress/issue_draft_review.md"
 STAGED_IGNORED = {" ", "?", "!"}
 FIXED = frozenset(
     {
@@ -159,7 +177,7 @@ def _oracle_patterns(ident: str) -> list[str]:
     return [rf"tests/acceptance/test_{esc}\.[^/.]+", rf"progress/acceptance_{esc}\.sha256"]
 
 
-def _patterns(sid: str, owner: str, kind: str, migrates: Iterable[str]) -> re.Pattern[str]:
+def _patterns(sid: str, owner: str, kind: str) -> re.Pattern[str]:
     esc, own = re.escape(sid), re.escape(owner)
     parts = [
         r"tests/unit/.+",
@@ -169,14 +187,134 @@ def _patterns(sid: str, owner: str, kind: str, migrates: Iterable[str]) -> re.Pa
         rf"progress/review_history/{esc}\.md",
         rf"progress/pr_{own}\.md",
         rf"changelog\.d/{own}\.md",
+        rf"progress/oracle_migrations/{esc}(?:\.superseded-[1-9]\d*)?\.json",
         *_oracle_patterns(sid),
     ]
     if kind == "issue":
         parts.append(rf"docs/plan/issues/{own}-[^/]+\.md")
-    for mid in migrates:
-        if RE_LEAF_ID.match(mid):
-            parts += _oracle_patterns(mid)
     return re.compile("|".join(f"(?:{p})" for p in parts), re.DOTALL)
+
+
+def _read_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _migrated(sid: str, kind: str, owner: str, leaf: dict[str, Any], root: Path | None) -> set[str]:
+    """The oracles <sid> migrated and their owner manifests (issues-lane 3.4), fail-closed:
+    nothing unless the declared paths are canonical oracle paths, equal the issue-gate
+    snapshot (itself matching the issue seal) and the complete migration record of <sid>;
+    every oracle holds the record's new hash; every owner manifest is in HEAD listing the
+    oracle with its old hash and differs from HEAD only by the record's replacements."""
+    raw = [str(m) for m in leaf.get("migrates") or []]
+    if kind != "issue" or root is None or not _declared_ok(root, owner, sid, raw):
+        return set()
+    paths = _record_paths(root, sid, raw)
+    if paths is None or not all(_holds(root / rel, e["new"]) for rel, e in paths.items()):
+        return set()
+    owners = {o for entry in paths.values() for o in entry["owners"]}
+    if not all(_owner_ok(root, o, paths) for o in sorted(owners)):
+        return set()
+    return set(paths) | owners
+
+
+def _declared_ok(root: Path, owner: str, sid: str, raw: list[str]) -> bool:
+    canonical = all(_safe(m) == m and RE_MIGRATED.fullmatch(m) for m in raw)
+    return bool(raw) and canonical and _snapshot_ok(root, owner, sid, raw)
+
+
+def _holds(target: Path, digest: str) -> bool:
+    """A regular file (not a link) whose bytes hash to <digest>."""
+    try:
+        return not target.is_symlink() and target.is_file() and _sha256(target) == digest
+    except OSError:
+        return False
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _snapshot_ok(root: Path, owner: str, sid: str, declared: list[str]) -> bool:
+    """The issue-gate snapshot lists exactly `declared` for <sid> and matches the issue seal."""
+    snapshot = root / "progress" / f"issue_migrations_{owner}.json"
+    seal = root / "progress" / f"plan_issue_{owner}.sha256"
+    try:
+        text = snapshot.read_text("utf-8")
+        sealed = _plan_seal.read(seal).get(snapshot.relative_to(root).as_posix())
+        lists = json.loads(text)
+    except (OSError, ValueError):
+        return False
+    if sealed is None or sealed != hashlib.sha256(text.encode("utf-8")).hexdigest():
+        return False
+    approved = lists.get(sid) if isinstance(lists, dict) else None
+    return isinstance(approved, list) and sorted(map(str, approved)) == sorted(declared)
+
+
+def _record_paths(root: Path, sid: str, declared: list[str]) -> dict[str, Any] | None:
+    """The `paths` of the complete migration record of <sid>, when they are exactly the
+    declared ones and every entry is well formed (owners: canonical manifests)."""
+    record = _read_json(root / "progress" / "oracle_migrations" / f"{sid}.json")
+    if not isinstance(record, dict) or record.get("complete") is not True:
+        return None
+    paths = record.get("paths")
+    if record.get("leaf") != sid or not isinstance(paths, dict) or set(paths) != set(declared):
+        return None
+    for entry in paths.values():
+        owners = entry.get("owners") if isinstance(entry, dict) else None
+        if (
+            not isinstance(owners, list)
+            or not owners
+            or not all(isinstance(entry.get(k), str) for k in ("old", "new"))
+            or not all(
+                isinstance(o, str) and _safe(o) == o and RE_OWNER_SEAL.fullmatch(o) for o in owners
+            )
+        ):
+            return None
+    return paths
+
+
+def _owner_ok(root: Path, manifest: str, paths: dict[str, Any]) -> bool:
+    """<manifest> is a regular file in HEAD whose bytes now are exactly the HEAD blob
+    with old -> new applied to the migrated oracles the record says it owns (each listed
+    once in HEAD with its old hash), as _migrate._rewrite_owners writes it."""
+    target = root / manifest
+    res = subprocess.run(
+        ["git", "cat-file", "blob", f"HEAD:./{manifest}"],
+        cwd=root,
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0 or target.is_symlink() or not target.is_file():
+        return False
+    try:
+        current = target.read_bytes()
+        lines = [ln for ln in res.stdout.decode("utf-8").splitlines() if ln.strip()]
+    except (OSError, UnicodeDecodeError):
+        return False
+    pairs = [ln.split(maxsplit=1) for ln in lines]
+    listed = [pair[1] for pair in pairs if len(pair) == 2]  # noqa: PLR2004
+    if len(listed) != len(lines) or len(set(listed)) != len(listed):
+        return False
+    old = dict((rel, digest) for digest, rel in pairs)
+    owned = {rel: e for rel, e in paths.items() if manifest in e["owners"]}
+    if any(old.get(rel) != e["old"] for rel, e in owned.items()):
+        return False
+    out = [
+        f"{owned[rel]['new']}  {rel}" if rel in owned else ln
+        for ln, (_, rel) in zip(lines, pairs, strict=True)
+    ]
+    return current == ("\n".join(out) + "\n").encode("utf-8")
+
+
+def _draft_leftovers(root: Path | None) -> set[str]:
+    """What `issue.sh publish` leaves of the draft gate (decision 2026-12-03)."""
+    out = {DRAFT_HISTORY}
+    if root is not None and not os.path.lexists(root / DRAFT_VERDICT):
+        out.add(DRAFT_RECEIPT)
+    return out
 
 
 def _chain(sid: str, kind: str, owner: str, leaf: dict[str, Any], root: Path | None) -> set[str]:
@@ -296,8 +434,8 @@ class Manifest:
         spec = str(leaf.get("spec") or "")
         exact = {_safe(rel) for rel in [*declared, spec]}
         self.exact = (exact - {None}) | FIXED | _chain(sid, kind, owner, leaf, root)
-        migrates = [str(m) for m in leaf.get("migrates") or []]
-        self.pattern = _patterns(sid, owner, kind, migrates)
+        self.exact |= _migrated(sid, kind, owner, leaf, root) | _draft_leftovers(root)
+        self.pattern = _patterns(sid, owner, kind)
 
     def allows(self, path: str) -> bool:
         return path in self.exact or self.pattern.fullmatch(path) is not None

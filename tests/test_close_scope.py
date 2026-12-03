@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -189,10 +190,190 @@ def test_issue_leaf(repo: Path) -> None:
     )
 
 
-def test_migrated_oracle_is_allowed(repo: Path) -> None:
-    _write(repo, "tests/acceptance/test_1.1.10.py", "changed\n")
-    _write(repo, "progress/acceptance_1.1.10.sha256")
-    assert cs.check(repo, "1.1.1", _leaf(migrates=["1.1.10"])).ok
+MIGRATED = "tests/acceptance/test_1.1.10.py"
+OWNER_SEAL = "progress/acceptance_1.1.10.sha256"
+RECORD = "progress/oracle_migrations/ISS-7.2.json"
+SNAPSHOT = "progress/issue_migrations_ISS-7.json"
+ISSUE_SEAL = "progress/plan_issue_ISS-7.sha256"
+BLOCKED = (OWNER_SEAL, MIGRATED)
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _snapshot(root: Path, lists: dict[str, list[str]]) -> None:
+    """The issue-gate snapshot and the issue seal that lists it."""
+    text = json.dumps(lists)
+    _write(root, SNAPSHOT, text)
+    _write(root, ISSUE_SEAL, f"{_sha(text)}  {SNAPSHOT}\n")
+
+
+def _record(root: Path, paths: dict[str, Any], leaf: str = "ISS-7.2") -> None:
+    _write(root, RECORD, json.dumps({"leaf": leaf, "complete": True, "paths": paths}))
+
+
+def _migration(
+    root: Path, paths: list[str] | None = None, *, snapshot: list[str] | None = None
+) -> dict[str, Any]:
+    """ISS-7.2 declaring `paths` (default [MIGRATED]) in `migrates:`, as its plan gate
+    leaves it: OWNER_SEAL (committed, listing MIGRATED and another oracle) re-sealed,
+    MIGRATED rewritten, the record and the issue-gate snapshot (`snapshot` if given)."""
+    paths = [MIGRATED] if paths is None else paths
+    other = f"{_sha('y')}  tests/acceptance/test_1.1.10b.py\n"
+    _write(root, OWNER_SEAL, f"{_sha('x\n')}  {MIGRATED}\n{other}")
+    _git(root, "add", OWNER_SEAL)
+    _git(root, "commit", "-q", "-m", "seal 1.1.10")
+    _write(root, MIGRATED, "migrated\n")
+    _write(root, OWNER_SEAL, f"{_sha('migrated\n')}  {MIGRATED}\n{other}")
+    entry = {"old": _sha("x\n"), "new": _sha("migrated\n"), "owners": [OWNER_SEAL]}
+    _record(root, {p: entry for p in paths})
+    _snapshot(root, {"ISS-7.2": paths if snapshot is None else snapshot})
+    return _leaf("ISS-7.2", spec=ISS_SPEC, phase="", issue="ISS-7", migrates=paths)
+
+
+def _entry(owners: list[str] | None = None) -> dict[str, Any]:
+    return {"old": _sha("x\n"), "new": _sha("migrated\n"), "owners": owners or [OWNER_SEAL]}
+
+
+def test_migrated_oracle_paths_are_allowed(repo: Path) -> None:
+    """`migrates:` lists paths (sync_plan): the migrated oracles, the owner manifests the
+    plan gate re-sealed and the leaf's migration record belong to its close."""
+    leaf = _migration(repo)
+    _write(repo, "progress/oracle_migrations/ISS-7.2.superseded-1.json", "{}")
+    report = cs.check(repo, "ISS-7.2", leaf)
+    assert report.ok, report.explain()
+    assert {MIGRATED, OWNER_SEAL, RECORD} <= set(report.allowed)
+
+
+def test_migrate_ids_no_longer_widen_the_manifest(repo: Path) -> None:
+    """A subtask id is not a `migrates:` entry (only paths are): it admits nothing."""
+    _write(repo, MIGRATED, "changed\n")
+    _write(repo, OWNER_SEAL)
+    assert cs.check(repo, "1.1.1", _leaf(migrates=["1.1.10"])).disallowed == BLOCKED
+
+
+def test_migration_without_the_issue_gate_snapshot_admits_nothing(repo: Path) -> None:
+    leaf = _migration(repo, snapshot=["tests/acceptance/test_1.1.11.py"])
+    assert cs.check(repo, "ISS-7.2", leaf).disallowed == BLOCKED
+    (repo / SNAPSHOT).unlink()
+    assert cs.check(repo, "ISS-7.2", leaf).disallowed == BLOCKED
+
+
+def test_a_snapshot_edited_after_the_issue_seal_admits_nothing(repo: Path) -> None:
+    leaf = _migration(repo)
+    _write(repo, SNAPSHOT, json.dumps({"ISS-7.2": [MIGRATED]}, indent=1))
+    assert cs.check(repo, "ISS-7.2", leaf).disallowed == BLOCKED
+    (repo / ISSUE_SEAL).unlink()
+    assert cs.check(repo, "ISS-7.2", leaf).disallowed == BLOCKED
+
+
+def test_migration_without_a_complete_record_admits_nothing(repo: Path) -> None:
+    leaf = _migration(repo)
+    (repo / RECORD).unlink()
+    assert cs.check(repo, "ISS-7.2", leaf).disallowed == BLOCKED
+    _write(repo, RECORD, json.dumps({"leaf": "ISS-7.2", "complete": False, "paths": {}}))
+    assert cs.check(repo, "ISS-7.2", leaf).disallowed == (OWNER_SEAL, MIGRATED)
+
+
+@pytest.mark.parametrize(
+    "paths",
+    [
+        {MIGRATED: _entry(), "tests/acceptance/test_1.1.11.py": _entry()},  # not declared
+        {MIGRATED: {"new": _sha("migrated\n"), "owners": [OWNER_SEAL]}},  # no old hash
+        {MIGRATED: {**_entry(), "owners": []}},  # no owner
+        {MIGRATED: {**_entry(), "new": _sha("other\n")}},  # oracle edited after approval
+        {MIGRATED: {**_entry(), "old": _sha("other\n")}},  # not its sealed old hash
+        {MIGRATED: _entry([OWNER_SEAL, "src/pkg/other.py"])},  # not a manifest
+        {MIGRATED: _entry([OWNER_SEAL, "progress/acceptance_1.1.10.sha256x"])},
+        {MIGRATED: _entry([OWNER_SEAL, "progress/../progress/acceptance_1.1.11.sha256"])},
+        {MIGRATED: _entry([OWNER_SEAL, "progress/acceptance_1.1.11.sha256"])},  # not its owner
+    ],
+)
+def test_a_record_that_does_not_match_the_gate_admits_nothing(
+    repo: Path, paths: dict[str, Any]
+) -> None:
+    leaf = _migration(repo)
+    _write(repo, "progress/acceptance_1.1.11.sha256", f"{_sha('z')}  tests/acceptance/z.py\n")
+    _git(repo, "add", "progress/acceptance_1.1.11.sha256")
+    _git(repo, "commit", "-q", "-m", "seal 1.1.11")
+    _record(repo, paths)
+    report = cs.check(repo, "ISS-7.2", leaf)
+    assert MIGRATED in report.disallowed and OWNER_SEAL in report.disallowed
+
+
+def test_a_record_of_another_leaf_admits_nothing(repo: Path) -> None:
+    leaf = _migration(repo)
+    _record(repo, {MIGRATED: _entry()}, leaf="ISS-7.3")
+    assert cs.check(repo, "ISS-7.2", leaf).disallowed == BLOCKED
+
+
+def test_an_owner_manifest_with_another_change_admits_nothing(repo: Path) -> None:
+    leaf = _migration(repo)
+    seal = repo / OWNER_SEAL
+    seal.write_text(seal.read_text().replace(_sha("y"), _sha("tampered")))
+    assert cs.check(repo, "ISS-7.2", leaf).disallowed == BLOCKED
+
+
+@pytest.mark.parametrize("how", ["reordered", "duplicated", "symlink"])
+def test_an_owner_manifest_not_rewritten_byte_for_byte_admits_nothing(repo: Path, how: str) -> None:
+    leaf = _migration(repo)
+    seal = repo / OWNER_SEAL
+    lines = seal.read_text().splitlines(keepends=True)
+    if how == "reordered":
+        seal.write_text("".join(reversed(lines)))
+    elif how == "duplicated":
+        seal.write_text(f"{_sha('stale')}  {MIGRATED}\n" + "".join(lines))
+    else:
+        _write(repo, "elsewhere.sha256", "".join(lines))
+        seal.unlink()
+        seal.symlink_to(repo / "elsewhere.sha256")
+    assert OWNER_SEAL in cs.check(repo, "ISS-7.2", leaf).disallowed
+    assert MIGRATED in cs.check(repo, "ISS-7.2", leaf).disallowed
+
+
+def test_an_owner_manifest_not_in_head_admits_nothing(repo: Path) -> None:
+    leaf = _migration(repo)
+    _git(repo, "rm", "-q", "--cached", OWNER_SEAL)
+    _git(repo, "commit", "-q", "-m", "drop")
+    assert cs.check(repo, "ISS-7.2", leaf).disallowed == BLOCKED
+
+
+def test_a_deleted_migrated_oracle_is_not_admitted(repo: Path) -> None:
+    leaf = _migration(repo)
+    (repo / MIGRATED).unlink()
+    assert cs.check(repo, "ISS-7.2", leaf).disallowed == BLOCKED
+
+
+def test_a_migrated_oracle_edited_after_its_seal_is_not_admitted(repo: Path) -> None:
+    leaf = _migration(repo)
+    _write(repo, MIGRATED, "edited after the plan gate\n")
+    assert cs.check(repo, "ISS-7.2", leaf).disallowed == BLOCKED
+
+
+def test_only_the_owner_manifests_of_the_record_are_allowed(repo: Path) -> None:
+    leaf = _migration(repo)
+    _write(repo, "progress/acceptance_1.1.11.sha256")
+    _write(repo, "tests/acceptance/test_1.1.11.py")
+    _write(repo, "progress/oracle_migrations/ISS-7.3.json")
+    assert cs.check(repo, "ISS-7.2", leaf).disallowed == (
+        "progress/acceptance_1.1.11.sha256",
+        "progress/oracle_migrations/ISS-7.3.json",
+        "tests/acceptance/test_1.1.11.py",
+    )
+
+
+@pytest.mark.parametrize(
+    "rel", ["tests/acceptance/../../src/pkg/other.py", "src/pkg/other.py", "/etc/passwd"]
+)
+def test_a_non_oracle_migrates_entry_admits_nothing(repo: Path, rel: str) -> None:
+    leaf = _migration(repo, [MIGRATED, rel])
+    _write(repo, "src/pkg/other.py", "changed\n")
+    assert cs.check(repo, "ISS-7.2", leaf).disallowed == (
+        OWNER_SEAL,
+        "src/pkg/other.py",
+        MIGRATED,
+    )
 
 
 def test_declared_paths_are_normalized_and_cannot_escape(repo: Path) -> None:
@@ -408,3 +589,55 @@ def test_a_tampered_seal_cannot_widen_the_manifest(repo: Path, listed: str) -> N
     _write(repo, listed, "changed\n")
     _write(repo, "progress/plan_phase_01.sha256", f"{'0' * 64}  {listed}\n")
     assert cs.check(repo, "1.1.1", _leaf()).disallowed == (listed,)
+
+
+# ── leftovers of the issue-draft gate (decision of 2026-12-03) ──────────────
+
+DRAFT_HISTORY = "progress/review_history/issue-draft.md"
+DRAFT_RECEIPT = "progress/verdict_issue_draft_review.md.sha256"
+
+
+def test_issue_draft_history_and_orphan_receipt_are_allowed(repo: Path) -> None:
+    """`issue.sh publish` removes the draft, its verdict and seal: the review history
+    of the draft gate and a receipt left without its verdict ride any close."""
+    _write(repo, "src/pkg/user.py", "changed\n")
+    _write(repo, DRAFT_HISTORY)
+    _write(repo, DRAFT_RECEIPT)
+    report = cs.check(repo, "1.1.1", _leaf())
+    assert report.ok, report.explain()
+    assert {DRAFT_HISTORY, DRAFT_RECEIPT} <= set(report.allowed)
+
+
+def test_deleting_the_draft_receipt_is_allowed(repo: Path) -> None:
+    _write(repo, DRAFT_RECEIPT)
+    _git(repo, "add", DRAFT_RECEIPT)
+    _git(repo, "commit", "-q", "-m", "receipt")
+    (repo / DRAFT_RECEIPT).unlink()
+    assert cs.check(repo, "1.1.1", _leaf()).ok
+
+
+def test_draft_receipt_of_a_live_draft_review_blocks(repo: Path) -> None:
+    """While the draft verdict exists the draft is not published: none of it is the close's."""
+    _write(repo, DRAFT_RECEIPT)
+    _write(repo, "progress/issue_draft_review.md")
+    assert cs.check(repo, "1.1.1", _leaf()).disallowed == (
+        "progress/issue_draft_review.md",
+        DRAFT_RECEIPT,
+    )
+
+
+@pytest.mark.parametrize(
+    "rel",
+    [
+        "progress/issue_draft.md",
+        "progress/issue_draft.sha256",
+        "progress/issue_draft_review.md",
+        "progress/review_history/issue-draft2.md",
+        "progress/review_history/issue-draft.md.bak",
+        "progress/verdict_issue_draft_review.md.sha256x",
+        "progress/verdict_issue_draft_review2.md.sha256",
+    ],
+)
+def test_nothing_wider_of_the_draft_is_allowed(repo: Path, rel: str) -> None:
+    _write(repo, rel)
+    assert cs.check(repo, "1.1.1", _leaf()).disallowed == (rel,)
