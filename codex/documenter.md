@@ -215,6 +215,8 @@ How to write it:
   steps and write the message: the harness's `make check` decides whether the
   commit is made.
 - Do not duplicate what the code already says; document the why and the contracts.
+- In projects that use ruff, Python blocks in docs must pass `ruff format`
+  (2 blank lines around defs).
 
 ## Output
 
