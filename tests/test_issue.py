@@ -478,6 +478,30 @@ def test_publish_creates_the_approved_draft(repo: Repo) -> None:
     assert not (repo.root / "progress/issue_draft.md").exists()
 
 
+def test_publish_removes_the_receipt_of_the_draft_verdict(repo: Repo) -> None:
+    """The verdict goes with the draft, so does its receipt (no stray-receipt WARN);
+    the review history of the draft gate stays (the close commits it)."""
+    _draft(repo, FRONT + GOOD_DRAFT_BODY)
+    receipt = repo.root / "progress/verdict_issue_draft_review.md.sha256"
+    history = repo.root / "progress/review_history/issue-draft.md"
+    receipt.write_text("0" * 64 + "  progress/issue_draft_review.md  issue-draft\n")
+    history.parent.mkdir(parents=True, exist_ok=True)
+    history.write_text("# Review history: draft\n")
+    res = repo.issue("publish")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert not receipt.exists()
+    assert not (repo.root / "progress/issue_draft_review.md").exists()
+    assert history.is_file()
+
+
+def test_a_refused_publish_keeps_the_receipt(repo: Repo) -> None:
+    _draft(repo, FRONT + GOOD_DRAFT_BODY, verdict="CHANGES_REQUESTED")
+    receipt = repo.root / "progress/verdict_issue_draft_review.md.sha256"
+    receipt.write_text("0" * 64 + "  progress/issue_draft_review.md  issue-draft\n")
+    assert repo.issue("publish").returncode == 1
+    assert receipt.is_file()
+
+
 @pytest.mark.e2e
 @pytest.mark.parametrize(
     ("text", "verdict", "seal", "error"),
