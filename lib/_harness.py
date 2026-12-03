@@ -414,7 +414,17 @@ def task_ready_problems(tid: str) -> list[str]:
     if index > 0 and not task_closed(ordered[index - 1], pid):
         before = ordered[index - 1]
         problems.append(f"task {before} is not TASK_CLOSE_APPROVED ({task_close(before)})")
-    return problems + _declaration_problems(_task_leaves(tid))
+    return problems + _declaration_problems(_task_leaves(tid)) + _lint(_task_leaves(tid))
+
+
+def _lint(units: list[Item]) -> list[str]:
+    """Plan lint (delivery 3b) of a gate's specs: prints its WARNs, returns its FAILs."""
+    import _plan_lint  # lazy: _plan_lint imports this module
+
+    fails, warns = _plan_lint.check(units, Path.cwd())
+    for warning in warns:
+        say("WARN", warning)
+    return fails
 
 
 def _declaration_problems(units: list[Item]) -> list[str]:
@@ -682,7 +692,8 @@ def phase_ready_problems(pid: str) -> list[str]:
 
 def _whole_phase_declarations(pid: str) -> list[str]:
     """A phase broken down whole has no task gate: its phase gate asks for the kickoff's
-    changelog declaration instead (releases, review rel1rev #5)."""
+    changelog declaration instead (releases, review rel1rev #5) and runs the plan lint
+    (delivery 3b)."""
     leaves_ = _phase_leaves(pid)
     if not leaves_:
         return []
@@ -690,7 +701,7 @@ def _whole_phase_declarations(pid: str) -> list[str]:
         tids = [str(t["id"]) for t in _tasks() if t.get("phase") == pid]
         if phase_seal(pid).is_file() or any(task_review(t).exists() for t in tids):
             return []  # the task flow: each task gate asks for its own specs
-    return _declaration_problems(leaves_)
+    return _declaration_problems(leaves_) + _lint(leaves_)
 
 
 def issue_ready_problems(iid: str) -> list[str]:
@@ -699,7 +710,8 @@ def issue_ready_problems(iid: str) -> list[str]:
         return [f"issue {iid} does not exist in docs/plan/issues/"]
     if not issue.get("subtasks"):
         return [f"issue {iid} has no subtasks yet: break it down first"]
-    return _declaration_problems([leaf for leaf in leaves() if leaf["issue"] == iid])
+    units = [leaf for leaf in leaves() if leaf["issue"] == iid]
+    return _declaration_problems(units) + _lint(units)
 
 
 def subtask_ready_problems(fid: str) -> list[str]:
@@ -867,9 +879,14 @@ def validate() -> int:
     import _review_risk  # lazy: _review_risk imports this module
 
     problems += _review_risk.problems(units, Path.cwd())
+    import _plan_lint  # lazy: _plan_lint imports this module
+
     changelog, changelog_warnings = _changelog.check(Path.cwd(), plan_data(), units)
     problems += changelog
+    lint, lint_warnings = _plan_lint.check(units, Path.cwd())
+    problems += lint
     warnings = files_limit_warnings(units) + _review_risk.warnings(units, Path.cwd())
+    warnings += lint_warnings
     for warning in warnings + changelog_warnings:
         say("WARN", warning)
     if not problems:

@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import LEAF_ID, Project, write_control
+from conftest import DECLARED, LEAF_ID, Project, write_control
 
 UV_CACHE = "/tmp/fake-uv-cache"
 
@@ -65,6 +65,20 @@ def test_full_access_is_an_explicit_override(project: Project) -> None:
     out = _manual(project, "plan", toml='sandbox = "danger-full-access"\n')
     assert "--sandbox danger-full-access" in out
     assert "writable_roots" not in out
+
+
+def _write_leaf_spec(project: Project) -> None:
+    """Phase 01 and the spec of the fixture's leaf: the phase gate lints it (3b)."""
+    project.write(
+        "docs/plan/phase-01-users.md",
+        "# Phase 01 — users\n- goal: g\n\n## 1.1 Users\n- layer: domain\n- goal: g.\n",
+    )
+    project.write(
+        f"docs/plan/phase-01-users/{LEAF_ID}-user-entity.md",
+        f"# {LEAF_ID} User entity\n- status: in_progress\n- layer: domain\n- depends: none\n"
+        f"- files:\n  - {DECLARED}\n"
+        f"- acceptance:\n  - AC1 | works | tests/acceptance/test_{LEAF_ID}.py::test_ac1\n",
+    )
 
 
 def _fake_codex(tmp: Path, verdict: str) -> Path:
@@ -151,6 +165,7 @@ def test_roadmap_gate_takes_no_id_and_names_the_plan_files(project: Project) -> 
 
 @pytest.mark.e2e
 def test_phase_gate_names_the_phase_and_its_verdict_file(project: Project) -> None:
+    _write_leaf_spec(project)
     out = _manual(project, "phase", "01")
     assert "Phase: phase" in out
     assert "progress/phase_review_01.md" in out
@@ -188,7 +203,7 @@ def test_approved_roadmap_gate_seals_the_roadmap(project: Project, tmp_path: Pat
 
 @pytest.mark.e2e
 def test_approved_phase_gate_seals_the_phase(project: Project, tmp_path: Path) -> None:
-    project.write("docs/plan/phase-01-users.md", "# Phase 01 — users\n- goal: g\n")
+    _write_leaf_spec(project)
     env = _codex_writing(tmp_path, "progress/phase_review_01.md", "PHASE_APPROVED")
     res = project.run("review_with_codex.sh", None, "phase", "01", env=env)
     assert res.returncode == 0, res.stdout + res.stderr
@@ -197,9 +212,11 @@ def test_approved_phase_gate_seals_the_phase(project: Project, tmp_path: Path) -
 
 @pytest.mark.e2e
 def test_rejected_phase_gate_does_not_seal(project: Project, tmp_path: Path) -> None:
-    project.write("docs/plan/phase-01-users.md", "# Phase 01 — users\n- goal: g\n")
+    _write_leaf_spec(project)
     env = _codex_writing(tmp_path, "progress/phase_review_01.md", "CHANGES_REQUESTED")
     project.run("review_with_codex.sh", None, "phase", "01", env=env)
+    verdict = (project.root / "progress/phase_review_01.md").read_text()
+    assert "CHANGES_REQUESTED" in verdict
     assert not (project.root / "progress/plan_phase_01.sha256").exists()
 
 

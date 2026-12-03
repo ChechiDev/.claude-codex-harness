@@ -155,6 +155,39 @@ docs/plan/issues/
 - Network (`gh`) only in explicit commands and `make status`'s queue block;
   `make check` and the hooks never use it.
 
+## Plan lint and spec budget
+
+`lib/_plan_lint.py` catches, without calling Codex, spec mistakes the planning
+gates would reject. It checks the subtasks that are not done, baseline or
+unchanged legacy: the whole plan in `make check`, their own specs in the task and
+issue gates and in the phase gate of a phase with specs and no task gate yet
+(cycles are searched in the full `depends:` graph, so an exempt legacy subtask can
+be named in one):
+
+- a `depends:` cycle, self-dependency included (done and baseline subtasks add no
+  edge);
+- a `files:` entry shared by two open subtasks of the same task or issue with no
+  `depends:` order between them, direct or transitive;
+- no acceptance criterion, or one not written
+  `- ACn | <criterion> | <test file>[::<selector>]` with a project-relative test
+  file (it need not exist yet);
+- a path in a `## Context` bullet that is outside the project, or neither exists nor
+  is declared (itself, or a file under it) in another open subtask's `files:`. Read
+  from local markdown links, backticked spans and prose words with a `/` and an
+  extension or trailing `/`, plus backticked bare file names with a known
+  extension; URLs, globs, placeholders and absolute paths in prose or code are
+  skipped.
+
+A finding **fails** while any subtask it names has a spec its phase, task or issue
+gate has not sealed (an unreadable seal counts as unsealed), and only **warns**
+once sealed, so work in flight is not blocked. The spec budget always warns: over
+~10 KB, more than 8 criteria (split the subtask), or a decisions, history,
+`Re-plan` or `Round N` heading (only headings are matched; the spec states the current contract; history stays
+in the verdict files and git).
+
+`claude-planner` follows the same checklist and never reads `harness/` or
+`.claude/codex/`: this is an instruction in its role, not a guard.
+
 ## Harness rules
 
 Enforced by the hooks in `settings.json` and by `make check`:
