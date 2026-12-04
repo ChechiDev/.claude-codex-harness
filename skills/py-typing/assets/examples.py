@@ -24,9 +24,12 @@ from typing import (
     Any,
     Literal,
     Never,
+    NotRequired,
     ParamSpec,
     Protocol,
+    Required,
     Self,
+    TypedDict,
     TypeGuard,
     assert_never,
     overload,
@@ -251,9 +254,6 @@ class Comparable(Protocol):
 
 
 # ── TypedDict — typed dict shapes without Pydantic overhead ──────────────────
-
-from typing import NotRequired, Required, TypedDict  # noqa: E402
-
 
 class UserPayload(TypedDict):
     """Typed shape for a user dict received from an external API response.

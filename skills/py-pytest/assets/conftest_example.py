@@ -6,8 +6,13 @@ from __future__ import annotations
 # tests/conftest.py — global fixtures, available to all test types
 # ─────────────────────────────────────────────────────────────────────────────
 
+import httpx
 import pytest
 import pytest_asyncio
+
+from src.your_package.config import AppSettings
+from src.your_package.database import create_test_session
+from src.your_package.models import User, UserStatus
 
 
 @pytest.fixture(scope="session")
@@ -17,7 +22,6 @@ def app_settings():
     Returns:
         AppSettings instance pointing to test environment.
     """
-    from src.your_package.config import AppSettings
     return AppSettings(env="test")  # type: ignore[call-arg]
 
 
@@ -28,7 +32,6 @@ async def http_client():
     Returns:
         An async HTTP client instance, closed after the session ends.
     """
-    import httpx
     async with httpx.AsyncClient() as client:
         yield client
 
@@ -44,7 +47,6 @@ def mock_user(mocker):
     Returns:
         MagicMock with User spec and ACTIVE status.
     """
-    from src.your_package.models import User, UserStatus
     user = mocker.MagicMock(spec=User)
     user.status = UserStatus.ACTIVE
     user.full_name = "Ada Lovelace"
@@ -62,7 +64,6 @@ async def db_session():
     Yields:
         An active AsyncSession connected to the test database.
     """
-    from src.your_package.database import create_test_session
     async with create_test_session() as session:
         yield session
         await session.rollback()
@@ -79,6 +80,5 @@ async def live_client():
     Returns:
         httpx.AsyncClient with a realistic timeout for external requests.
     """
-    import httpx
     async with httpx.AsyncClient(timeout=30.0) as client:
         yield client

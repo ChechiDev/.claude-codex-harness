@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+from pydantic import ValidationError
 
 from src.your_package.exceptions import UserValidationError
 from src.your_package.models import User, UserStatus
@@ -30,8 +31,6 @@ def test_activate_returns_new_instance_with_active_status() -> None:
 @pytest.mark.unit
 def test_model_is_immutable_after_creation() -> None:
     """Direct field assignment raises ValidationError because model is frozen."""
-    from pydantic import ValidationError
-
     user = User(first_name="Ada", last_name="Lovelace", email="ada@example.com", age=30)
 
     with pytest.raises(ValidationError):
@@ -41,8 +40,6 @@ def test_model_is_immutable_after_creation() -> None:
 @pytest.mark.unit
 def test_raises_validation_error_with_invalid_email() -> None:
     """Raises ValidationError with a message mentioning 'email' for bad input."""
-    from pydantic import ValidationError
-
     with pytest.raises(ValidationError, match=r"email"):
         User(first_name="Ada", last_name="Lovelace", email="not-an-email", age=30)
 
@@ -73,8 +70,6 @@ def test_validate_adult_email_domain(
     should_raise: bool,
 ) -> None:
     """Raises UserValidationError only when age < 18 and email ends with .adult."""
-    from pydantic import ValidationError
-
     if should_raise:
         with pytest.raises((ValidationError, UserValidationError)):
             User(first_name="Test", last_name="User", email=email, age=age)
