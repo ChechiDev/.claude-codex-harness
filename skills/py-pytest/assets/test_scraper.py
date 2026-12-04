@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import httpx
 import pytest
 from pytest_mock import MockerFixture
 
@@ -25,8 +26,6 @@ async def test_fetch_page_returns_text_on_success(mocker: MockerFixture) -> None
 @pytest.mark.unit
 async def test_fetch_page_raises_on_http_error(mocker: MockerFixture) -> None:
     """Propagates HTTPError when the client raises it."""
-    import httpx
-
     mock_client = mocker.AsyncMock()
     mock_client.get.side_effect = httpx.HTTPError("timeout")
 

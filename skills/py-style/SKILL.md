@@ -51,6 +51,10 @@ Also load `py-typing` when writing generics, TypeVar, Protocol[T], overload, Typ
 24. **`Protocol` vs `ABC` — explicit choice**: Use `Protocol` for structural subtyping — duck typing, external types you don't control, or test doubles. Use `ABC` for nominal hierarchies you own and where shared base behaviour or `super()` calls are needed. Never choose arbitrarily.
 25. **`Final[T]` for module-level constants**: All named constants MUST be typed with `Final`. Use `from typing import Final`. This prevents accidental reassignment and makes intent explicit to both mypy and readers.
 26. **No mutable default arguments**: Default parameter values MUST NOT be mutable (`list`, `dict`, `set`). Always use `None` as the default and initialize inside the function body. Mutable defaults are shared across all calls — a silent, hard-to-trace bug.
+27. **Imports at the top of the module**: Never an import inside a function or method, neither to break a circular import (fix the design instead) nor to defer loading. The `if TYPE_CHECKING:` block of `TC` is module level and stays valid.
+28. **One `try` per function or method** (with its `except`/`else`/`finally`): no second or nested `try`; extract the inner body into its own function or method.
+
+Rules 27 and 28 are hard rules, not structural defaults. They apply to the code you add or change (production and unit tests); pre-existing code the change does not touch is not a finding.
 
 ## Lint exceptions
 
@@ -129,6 +133,8 @@ layers = ["your_package.interfaces", "your_package.infrastructure",
 | Abstraction over owned inheritance hierarchy | `ABC` |
 | Module-level constant | `NAME: Final[T] = value` |
 | Parameter with a mutable default | Use `None` default, initialize inside body |
+| Circular import, or a slow import | Keep imports at the top of the module; a cycle means fix the design |
+| A function needs a second `try` | Extract the inner body into its own function or method |
 
 ## Execution Steps
 
@@ -161,6 +167,8 @@ layers = ["your_package.interfaces", "your_package.infrastructure",
 - `Protocol` used for structural/external abstractions; `ABC` for owned hierarchies.
 - All module-level constants typed with `Final[T]`.
 - No mutable default arguments anywhere.
+- No imports inside functions or methods.
+- At most one `try` per function or method.
 
 ## References
 
