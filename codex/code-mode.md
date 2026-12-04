@@ -33,7 +33,19 @@ Input: the files changed by the implementer (see `progress/impl_<N.M.K>.md`).
    in an approved `migrates:`, config the spec puts in scope, and the harness's own
    artifacts (`progress/`, the impl report). Anything else (scratch scripts, logs,
    generated output, editor files) → `CHANGES_REQUESTED`.
-7. Walk through `CHECKPOINTS.md` marking `[x]`/`[ ]` with a reason.
+7. **Code rules (Python projects)** → `CHANGES_REQUESTED`, citing `file:line`, for a
+   violation the diff introduces (its unit tests included), even when the project's
+   `docs/conventions.md` does not list them:
+   - an import the diff adds or moves inside a function or method: imports go at
+     the top of the module, neither to break a circular import (fix the design) nor
+     to defer loading;
+   - a function or method that, after the diff, has a `try` the diff added and
+     another `try` (in sequence or nested): one `try` per function or method, its
+     `except`/`else`/`finally` included; the inner body goes to its own function or
+     method.
+   Code the diff does not touch is not a finding: a pre-existing violation stays
+   out of the verdict unless the diff adds to it.
+8. Walk through `CHECKPOINTS.md` marking `[x]`/`[ ]` with a reason.
 
 Verdict in `progress/review_<N.M.K>.md`:
 

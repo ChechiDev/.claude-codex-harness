@@ -40,6 +40,13 @@ architecture layers: inner layers do not depend on adapters/frameworks; inject
 dependencies (constructor in Python, context struct + function pointers in C); the
 persistence model is not the domain entity.
 
+**Code rules for Python projects**, in all the code you add or change (production and
+unit tests), even when the project's `docs/conventions.md` does not list them:
+- Imports at the top of the module: never an import inside a function or method,
+  neither to break a circular import (fix the design instead) nor to defer loading.
+- One `try` per function or method (with its `except`/`else`/`finally`): no second or
+  nested `try`; extract the inner body into its own function or method.
+
 ## Protocol
 
 1. Read the subtask spec `docs/plan/phase-NN-<slug>/<N.M.K>-<slug>.md`, plus

@@ -25,6 +25,13 @@ Aplican SIEMPRE. Si una tarea impide cumplir alguna, avísame antes de continuar
 (`pytest-asyncio` para async) · `src/` layout. Ajusta los comandos a cada repo:
 `uv run pytest` · `uv run ruff check .` · `uv run mypy src`.
 
+## Reglas de código (Python)
+
+1. Nunca imports dentro de funciones o métodos: ni para romper una referencia circular
+   (se corrige el diseño) ni para retrasar la carga. Van arriba del módulo.
+2. Un solo `try` por función o método: sin `try` anidados; el interior se extrae a su
+   propia función o método.
+
 ## Arquitectura hexagonal
 
 Dependencias apuntando **hacia el dominio**:

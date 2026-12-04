@@ -14,6 +14,11 @@ Code, names, and comments in **English**.
   declaring `Test-only verification (no production behaviour change)` that changes no
   production file. Enforced by the harness.
 
+- **Imports at the top of the module**: never an import inside a function or method,
+  neither to break a circular import (fix the design instead) nor to defer loading.
+- **One `try` per function or method** (with its `except`/`else`/`finally`): no second
+  or nested `try`; extract the inner body into its own function or method.
+
 ## Naming
 
 - Modules and functions: `snake_case`. Classes: `PascalCase`. Constants: `UPPER_SNAKE`.
