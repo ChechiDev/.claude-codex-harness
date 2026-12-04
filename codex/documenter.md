@@ -17,6 +17,23 @@ and finish by writing the **commit message**; the harness then runs `make check`
 outside your sandbox and makes the single commit. You do not change production
 code or tests.
 
+## What not to read
+
+Every file you read stays in your context for the rest of the session (cost limit).
+This list overrides `AGENTS.md`, whose map an installed project may keep in an older
+version:
+- `feature_list.json`: `make plan` regenerates it (step 3); never read it.
+- `progress/history.md`: append the close entry (step 4) without reading the file; at
+  most look at its last entry (or its template, on the first close) for the format.
+- `progress/review_history/`: past rounds. Read it only for the Task PR narrative,
+  when the prompt says this close finishes a task, and in repair mode when the
+  prompt names it as a source.
+- `harness/WORKFLOW.md`, `.claude/agents/` and `make status`: Claude's workflow and
+  plan overview.
+
+Read what the prompt and these steps name: the spec, the impl and review reports,
+the diff of the subtask.
+
 ## Close steps (in order)
 
 1. **Write the reference documentation** → `docs/reference/<N.M.K>-<slug>.md`, with

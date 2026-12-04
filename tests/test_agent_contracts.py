@@ -96,17 +96,17 @@ def test_leader_stops_after_each_subtask() -> None:
 
 
 def test_reviewer_has_roadmap_and_phase_modes() -> None:
-    text = REVIEWER.read_text()
-    for needle in (
-        "## `roadmap` mode",
-        "## `phase` mode",
-        "**Verdict:** ROADMAP_APPROVED | CHANGES_REQUESTED",
-        "**Verdict:** PHASE_APPROVED | CHANGES_REQUESTED",
-        "progress/roadmap_review.md",
-        "progress/phase_review_<NN>.md",
-        SPEC_PATH,
+    # Delivery 4: each mode lives in its own file, codex/<mode>-mode.md.
+    for mode, needle in (
+        ("roadmap", "## `roadmap` mode"),
+        ("phase", "## `phase` mode"),
+        ("roadmap", "**Verdict:** ROADMAP_APPROVED | CHANGES_REQUESTED"),
+        ("phase", "**Verdict:** PHASE_APPROVED | CHANGES_REQUESTED"),
+        ("roadmap", "progress/roadmap_review.md"),
+        ("phase", "progress/phase_review_<NN>.md"),
+        ("plan", SPEC_PATH),
     ):
-        assert needle in text, needle
+        assert needle in (REVIEWER.parent / f"{mode}-mode.md").read_text(), needle
 
 
 def test_documenter_closes_in_the_spec() -> None:
@@ -259,7 +259,8 @@ def test_stop_hook_is_a_no_op_without_a_makefile(tmp_path: Path) -> None:
 
 
 def _reviewer_section(heading: str) -> str:
-    text = REVIEWER.read_text()
+    # Delivery 4: the section of a mode lives in codex/<mode>-mode.md.
+    text = (REVIEWER.parent / f"{heading.split('`')[1]}-mode.md").read_text()
     start = text.index(heading)
     end = text.find("\n## ", start + len(heading))
     return text[start : end if end != -1 else len(text)]

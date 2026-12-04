@@ -146,7 +146,7 @@ def test_other_status_changes_stay_outside_the_seal(plan: Plan) -> None:
 
 def test_prompts_and_docs_cover_baseline() -> None:
     leader = (TOOLKIT / "agents" / "leader.md").read_text()
-    reviewer = (TOOLKIT / "codex" / "reviewer.md").read_text()
+    reviewer = (TOOLKIT / "codex" / "spec-checks.md").read_text()  # delivery 4: shared spec checks
     usage = (TOOLKIT / "docs" / "usage.md").read_text()
     assert "status: baseline" in leader
     assert "status: baseline" in reviewer

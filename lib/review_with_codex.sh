@@ -798,6 +798,15 @@ if [ "$MODE_EXEC" = "auto" ]; then python3 "$RESUME_PY" budget "$STEP" "$ID" || 
 [ "$PHASE" != "plan" ] || python3 "$HARNESS_DIR/_oracle.py" red-drop "$ID" || true
 CODEX_PHASE="$PHASE"
 [ -f "$ROLE" ] || { echo "role prompt not found: $ROLE" >&2; exit 1; }
+# Codex reads less (delivery 4): a review gate reads its role's common part and only the
+# file of its own mode; the documenter's role has no modes.
+MODE_FILE=""
+case "$PHASE" in
+  doc) ;;
+  task-close|phase-close) MODE_FILE="$CODEX_DIR/close-mode.md" ;;
+  *) MODE_FILE="$CODEX_DIR/$PHASE-mode.md" ;;
+esac
+[ -z "$MODE_FILE" ] || [ -f "$MODE_FILE" ] || { echo "mode prompt not found: $MODE_FILE" >&2; exit 1; }
 
 REPLAN_SNAP=""; REPAIR=""; DOC_FAILS=""; FRAG_FAILS=""; REPAIR_DOC=""; REPAIR_FRAG=""
 # Preconditions: never review a step whose prerequisite is not approved yet.
@@ -1090,7 +1099,7 @@ fi
 # What Codex reads. The close gates (issue #62) read only their specs, reports and
 # the diff of their close commits: never the whole repo (cost limit).
 CONTEXT="Context you must read: AGENTS.md, docs/architecture.md, docs/conventions.md,
-CHECKPOINTS.md, feature_list.json, and progress/current.md."
+CHECKPOINTS.md and progress/current.md."
 case "$PHASE" in
   stack)
     CONTEXT="Context you must read: docs/stack.md, AGENTS.md, the existing code and its
@@ -1115,7 +1124,10 @@ this plan, so a red check is not by itself a reason to reject it." ;;
     COMMITS="$(python3 "$HARNESS_PY" close-commits "$ID" 2>/dev/null)"
     MISSING="$(python3 "$HARNESS_PY" close-missing "$ID" 2>/dev/null | paste -sd' ' -)"
     if [ -n "$COMMITS" ]; then
-      SHOW="git show --stat --patch $(printf '%s\n' "$COMMITS" | paste -sd' ' -)"
+      # The close commits also regenerate the plan index, append to the history and
+      # archive review rounds: none is evidence of the work (delivery 4), so the diff
+      # leaves them out.
+      SHOW="git show --stat --patch $(printf '%s\n' "$COMMITS" | paste -sd' ' -) -- . ':(exclude)feature_list.json' ':(exclude)progress/history.md' ':(exclude)progress/review_history'"
     else
       SHOW="(no close commit found: say so in your verdict)"
     fi
@@ -1129,6 +1141,20 @@ Subtasks with NO close commit (each is a gap row; the harness rejects an approva
 while any remains): $MISSING}" ;;
 esac
 
+# What Codex never reads (its role's "What not to read"; AGENTS.md of an installed
+# project may still point there).
+MODE_STEP="
+Do not read feature_list.json, progress/history.md, progress/review_history/ or
+harness/WORKFLOW.md unless this prompt names one: your role's \"What not to read\".
+"
+[ "$PHASE" != "doc" ] || MODE_STEP="
+Do not read feature_list.json, progress/review_history/ (unless this prompt names it)
+or harness/WORKFLOW.md; append to progress/history.md reading at most its last entry
+(or its template, on the first close) for the format: your role's \"What not to read\".
+"
+[ -z "$MODE_FILE" ] || MODE_STEP="
+Your mode's rules: $MODE_FILE (read it after your role; skip the other modes' files).$MODE_STEP"
+
 # Build the concrete instruction for Codex.
 PROMPT="$(cat <<EOF
 Act strictly according to your role defined in: $ROLE
@@ -1136,7 +1162,7 @@ Phase: $CODEX_PHASE
 Feature: id=$ID name=$FEATURE_NAME
 Review: $TARGET
 Project root: $PROJECT_DIR
-
+$MODE_STEP
 $CONTEXT
 
 Test suite: this sandbox cannot run it (local sockets are blocked).

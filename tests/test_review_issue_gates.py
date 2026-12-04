@@ -151,13 +151,13 @@ def test_usage_lists_the_issue_gates(project: Project) -> None:
 
 
 def test_roles_describe_the_issue_gates() -> None:
-    reviewer = (Path(__file__).resolve().parents[1] / "codex/reviewer.md").read_text()
-    for needle in (
-        "## `issue` mode",
-        "ISSUE_APPROVED",
-        "## `issue-draft` mode",
-        "DRAFT_APPROVED",
-        "too big for an issue",
-        "migrates:",
+    codex = Path(__file__).resolve().parents[1] / "codex"  # delivery 4: one file per mode
+    for mode, needle in (
+        ("issue", "## `issue` mode"),
+        ("issue", "ISSUE_APPROVED"),
+        ("issue-draft", "## `issue-draft` mode"),
+        ("issue-draft", "DRAFT_APPROVED"),
+        ("issue", "too big for an issue"),
+        ("issue", "migrates:"),
     ):
-        assert needle in reviewer, needle
+        assert needle in (codex / f"{mode}-mode.md").read_text(), needle
