@@ -344,10 +344,7 @@ def test_independent_failure_keeps_the_counterfactual_red(tmp_path: Path, failur
     assert needle in cf_log
 
 
-@pytest.mark.e2e
-def test_other_targets_failures_keep_the_counterfactual_red(tmp_path: Path) -> None:
-    """A seal mismatch and a plan-rule failure of phase 01 survive the issue's run."""
-    project = _phase_project(tmp_path)
+def _issue_beside_the_phase(project: Installed) -> None:
     _write(project, f"docs/plan/issues/{IID}-regate.md", ISSUE_HEADER)
     _write(project, f"{ISSUE_DIR}/{IID}.1-s.md", _spec(f"{IID}.1", "pending"))
     _resync(project)
@@ -356,12 +353,36 @@ def test_other_targets_failures_keep_the_counterfactual_red(tmp_path: Path) -> N
     _commit(project, "issue")
     _green(project)
     _issue_changes_requested_pending(project)
+
+
+@pytest.mark.e2e
+def test_other_targets_failures_keep_the_counterfactual_red(tmp_path: Path) -> None:
+    """A seal mismatch and a plan-rule failure of the roadmap (above the issue) survive
+    the issue's run."""
+    project = _phase_project(tmp_path)
+    _issue_beside_the_phase(project)
+    _roadmap_changes_requested(project)
+    prompt = _prompt(project, tmp_path, "issue", IID)
+    target, cf_rc, cf_log = _counterfactual(prompt)
+    assert "roadmap" not in target.split(",")
+    assert cf_rc != 0, cf_log
+    assert ROADMAP_RULE in cf_log
+    assert "./harness/review_with_codex.sh roadmap)" in cf_log
+
+
+@pytest.mark.e2e
+def test_a_pending_phase_regate_beside_the_issue_is_assumed(tmp_path: Path) -> None:
+    """rega (P1-B): a phase is not above an issue, so the issue's run assumes its
+    pending re-gate (which still needs its own gate) instead of deadlocking on it."""
+    project = _phase_project(tmp_path)
+    _issue_beside_the_phase(project)
     _phase_changes_requested(project)
     prompt = _prompt(project, tmp_path, "issue", IID)
-    _, cf_rc, cf_log = _counterfactual(prompt)
-    assert cf_rc != 0, cf_log
-    assert "1.1.1 is done but phase 01 is not PHASE_APPROVED" in cf_log
-    assert "./harness/review_with_codex.sh phase 01)" in cf_log
+    assert _first_run(prompt)[0] != 0
+    target, cf_rc, cf_log = _counterfactual(prompt)
+    assert target.rstrip(":,") == f"issue:{IID},phase:01"
+    assert cf_rc == 0, cf_log
+    assert _check(project).returncode != 0
 
 
 def _issue_changes_requested_pending(project: Installed) -> None:

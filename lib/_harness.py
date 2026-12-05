@@ -273,8 +273,8 @@ ASSUME_VAR = "HARNESS_ASSUME_APPROVED"
 def assumed(kind: str, ident: str = "") -> bool:
     """True when the gate's counterfactual run assumes this exact target approved
     (HARNESS_ASSUME_APPROVED=roadmap | phase:NN | task:N.M | issue:ISS-n | stack), issues
-    #27, #115. Issue #125: a comma-separated list, the gate's own target and the pending
-    re-gates below it (_plan_seal.cascade); each entry must match exactly."""
+    #27, #115. Issue #125: a comma-separated list, the gate's own target and the other
+    pending re-gates, none above it (_plan_seal.cascade); each entry must match exactly."""
     target = f"{kind}:{ident}" if ident else kind
     return target in os.environ.get(ASSUME_VAR, "").split(",")
 
@@ -718,6 +718,13 @@ def subtask_ready_problems(fid: str) -> list[str]:
     leaf = _leaf(fid)
     if leaf is None:
         return [f"subtask {fid} does not exist in docs/plan/"]
+    if leaf["status"] == "done":
+        # A re-plan is for the in-progress subtask (issue #125): a done subtask has no
+        # close left that could commit a rewritten oracle (rega).
+        return [
+            f"{fid} is done: its plan gate does not run again. Its sealed oracle changes "
+            "only through the `migrates:` of an issue subtask"
+        ]
     status = {str(item["id"]): str(item["status"]) for item in leaves()}
     return _start_problems({**leaf, "status": "starting"}, status, _complete_ids())
 

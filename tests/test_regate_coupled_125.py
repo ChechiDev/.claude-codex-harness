@@ -140,20 +140,77 @@ def test_a_target_never_sealed_is_not_assumed(plan: Plan) -> None:
     assert _cascade(plan, "stack") == ""
 
 
-def test_a_pending_issue_hangs_below_the_stack_and_the_roadmap(plan: Plan) -> None:
+def test_a_pending_issue_is_assumed_by_every_gate_not_above_it(plan: Plan) -> None:
+    """rega (P1-B): an issue hangs from the stack and the roadmap; a phase or a task is
+    not above it, so their gates assume it (and it assumes them, see below)."""
     _coupled_plan(plan)
     plan.issue(7).isub("ISS-7.1").sync().approve_issue(7)
     assert _guard(plan, "seal", "issue", "ISS-7").returncode == 0
     plan.verdict("issue_review_ISS-7.md", "CHANGES_REQUESTED")
     assert _cascade(plan, "stack") == "issue:ISS-7"
     assert _cascade(plan, "roadmap") == "issue:ISS-7"
-    assert _cascade(plan, "phase:01") == ""
+    assert _cascade(plan, "phase:01") == "issue:ISS-7"
+    assert _cascade(plan, "task:1.1") == "issue:ISS-7"
+    assert _cascade(plan, "issue:ISS-7") == ""
 
 
-def test_a_task_of_another_phase_is_not_below_the_phase(plan: Plan) -> None:
+def test_a_gate_assumes_a_pending_task_of_another_phase(plan: Plan) -> None:
+    """rega (P1-B): only the task's own phase is above it."""
     _coupled_plan(plan)
     _append(plan, f"{SPEC_DIR}/1.1.2-s.md", "- note: changed.\n")
-    assert _cascade(plan, "phase:02") == ""
+    assert _cascade(plan, "phase:02") == "task:1.1"
+
+
+def _sibling_plan(plan: Plan) -> Plan:
+    """Stack, roadmap and phase 01 approved and sealed; tasks 1.1 (1.1.1 done) and 1.2
+    (1.2.1 in progress, 1.2.2 pending) approved and sealed: the fly-in shape."""
+    plan.approve_stack()
+    plan.phase("01", "1.1", "1.2").phase("02").approve_roadmap().sync()
+    assert _guard(plan, "seal", "roadmap").returncode == 0
+    plan.approve_phase("01")
+    assert _guard(plan, "seal", "phase", "01").returncode == 0
+    plan.sub("1.1.1", "done").sub("1.2.1", "in_progress").sub("1.2.2", "pending", "1.2.1")
+    plan.sync()
+    for tid in ("1.1", "1.2"):
+        plan.verdict(f"task_review_{tid}.md", "TASK_APPROVED")
+        res = _guard(plan, "seal", "task", tid)
+        assert res.returncode == 0, res.stdout + res.stderr
+    return plan
+
+
+def test_sibling_tasks_assume_each_other(plan: Plan) -> None:
+    """rega (P1-B): two pending sibling tasks deadlocked when each gate assumed only
+    the re-gates below it; now each assumes the other, in either order."""
+    _sibling_plan(plan)
+    _append(plan, f"{SPEC_DIR}/1.1.1-s.md", "- note: changed.\n")
+    _append(plan, f"{SPEC_DIR}/1.2.2-s.md", "- note: changed.\n")
+    assert _cascade(plan, "task:1.1") == "task:1.2"
+    assert _cascade(plan, "task:1.2") == "task:1.1"
+    plan.verdict("task_review_1.1.md", "CHANGES_REQUESTED")
+    assert _cascade(plan, "task:1.2") == "task:1.1"
+
+
+def test_a_malformed_seal_name_never_joins_the_cascade(plan: Plan) -> None:
+    """A comma in a seal's id would add an entry, an ancestor even, to the assumed list."""
+    _sibling_plan(plan)
+    _append(plan, "docs/plan/phase-01-p01.md", "- note: changed.\n")
+    _append(plan, f"{SPEC_DIR}/1.2.2-s.md", "- note: changed.\n")
+    (plan.root / "progress" / "plan_task_9.9,phase:01.sha256").write_text("x  y\n")
+    assert _cascade(plan, "task:1.1") == "task:1.2"
+
+
+def test_a_task_gate_never_assumes_its_phase_the_roadmap_or_the_stack(plan: Plan) -> None:
+    _sibling_plan(plan)
+    _append(plan, "docs/stack.md", "changed\n")
+    plan.verdict("roadmap_review.md", "CHANGES_REQUESTED")
+    _append(plan, "docs/plan/phase-01-p01.md", "- note: changed.\n")
+    _append(plan, f"{SPEC_DIR}/1.1.1-s.md", "- note: changed.\n")
+    _append(plan, f"{SPEC_DIR}/1.2.2-s.md", "- note: changed.\n")
+    assert _cascade(plan, "task:1.1") == "task:1.2"
+    assert _cascade(plan, "task:1.2") == "task:1.1"
+    assert _cascade(plan, "phase:01") == "task:1.1,task:1.2"
+    assert _cascade(plan, "roadmap") == "phase:01,task:1.1,task:1.2"
+    assert _cascade(plan, "stack") == "roadmap,phase:01,task:1.1,task:1.2"
 
 
 def test_only_a_sealed_target_is_a_regate(plan: Plan) -> None:
@@ -350,7 +407,8 @@ def test_reviewer_allows_the_regate_exception_in_task_mode_too() -> None:
 
 def test_reviewer_defines_the_cascade_and_the_third_run_of_every_regate() -> None:
     text = _flat_text(TOOLKIT / "codex" / "regate-rules.md")  # delivery 4
-    assert "pending re-gates below" in text
+    assert "every other pending re-gate" in text  # rega (P1-B)
+    assert "except one above this gate" in text
     assert "In-progress re-gate, in `roadmap`, `phase`, `task` and `issue` modes" in text
     assert "changed test configuration" in text
 

@@ -547,16 +547,17 @@ def manifest_of(root: Path, kind: str, ident: str) -> Path:
     )
 
 
-def _below(target: str, other: str) -> bool:
-    """`other` sits below `target`: stack > roadmap > phase NN > its tasks; issues hang
-    from the stack and the roadmap."""
-    kind = other.split(":", 1)[0]
-    if target == "stack":
-        return other != "stack"
-    if target == "roadmap":
+def _above(target: str, other: str) -> bool:
+    """`other` sits above `target`: stack > roadmap > phase NN > its tasks; issues hang
+    from the stack and the roadmap. Nothing else is above (sibling tasks, a task and an
+    issue, two issues, a task and another phase are not)."""
+    kind = target.split(":", 1)[0]
+    if other == "stack":
+        return target != "stack"
+    if other == "roadmap":
         return kind in ("phase", "task", "issue")
-    if target.startswith("phase:") and kind == "task":
-        return _number_key(other)[0] == int(target.split(":", 1)[1])
+    if other.startswith("phase:") and kind == "task":
+        return _number_key(target)[0] == int(other.split(":", 1)[1])
     return False
 
 
@@ -576,8 +577,17 @@ def sealed(root: Path, target: str) -> bool:
 
 
 def cascade(root: Path, target: str) -> list[str]:
-    """The pending re-gates below `target` that its counterfactual run also assumes
-    approved (issue #125). Raises ValueError for a malformed target."""
+    """The other pending re-gates that the counterfactual run of `target` also assumes
+    approved: every one except those above it (issue #125, widened by rega: two pending
+    targets neither above the other, such as sibling tasks, deadlocked when each gate
+    assumed only the ones below it). A pending one above still blocks: top down. Only
+    well-formed targets: a seal name such as plan_task_1.1,roadmap.sha256 would smuggle
+    an entry into the comma-separated HARNESS_ASSUME_APPROVED.
+    Raises ValueError for a malformed target."""
     if not RE_TARGET.match(target):
         raise ValueError(f"not a gate target: {target!r}")
-    return [other for other in pending_regates(root) if _below(target, other)]
+    return [
+        other
+        for other in pending_regates(root)
+        if RE_TARGET.fullmatch(other) and other != target and not _above(target, other)
+    ]
