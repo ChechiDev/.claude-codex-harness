@@ -154,16 +154,22 @@ When one decision changes several approved targets at once (docs/stack.md, the
 roadmap, a phase file, a task's specs, an issue), possibly while a subtask is in
 progress, re-gate them **top down**: stack → roadmap → phase NN → task N.M → the
 in-progress subtask's plan gate. Each gate's counterfactual run assumes its own
-target plus the pending re-gates *below* it (sealed before, now changed or
-rejected), never one above, so a lower gate cannot approve while a higher one is
-pending. Every re-gate (not only an issue's) also gets the third run: the
+target plus every other pending re-gate (sealed before, now changed or rejected)
+except one *above* it, so a lower gate cannot approve while a higher one is
+pending, and targets neither above the other (sibling tasks, a task and an issue)
+can go in any order. Every re-gate (not only an issue's) also gets the third run: the
 in-progress subtask's own oracle is left out, and a test configuration file that
 subtask declares in `files:` may differ from HEAD (never a conftest.py; Codex reads
 its diff). Its code gate and close still need that oracle green.
 
 A defective sealed oracle of the in-progress subtask is fixed by its plan gate run
 again (a **re-plan**), last in that order: Codex rewrites the oracle from the spec,
-accounts for every changed test, and the re-seal voids any earlier code approval.
+accounts for every changed test (one whose criterion the approved spec moved to
+another subtask is removed and written in that subtask's oracle), and the re-seal
+voids any earlier code approval. Until then the re-gates above leave that oracle
+out (the third run), so run the re-plan only after them: a rejected plan gate takes
+the subtask out of that run. A done subtask's plan gate never runs again: its sealed
+oracle changes only through an issue subtask's `migrates:`.
 Never revert, edit or seal a verdict or a seal by hand to get out of it. Mind the
 round cap (`[review] max_rounds`): rejections caused by the coupling count too.
 

@@ -793,6 +793,10 @@ esac
 # not even the red record below. The locked check-and-start comes after the caps.
 STEP="$PHASE"; [ "$PHASE" != "doc" ] || STEP="close"
 if [ "$MODE_EXEC" = "auto" ]; then python3 "$RESUME_PY" budget "$STEP" "$ID" || exit 1; fi
+# A done subtask's plan gate never runs (rega): refused before anything changes.
+if [ "$PHASE" = "plan" ] && python3 "$HARNESS_PY" done-ids 2>/dev/null | grep -qxF -- "$ID"; then
+  python3 "$HARNESS_PY" subtask-ready "$ID"; exit 1
+fi
 # A plan gate run never reuses an older red record (issue #65): it is dropped before
 # anything that can exit, and only an approval that sealed the oracle writes a new one.
 [ "$PHASE" != "plan" ] || python3 "$HARNESS_DIR/_oracle.py" red-drop "$ID" || true
@@ -978,10 +982,14 @@ fi
 TOLERATED_CFG=""
 third_run_step() {
   local iid="$1" target="$2" files rc log mode="issue mode" why
-  why="an acceptance test of its own in-progress subtask (red by design) or a migrated oracle"
+  why="a test of its own in-progress subtask's sealed oracle (red by design while it is built,
+or one its re-plan must fix (a defect of the test) or remove or move to another subtask (a
+criterion an approved spec changed or reassigned)) or a migrated oracle"
   if [ "$iid" = "leaf" ]; then
     mode="$PHASE gate"
-    why="an acceptance test of the in-progress subtask (its own plan and code gates decide it)"
+    why="a test of the in-progress subtask's sealed oracle: red by design while it is built, or
+one its re-plan must fix (a defect of the test) or remove or move to another subtask (a
+criterion an approved spec changed or reassigned); its own plan and code gates decide it"
   fi
   files="$(python3 "$HARNESS_DIR/_expect_red.py" "$iid" 2>&1)"; rc=$?
   if [ "$rc" -eq 3 ]; then
@@ -1029,8 +1037,9 @@ if [ "$CHECK_RC" -ne 0 ] && [ -z "${HARNESS_CHECK_CMD+set}" ]; then
   esac
   if [ -n "$ASSUME" ]; then
     # Coupled re-gates (issue #125, A1): a re-gate (this target sealed before) also
-    # assumes every re-gate pending below it (sealed before, now changed or not
-    # approved). Never one above it, so the re-gates go top down. A first approval,
+    # assumes every other pending re-gate (sealed before, now changed or not approved)
+    # except one above it, so the re-gates go top down and two that are not above each
+    # other (sibling tasks, a task and an issue) never block each other. A first approval,
     # or a failure to compute it, assumes nothing more and gets no third run (B1).
     REGATE=""; CASCADE=""
     if python3 "$HARNESS_DIR/_expect_red.py" sealed "$ASSUME" 2>/dev/null; then
@@ -1040,8 +1049,8 @@ if [ "$CHECK_RC" -ne 0 ] && [ -z "${HARNESS_CHECK_CMD+set}" ]; then
     SCOPE="(only this target's verdict reads approved and only its seal reads matching)"
     if [ -n "$CASCADE" ]; then
       SCOPE="(only these targets' verdicts read approved and only their seals read matching:
-$ASSUME, this gate's target, and the pending re-gates below it: $CASCADE.
-Those stay pending: each one still needs its own gate, run after this one)"
+$ASSUME, this gate's target, and the other pending re-gates, none above it: $CASCADE.
+Those stay pending: each one still needs its own gate and approval)"
       ASSUME="$ASSUME,$CASCADE"
     fi
     ASSUME_LOG="$(new_log "$PHASE-assumed")"

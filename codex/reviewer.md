@@ -130,7 +130,7 @@ is how a review gets lighter than the change deserves, so:
 ## Hard rules
 
 - ❌ Never approve with the harness check red. Only exceptions: the red acceptance tests of `plan` mode (see Toolchain),
-  and the re-gate exception of `roadmap`, `phase`, `task` and `issue` modes when the counterfactual run (`HARNESS_ASSUME_APPROVED`, with the pending re-gates below the target) is green.
+  and the re-gate exception of `roadmap`, `phase`, `task` and `issue` modes when the counterfactual run (`HARNESS_ASSUME_APPROVED`, with the other pending re-gates, none above the target) is green.
   In `roadmap`, `phase`, `task` and `issue` modes also the in-progress re-gate exception when the third run (`HARNESS_EXPECT_RED`) is green and every test in every file of T is accounted for (see `regate-rules.md`).
 - ❌ Never edit the implementer's production code.
 - ✅ Be specific: cite `file:line`.

@@ -144,7 +144,7 @@ def test_the_regate_rules_are_only_for_the_regate_modes() -> None:
     for needle in (
         "HARNESS_ASSUME_APPROVED",
         "HARNESS_EXPECT_RED",
-        "pending re-gates below",
+        "every other pending re-gate",
         "changed test configuration",
     ):
         assert needle in text, needle

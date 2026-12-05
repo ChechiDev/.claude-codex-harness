@@ -18,8 +18,8 @@ and computes the cascade of the counterfactual run (_plan_seal.cascade).
 
 Usage: _expect_red.py <ISS-n>   (cwd = project root)
        _expect_red.py leaf      T of the open subtasks (same exit codes)
-       _expect_red.py cascade <target>  the pending re-gates below <target>, comma
-          separated on one line (possibly empty); exit 2 for a malformed target
+       _expect_red.py cascade <target>  the other pending re-gates, none above <target>,
+          comma separated on one line (possibly empty); exit 2 for a malformed target
        _expect_red.py sealed <target>  exit 0 when <target> was sealed before (a
           re-gate), 1 otherwise (a first approval), 2 for a malformed target
        _expect_red.py config-ok  exit 0 with the changed test configuration files
