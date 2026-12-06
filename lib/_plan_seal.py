@@ -10,6 +10,8 @@ changes afterwards. Any change needs a new Codex approval (which re-seals).
                                  (legacy, issue #62) also every subtask spec and its
                                  legacy record progress/task_flow_legacy_NN.json
   progress/plan_task_N.M.sha256  task flow: the subtask specs of task N.M (task gate)
+                                 and its frozen `migrates:` lists, when it has any
+                                 (progress/task_migrations_N.M.json, issue #149)
   progress/plan_issue_ISS-n.sha256  the issue header + every issue subtask spec
 
 `- status:` lines are excluded: status moves through the cycle on its own.
@@ -171,6 +173,9 @@ def task_entries(root: Path, tid: str) -> Entries:
         (f for f in path.with_suffix("").glob("*.md") if _task_of_spec(f) == tid), key=_spec_key
     )
     entries = {_rel(root, f): _digest(RE_STATUS.sub("", f.read_text("utf-8"))) for f in specs}
+    snapshot = root / "progress" / f"task_migrations_{tid}.json"  # issue #149, _migrate.py
+    if snapshot.is_file():
+        entries[_rel(root, snapshot)] = _digest(snapshot.read_text("utf-8"))
     return entries
 
 

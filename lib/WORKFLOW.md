@@ -168,8 +168,21 @@ accounts for every changed test (one whose criterion the approved spec moved to
 another subtask is removed and written in that subtask's oracle), and the re-seal
 voids any earlier code approval. Until then the re-gates above leave that oracle
 out (the third run), so run the re-plan only after them: a rejected plan gate takes
-the subtask out of that run. A done subtask's plan gate never runs again: its sealed
-oracle changes only through an issue subtask's `migrates:`.
+the subtask out of that run. A done subtask's plan gate never runs again (nor
+`seal <id>` on a changed oracle): its sealed oracle changes only through the
+`migrates:` of a later subtask, in either lane (issue #149).
+
+**Migrating a done subtask's oracle (task lane).** When an approved change makes a
+criterion of a done subtask obsolete: (1) claude-planner lists that oracle in the
+`migrates:` of the spec that changes the behaviour (kickoff of the task); (2) `make
+plan` → **task gate** (`TASK_APPROVED` freezes the lists in
+`progress/task_migrations_N.M.json`, inside the task seal) → user OK; (3) start the
+subtask → **plan gate**: `migrates-ready` checks every entry first, Codex rewrites
+exactly those oracles, `PLAN_APPROVED` re-seals their manifests with a migration
+record; (4) implement → code gate → close, which commits exactly the migrated
+oracles, their manifests and the record. A list changed after the task gate, a
+stale entry (the oracle no longer matches its seal), an unsealed one, or any other
+sealed file changed: the gate fails closed. Never edit or re-seal the oracle by hand.
 Never revert, edit or seal a verdict or a seal by hand to get out of it. Mind the
 round cap (`[review] max_rounds`): rejections caused by the coupling count too.
 

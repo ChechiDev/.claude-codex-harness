@@ -220,7 +220,9 @@ When a task becomes current (`make status` says `kickoff task N.M`):
 4. `make plan` + `make check`, then the **task gate**:
    `./harness/review_with_codex.sh task <N.M>` → `progress/task_review_<N.M>.md`.
    On `CHANGES_REQUESTED` call claude-planner with the verdict and repeat.
-   `TASK_APPROVED` seals them (`progress/plan_task_<N.M>.sha256`).
+   `TASK_APPROVED` seals them (`progress/plan_task_<N.M>.sha256`) and freezes
+   their `migrates:` lists (`progress/task_migrations_<N.M>.json`, issue #149):
+   from then on each one's plan gate rewrites exactly those sealed oracles.
 5. On `TASK_APPROVED`: **Stop for the user's approval** with a short summary
    (subtasks and their files), quoting every `## Assumptions` entry of those
    specs that would change behaviour; the user's approval covers them, and a

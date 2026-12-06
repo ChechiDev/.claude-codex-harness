@@ -12,7 +12,8 @@ Commands:
   seal roadmap      record progress/plan_roadmap.sha256 (needs ROADMAP_APPROVED)
   seal stack        record progress/stack.sha256 (needs STACK_APPROVED, issue #115)
   seal releases     record progress/releases.sha256 (needs RELEASES_APPROVED; releases)
-  seal task <N.M>   record progress/plan_task_N.M.sha256 (needs TASK_APPROVED)
+  seal task <N.M>   record progress/plan_task_N.M.sha256 (needs TASK_APPROVED) and
+                    freeze its `migrates:` lists (progress/task_migrations_N.M.json)
   seal phase <NN>   record progress/plan_phase_<NN>.sha256 (needs PHASE_APPROVED)
   seal issue <ISS-n>  record progress/plan_issue_<ISS-n>.sha256 (needs ISSUE_APPROVED)
   seal draft        record progress/issue_draft.sha256 (needs DRAFT_APPROVED)
@@ -21,7 +22,8 @@ Commands:
   setup-pending  exit 1 if the setup branch (harness.toml [git] setup_branch) has
                  changes main does not contain yet (squash merges count as merged)
   migrates-ready <id>  exit 1 unless every oracle in <id>'s `migrates:` exists, is
-                 sealed and untouched, and the list is the one frozen at its issue gate
+                 sealed and untouched, and the list is the one frozen at its issue or
+                 task gate
   commit-message <file> <N.M.K>  exit 1 unless <file> is a close-commit message for
                  subtask <N.M.K>: subject ending in [N.M.K], no agent attribution
 
@@ -96,7 +98,7 @@ RE_CODEX_OWNED = re.compile(
     # Sealed legacy inventory (M0b): written only by the human-run legacy_inventory.sh.
     r"|progress/legacy_inventory\.json"
     r"|progress/review_history/[^/]+\.md|progress/pr_[^/]+\.md"
-    r"|progress/issue_migrations_[^/]+\.json|progress/oracle_migrations/[^/]+\.json"
+    r"|progress/(?:issue|task)_migrations_[^/]+\.json|progress/oracle_migrations/[^/]+\.json"
     r"|progress/[^/]+\.sha256|progress/close_[^/]+\.msg|\.git/harness-[^/]+(/.*)?"
     # The project's .git entry itself (a file in a linked worktree): it says where the
     # git dir, and so every .git/harness-* record, lives (issue #130).
@@ -1018,7 +1020,7 @@ RE_MENTIONS_STATE = (
     r"|acceptance_|plan_"
     r"|pr_|legacy_inventory|issue_review|issue_draft_review|verdict_|review_history/"
     r"|task_review|task_close|phase_close|task_flow_legacy"
-    r"|issue_migrations_|oracle_migrations/|close_|[^/\s'\"]*\.sha256)|\.harness\b"
+    r"|issue_migrations_|task_migrations_|oracle_migrations/|close_|[^/\s'\"]*\.sha256)|\.harness\b"
     r"|\.git/harness-"
 )
 RE_WRITE_CALL = re.compile(
@@ -1061,6 +1063,7 @@ PROTECTED_TEMPLATES = (
     "progress/review_history/*.md",
     "progress/pr_*.md",
     "progress/issue_migrations_*.json",
+    "progress/task_migrations_*.json",
     "progress/oracle_migrations/*.json",
     "progress/*.sha256",
     "progress/close_*.msg",
@@ -2897,15 +2900,32 @@ def _is_approved_baseline(leaf: str) -> bool:
     return item is not None and item["status"] == "baseline" and _harness.complete(item)
 
 
-def seal(leaf: str) -> int:
-    baseline = _is_approved_baseline(leaf)
+def _sealable(leaf: str, baseline: bool) -> list[Path] | None:
+    """The acceptance files to seal, or None (reason printed) when it cannot be sealed."""
     plan = _harness.read_verdict(ROOT / f"progress/plan_review_{leaf}.md")
     if plan != "PLAN_APPROVED" and not baseline:
         say("FAIL", f"cannot seal {leaf}: its plan review is not PLAN_APPROVED", sys.stderr)
-        return 1
+        return None
     files = _acceptance_files(leaf)
     if not files:
         say("FAIL", f"cannot seal {leaf}: no tests/acceptance/test_{leaf}.*", sys.stderr)
+        return None
+    if _done_oracle_changed(leaf, files):
+        say(
+            "FAIL",
+            f"cannot seal {leaf}: {leaf} is done and its sealed oracle changed; a done "
+            "subtask's oracle changes only through the `migrates:` of a later subtask "
+            "(task or issue), approved at its gate. Restore the file from git.",
+            sys.stderr,
+        )
+        return None
+    return files
+
+
+def seal(leaf: str) -> int:
+    baseline = _is_approved_baseline(leaf)
+    files = _sealable(leaf, baseline)
+    if files is None:
         return 1
     ticket = _supersede.read(leaf, ROOT / f"progress/plan_review_{leaf}.md")
     fresh = None
@@ -2927,6 +2947,26 @@ def seal(leaf: str) -> int:
     if spec and _plan_seal.reseal_spec(ROOT, spec, phase):
         say("OK", f"re-sealed its approved spec {spec}")
     return 0
+
+
+def _done_oracle_changed(leaf: str, files: list[Path]) -> bool:
+    """A done subtask whose oracle manifest exists and no longer matches its files: its
+    plan gate never runs again (rega), so a manual `seal <leaf>` must not re-seal it."""
+    item = next((x for x in _harness.leaves() if str(x["id"]) == leaf), None)
+    manifest = ROOT / _manifest_rel(leaf)
+    if item is None or item["status"] != "done":
+        return False
+    if not manifest.is_file():  # gone: refuse when it was committed (Codex review)
+        return _in_head(_manifest_rel(leaf))
+    text = "".join(f"{_sha256(f)}  {f.relative_to(ROOT).as_posix()}\n" for f in files)
+    return manifest.read_text(encoding="utf-8") != text
+
+
+def _in_head(rel: str) -> bool:
+    res = subprocess.run(
+        ["git", "cat-file", "-e", f"HEAD:./{rel}"], cwd=ROOT, capture_output=True, check=False
+    )
+    return res.returncode == 0
 
 
 def _write_acceptance_seal(leaf: str, files: list[Path]) -> bool:
@@ -3037,10 +3077,18 @@ def seal_task(tid: str) -> int:
     if _harness.read_verdict(ROOT / _harness.task_review(tid)) != "TASK_APPROVED":
         say("FAIL", f"cannot seal task {tid}: it is not TASK_APPROVED", sys.stderr)
         return 1
-    entries = _plan_seal.task_entries(ROOT, tid)
-    if not entries:
+    if not _plan_seal.task_entries(ROOT, tid):
         say("FAIL", f"cannot seal task {tid}: it has no subtask specs", sys.stderr)
         return 1
+    lists = _migrate.owner_lists(tid)  # issue #149: freeze its migrates: lists
+    problems = _migrate.stale_records(ROOT, tid, lists)
+    for problem in problems:
+        say("FAIL", f"cannot seal task {tid}: {problem}", sys.stderr)
+    if problems:
+        return 1
+    if lists or _migrate.snapshot_path(ROOT, tid).is_file():
+        _migrate.write_snapshot(ROOT, tid, lists)
+    entries = _plan_seal.task_entries(ROOT, tid)
     _plan_seal.write(_plan_seal.task_manifest(ROOT, tid), entries)
     say("OK", f"sealed the approved task {tid} ({len(entries)} spec(s))")
     return 0

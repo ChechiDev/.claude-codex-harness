@@ -989,7 +989,8 @@ criterion an approved spec changed or reassigned)) or a migrated oracle"
     mode="$PHASE gate"
     why="a test of the in-progress subtask's sealed oracle: red by design while it is built, or
 one its re-plan must fix (a defect of the test) or remove or move to another subtask (a
-criterion an approved spec changed or reassigned); its own plan and code gates decide it"
+criterion an approved spec changed or reassigned), or an oracle in its approved migrates:
+(rewritten at its plan gate, red until it is built); its own plan and code gates decide it"
   fi
   files="$(python3 "$HARNESS_DIR/_expect_red.py" "$iid" 2>&1)"; rc=$?
   if [ "$rc" -eq 3 ]; then

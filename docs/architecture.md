@@ -146,8 +146,9 @@ docs/plan/issues/
   once its issue is `ISSUE_APPROVED` (the issue gate, sealed) and its depends are
   done; one `in_progress` leaf across both lanes; the issue branch is enforced.
 - **Sealed oracles of other subtasks** change only through `migrates:`: frozen
-  at the issue gate, checked before the plan gate (`migrates-ready`), re-sealed
-  atomically at `PLAN_APPROVED` (`lib/_migrate.py`).
+  at the issue gate (or, for a task subtask, at its task gate: issue #149),
+  checked before the plan gate (`migrates-ready`), re-sealed atomically at
+  `PLAN_APPROVED` (`lib/_migrate.py`).
 - **Close**: one commit per `ISS-<n>.<k>`; the last one opens one PR with
   `Closes #<n>`; the claim is dropped once the PR is open.
 - **New issues**: a draft reviewed by Codex (`DRAFT_APPROVED`, sealed) is
@@ -375,6 +376,7 @@ progress/issue_review_ISS-<n>.md   # ISSUE_APPROVED | CHANGES_REQUESTED (Codex)
 progress/plan_issue_ISS-<n>.sha256 # seal of the approved issue breakdown
 progress/issue_migrations_ISS-<n>.json  # migrates: lists frozen at the issue gate
 progress/oracle_migrations/<leaf>.json  # complete record of one oracle migration
+progress/task_migrations_<N.M>.json     # task lane: migrates: lists frozen at the task gate
 progress/issue_draft.md            # draft of a new issue (leader, make issue-new)
 progress/issue_draft_review.md     # DRAFT_APPROVED | CHANGES_REQUESTED (Codex)
 progress/issue_draft.sha256        # seal of the approved draft (published byte for byte)

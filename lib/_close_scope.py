@@ -10,9 +10,12 @@ Allowed for subtask X (N.M.K or ISS-n.k), owner O (task N.M or issue ISS-n):
   production   the spec's `files:` (normalized; a path with `..` is never allowed)
   unit tests   anything under tests/unit/ (the implementer's, not tied to one id)
   oracle       tests/acceptance/test_<X>.<ext> + progress/acceptance_<X>.sha256
-  migration    (issues lane, docs/design/issues-lane.md 3.4) `migrates:` lists oracle
-               PATHS. Admitted only when the list equals the one frozen at the issue
-               gate (progress/issue_migrations_ISS-n.json) and the complete migration
+  migration    (issues lane, docs/design/issues-lane.md 3.4; task lane, issue #149)
+               `migrates:` lists oracle PATHS. Admitted only when the list equals the
+               one frozen at the issue gate (progress/issue_migrations_ISS-n.json,
+               matching plan_issue_ISS-n.sha256) or at the task gate
+               (progress/task_migrations_N.M.json, matching plan_task_N.M.sha256) and
+               the complete migration
                record progress/oracle_migrations/X.json holds exactly those paths: the
                declared oracles (each at the record's new hash) and the owner manifests
                the record names (canonical progress/acceptance_<id>.sha256 in HEAD,
@@ -43,7 +46,8 @@ Allowed for subtask X (N.M.K or ISS-n.k), owner O (task N.M or issue ISS-n):
                stack.sha256, review_history/stack.md and the verdict receipt.
   task flow    (issue #62) for a task leaf N.M.K of phase NN, by exact name: the
                task gate (task_review_N.M.md, its receipt, plan_task_N.M.sha256 and
-               the specs it lists, review_history/N.M.md), task_close_N.M.md and the
+               the specs it lists, task_migrations_N.M.json, review_history/N.M.md),
+               task_close_N.M.md and the
                previous task's task_close_N.(M-1).md (+ receipts), the previous
                phase's phase_close_(NN-1).md (+ receipt, review_history/(NN-1).md)
                for the first task of a phase, and task_flow_legacy_NN.json only
@@ -227,7 +231,7 @@ def _migrated(sid: str, kind: str, owner: str, leaf: dict[str, Any], root: Path 
     every oracle holds the record's new hash; every owner manifest is in HEAD listing the
     oracle with its old hash and differs from HEAD only by the record's replacements."""
     raw = [str(m) for m in leaf.get("migrates") or []]
-    if kind != "issue" or root is None or not _declared_ok(root, owner, sid, raw):
+    if root is None or not _declared_ok(root, kind, owner, sid, raw):
         return set()
     paths = _record_paths(root, sid, raw)
     if paths is None or not all(_holds(root / rel, e["new"]) for rel, e in paths.items()):
@@ -238,9 +242,9 @@ def _migrated(sid: str, kind: str, owner: str, leaf: dict[str, Any], root: Path 
     return set(paths) | owners
 
 
-def _declared_ok(root: Path, owner: str, sid: str, raw: list[str]) -> bool:
+def _declared_ok(root: Path, kind: str, owner: str, sid: str, raw: list[str]) -> bool:
     canonical = all(_safe(m) == m and RE_MIGRATED.fullmatch(m) for m in raw)
-    return bool(raw) and canonical and _snapshot_ok(root, owner, sid, raw)
+    return bool(raw) and canonical and _snapshot_ok(root, kind, owner, sid, raw)
 
 
 def _holds(target: Path, digest: str) -> bool:
@@ -255,10 +259,15 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _snapshot_ok(root: Path, owner: str, sid: str, declared: list[str]) -> bool:
-    """The issue-gate snapshot lists exactly `declared` for <sid> and matches the issue seal."""
-    snapshot = root / "progress" / f"issue_migrations_{owner}.json"
-    seal = root / "progress" / f"plan_issue_{owner}.sha256"
+def _snapshot_ok(root: Path, kind: str, owner: str, sid: str, declared: list[str]) -> bool:
+    """The issue- or task-gate snapshot lists exactly `declared` for <sid> and matches
+    the issue or task seal."""
+    if kind == "issue":
+        snapshot = root / "progress" / f"issue_migrations_{owner}.json"
+        seal = root / "progress" / f"plan_issue_{owner}.sha256"
+    else:
+        snapshot = root / "progress" / f"task_migrations_{owner}.json"
+        seal = root / "progress" / f"plan_task_{owner}.sha256"
     try:
         text = snapshot.read_text("utf-8")
         sealed = _plan_seal.read(seal).get(snapshot.relative_to(root).as_posix())
@@ -380,7 +389,11 @@ def _task_flow(tid: str, pid: str, root: Path | None, folder: Path | None) -> se
     if m is None or not re.fullmatch(r"\d{2}", pid):
         return set()
     verdicts = [f"task_review_{tid}.md", f"task_close_{tid}.md"]
-    out = {f"progress/plan_task_{tid}.sha256", f"progress/review_history/{tid}.md"}
+    out = {
+        f"progress/plan_task_{tid}.sha256",
+        f"progress/task_migrations_{tid}.json",
+        f"progress/review_history/{tid}.md",
+    }
     before_task, before_phase = _previous(root, tid, pid)
     if before_task:
         verdicts.append(f"task_close_{before_task}.md")

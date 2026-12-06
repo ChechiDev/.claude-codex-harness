@@ -1,11 +1,16 @@
-"""Oracle migration: an issue subtask rewriting sealed acceptance tests of other subtasks.
+"""Oracle migration: a subtask rewriting sealed acceptance tests of other subtasks.
 
 Every acceptance manifest (progress/acceptance_<id>.sha256) must keep matching its
-files, so an issue that changes behaviour covered by another subtask's oracle has
-one sanctioned path, enforced here:
+files, so a change of behaviour covered by another subtask's oracle (a done one too)
+has one sanctioned path, enforced here:
 
   issue gate     the approved `migrates:` lists are frozen in
                  progress/issue_migrations_<ISS-n>.json (listed in the issue seal)
+  task gate      (issue #149) the same for the subtasks N.M.K of task N.M, in
+                 progress/task_migrations_<N.M>.json (listed in the task seal),
+                 written only when some spec of the task declares `migrates:` (or
+                 an earlier approval froze a list); a task re-gate whose lists
+                 contradict a migration record fails closed (`stale_records`)
   plan gate      before Codex runs: every declared file exists, is sealed by at least
                  one manifest and still matches it (`migrates-ready`)
   PLAN_APPROVED  the changed sealed files must be exactly the declared ones; the
@@ -31,12 +36,15 @@ from pathlib import Path
 from typing import Any
 
 import _harness
+import _plan_seal
 
 Problems = list[str]
 
 
-def snapshot_path(root: Path, iid: str) -> Path:
-    return root / "progress" / f"issue_migrations_{iid}.json"
+def snapshot_path(root: Path, owner: str) -> Path:
+    """The frozen `migrates:` lists of an issue (ISS-n) or a task (N.M)."""
+    kind = "issue" if _harness.RE_ISSUE_ID.match(owner) else "task"
+    return root / "progress" / f"{kind}_migrations_{owner}.json"
 
 
 def record_path(root: Path, leaf: str) -> Path:
@@ -70,26 +78,71 @@ def _leaf(leaf: str) -> dict[str, Any] | None:
     return next((s for s in _harness.leaves() if s["id"] == leaf), None)
 
 
-def write_snapshot(root: Path, iid: str, lists: dict[str, list[str]] | None = None) -> None:
-    """Freeze the `migrates:` of every subtask of <iid> (at its ISSUE_APPROVED seal);
-    `lists` when the caller already read them (the supersede step)."""
+def owner_lists(owner: str) -> dict[str, list[str]]:
+    """The declared `migrates:` of every subtask of <owner> (issue ISS-n or task N.M)."""
+    return {
+        str(s["id"]): list(s["migrates"])
+        for s in _harness.leaves()
+        if _harness.parse_id(str(s["id"]))[1] == owner and s.get("migrates")
+    }
+
+
+def write_snapshot(root: Path, owner: str, lists: dict[str, list[str]] | None = None) -> None:
+    """Freeze the `migrates:` of every subtask of <owner> (at its ISSUE_APPROVED or
+    TASK_APPROVED seal); `lists` when the caller already read them."""
     if lists is None:
-        lists = {
-            str(s["id"]): list(s["migrates"])
-            for s in _harness.leaves()
-            if s.get("issue") == iid and s.get("migrates")
-        }
-    _write_atomic(snapshot_path(root, iid), json.dumps(lists, indent=2, sort_keys=True) + "\n")
+        lists = owner_lists(owner)
+    text = json.dumps(lists, indent=2, sort_keys=True) + "\n"
+    _write_atomic(snapshot_path(root, owner), text)
 
 
-def _approved(root: Path, leaf: str) -> list[str] | None:
-    """The frozen list of <leaf>, or None when its issue has no snapshot."""
+def stale_records(root: Path, owner: str, lists: dict[str, list[str]]) -> Problems:
+    """A task re-gate (issue #149) never supersedes: every active migration record of
+    a subtask of <owner> must hold exactly the list approved now, else fail closed."""
+    mine = re.compile(rf"^({re.escape(owner)}\.\d+)\.json$")
+    problems: Problems = []
+    for path in sorted((root / "progress" / "oracle_migrations").glob("*.json")):
+        found = mine.match(path.name)
+        if found is None:
+            continue
+        leaf = found[1]
+        record, bad = _read_record(root, leaf)
+        if bad:
+            problems += bad
+        elif sorted(record["paths"]) != sorted(lists.get(leaf, [])):
+            problems.append(
+                f"{leaf}: its migration record does not match the list approved now "
+                "(a migrated oracle is not un-migrated by a re-gate)"
+            )
+    return problems
+
+
+def _owner_seal(root: Path, owner: str) -> Path:
+    if _harness.RE_ISSUE_ID.match(owner):
+        return _plan_seal.issue_manifest(root, owner)
+    return _plan_seal.task_manifest(root, owner)
+
+
+def approved(root: Path, leaf: str) -> tuple[list[str] | None, Problems]:
+    """The frozen list of <leaf> (None when its issue or task has no snapshot). A
+    snapshot counts only as its issue or task seal lists it (Codex review of #149)."""
     owner = _harness.parse_id(leaf)[1]
     path = snapshot_path(root, owner)
     if not path.is_file():
-        return None
-    lists: dict[str, list[str]] = json.loads(path.read_text(encoding="utf-8"))
-    return lists.get(leaf, [])
+        return None, []
+    rel = path.relative_to(root).as_posix()
+    text = path.read_text(encoding="utf-8")
+    seal = _owner_seal(root, owner)
+    sealed = _plan_seal.read(seal).get(rel) if seal.is_file() else None
+    lists = json.loads(text) if sealed == _plan_seal._digest(text) else None
+    if not isinstance(lists, dict) or not isinstance(lists.get(leaf, []), list):
+        return None, [f"{leaf}: {rel} does not match its seal (re-run its {owner} gate)"]
+    return [str(e) for e in lists.get(leaf, [])], []
+
+
+def _approved(root: Path, leaf: str) -> list[str] | None:
+    """The frozen list of <leaf>, or None when there is no valid snapshot."""
+    return approved(root, leaf)[0]
 
 
 def _manifests(root: Path) -> dict[Path, dict[str, str]]:
@@ -112,12 +165,32 @@ def _owners(manifests: dict[Path, dict[str, str]], rel: str) -> list[Path]:
 def _declared(root: Path, leaf: str) -> tuple[list[str], Problems]:
     item = _leaf(leaf)
     declared = list(item["migrates"]) if item else []
-    approved = _approved(root, leaf)
-    if declared and approved is None:
-        return declared, [f"{leaf}: migrates: without an approved issue snapshot"]
-    if approved is not None and sorted(declared) != sorted(approved):
-        return declared, [f"{leaf}: migrates: differs from the list approved at the issue gate"]
-    return declared, []
+    frozen, problems = approved(root, leaf)
+    issue = _harness.parse_id(leaf)[0] == "issue"
+    if problems:
+        return declared, problems
+    if declared and frozen is None:
+        if issue:
+            return declared, [f"{leaf}: migrates: without an approved issue snapshot"]
+        return declared, [f"{leaf}: migrates: without a list approved at its task gate"]
+    if frozen is not None and sorted(declared) != sorted(frozen):
+        gate = "the issue gate" if issue else "its task gate"
+        return declared, [f"{leaf}: migrates: differs from the list approved at {gate}"]
+    return declared, [] if issue else _not_done_owners(root, leaf, declared)
+
+
+def _not_done_owners(root: Path, leaf: str, declared: list[str]) -> Problems:
+    """Task lane (issue #149): only oracles of done (or baseline) subtasks; any other
+    sealed oracle changes through its own subtask's re-plan."""
+    status = {str(s["id"]): str(s["status"]) for s in _harness.leaves()}
+    manifests = _manifests(root)
+    problems: Problems = []
+    for rel in declared:
+        for manifest in _owners(manifests, rel):
+            owner = manifest.name.removeprefix("acceptance_").removesuffix(".sha256")
+            if owner != leaf and status.get(owner) not in ("done", "baseline"):
+                problems.append(f"{leaf}: {rel} is sealed by {owner}, which is not done")
+    return problems
 
 
 def ready_problems(root: Path, leaf: str) -> Problems:
@@ -188,6 +261,53 @@ def _check_record(root: Path, leaf: str, declared: list[str]) -> tuple[Any, Prob
     return record, problems
 
 
+def _revise(
+    root: Path, leaf: str, declared: list[str], own: Path, fresh: dict[str, str]
+) -> Problems:
+    """A fresh re-plan (issue #125) that corrects an oracle <leaf> already migrated: the
+    record keeps each path's first old hash and owners and takes the new bytes, only
+    when every declared file holds the hash the plan ticket bound, the record is the
+    approved list, its owners still hold its new hashes and nothing else sealed changed.
+    Anything else is left to `_check_record` (fail closed)."""
+    record, problems = _read_record(root, leaf)
+    if problems or sorted(record["paths"]) != sorted(declared):
+        return []
+    if any(not (root / rel).is_file() or fresh.get(rel) != _sha256(root / rel) for rel in declared):
+        return []
+    manifests = _manifests(root)
+    moved = {rel for rel, e in record["paths"].items() if _sha256(root / rel) != e["new"]}
+    if not moved:
+        return []
+    problems = [
+        p for rel in sorted(moved) for p in _moved_problems(root, leaf, rel, record, manifests)
+    ]
+    if problems:
+        return problems
+    others = _changed(root, manifests, own) - set(declared)
+    if others:
+        return [
+            f"{rel} changed but is not in the approved migrates: of {leaf}"
+            for rel in sorted(others)
+        ]
+    for rel in moved:
+        record["paths"][rel]["new"] = _sha256(root / rel)
+    _write_atomic(record_path(root, leaf), json.dumps(record, indent=2) + "\n")
+    return []
+
+
+def _moved_problems(
+    root: Path, leaf: str, rel: str, record: Any, manifests: dict[Path, dict[str, str]]
+) -> Problems:
+    entry = record["paths"][rel]
+    if _sha256(root / rel) == entry["old"]:  # not a migration any more (Codex R2)
+        return [f"{rel} is back to its sealed bytes: drop it from the migrates: of {leaf}"]
+    if _rel_owners(root, manifests, rel) != sorted(entry["owners"]) or any(
+        manifests[root / o].get(rel) != entry["new"] for o in entry["owners"]
+    ):
+        return [f"{rel}: its owner manifests changed since the migration record of {leaf}"]
+    return []
+
+
 def _rewrite_owners(root: Path, record: Any) -> None:
     for rel, entry in record["paths"].items():
         for owner in entry["owners"]:
@@ -215,8 +335,10 @@ def seal(root: Path, leaf: str, own: Path, fresh: dict[str, str] | None = None) 
         return []
     if not record_path(root, leaf).exists():
         problems = _new_record(root, leaf, declared, own)
-        if problems:
-            return problems
+    elif fresh is not None:
+        problems = _revise(root, leaf, declared, own, fresh)
+    if problems:
+        return problems
     record, problems = _check_record(root, leaf, declared)
     if problems:
         return problems
