@@ -723,7 +723,8 @@ def subtask_ready_problems(fid: str) -> list[str]:
         # close left that could commit a rewritten oracle (rega).
         return [
             f"{fid} is done: its plan gate does not run again. Its sealed oracle changes "
-            "only through the `migrates:` of an issue subtask"
+            "only through the `migrates:` of a later subtask (task or issue lane), "
+            "approved at its task or issue gate"
         ]
     status = {str(item["id"]): str(item["status"]) for item in leaves()}
     return _start_problems({**leaf, "status": "starting"}, status, _complete_ids())

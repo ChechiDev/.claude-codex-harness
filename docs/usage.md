@@ -151,6 +151,22 @@ description, `## Context` with real paths), then runs:
 |----------|------------------------|
 | `progress/task_review_1.1.md` (`TASK_APPROVED`) | every file the code needs is in `files:` (a missing one blocks the implementer later) |
 | `progress/plan_task_1.1.sha256` | acceptance criteria are concrete examples, not prose |
+| `progress/task_migrations_1.1.json` (only with `migrates:`) | each listed oracle is a done subtask's criterion this task must change, and the spec says why |
+
+**Changing a done subtask's oracle** (issue #149). When an approved change makes
+an acceptance criterion of a done subtask obsolete, the spec that changes the
+behaviour lists that oracle in `migrates:`:
+
+```markdown
+- migrates:
+  - tests/acceptance/test_1.4.1.py
+- acceptance:
+```
+
+The task gate freezes the lists; the subtask's plan gate checks each entry
+(`migrates-ready`: exists, sealed, untouched), Codex rewrites exactly those files
+and the harness re-seals them (`progress/oracle_migrations/<id>.json`); the close
+commits exactly those paths. Never edit the oracle or run `seal` on it by hand.
 
 Before calling Codex the gate (like `make check`) runs the
 [plan lint](architecture.md#plan-lint-and-spec-budget): fix what it reports in the

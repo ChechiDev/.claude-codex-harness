@@ -8,8 +8,8 @@ assumes every other pending re-gate except one above it.
 
 P2 (decision C): the plan gate of a done subtask ran as a re-plan of its sealed
 oracle, with no close that could ever commit the rewrite. Now it is refused, and
-the only rewrite of another subtask's oracle stays an issue subtask's `migrates:`
-(a phase lane `migrates:` is issue #149).
+the only rewrite of another subtask's oracle is a later subtask's `migrates:`
+(issue or task lane, issue #149).
 
 P3: the third run's accounting rule names a test of the in-progress oracle that its
 re-plan must fix, remove or move to another subtask.
@@ -201,8 +201,10 @@ def test_the_plan_gate_of_a_done_subtask_is_refused(tmp_path: Path) -> None:
 
 
 @pytest.mark.e2e
-def test_a_phase_subtask_still_cannot_migrate_an_oracle(tmp_path: Path) -> None:
-    """Unchanged (issue #149): `migrates:` needs an issue snapshot."""
+def test_a_phase_subtask_cannot_migrate_an_oracle_its_task_gate_did_not_freeze(
+    tmp_path: Path,
+) -> None:
+    """Issue #149: a task subtask migrates only what its task gate froze."""
     project = _siblings(tmp_path)
     _write(
         project,
@@ -212,7 +214,7 @@ def test_a_phase_subtask_still_cannot_migrate_an_oracle(tmp_path: Path) -> None:
     _sh(project, "make", "-s", "plan")
     res = project.run("python3", "harness/_guard.py", "migrates-ready", "1.2.1")
     assert res.returncode == 1
-    assert "migrates: without an approved issue snapshot" in res.stdout + res.stderr
+    assert "migrates: without a list approved at its task gate" in res.stdout + res.stderr
 
 
 # ── P3 ────────────────────────────────────────────────────────────────────────

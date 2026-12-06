@@ -12,7 +12,9 @@ for the set T of test files whose failure the approval under review expects:
 
 Issue #125 extends the third run to every re-gate (stack, roadmap, phase, task):
 there T is the acceptance files of the open (in-progress, plan-approved, not
-code-approved) subtasks, no `migrates:`. It also lets a changed test configuration
+code-approved) subtasks, plus (issue #149) the `migrates:` entries their task or
+issue gate approved (the frozen snapshot), under the same eligibility rule; an
+entry not in the snapshot is never tolerated. It also lets a changed test configuration
 file through when it is in the `files:` of an open subtask (never a conftest.py),
 and computes the cascade of the counterfactual run (_plan_seal.cascade).
 
@@ -88,7 +90,8 @@ def ineligible(root: Path, leaf: str, entries: list[str]) -> list[str]:
 
 def tolerated(root: Path, iid: str | None) -> tuple[list[str], list[str]]:
     """(T, ineligible entries). T is empty whenever an entry is ineligible. With no
-    issue (issue #125), the open subtasks of any kind and only their own oracles."""
+    issue (issue #125), the open subtasks of any kind: their own oracles and their
+    approved `migrates:` (issue #149)."""
     if iid is None:
         leaves = [x for x in _harness.leaves() if _open(root, x)]
     else:
@@ -100,7 +103,10 @@ def tolerated(root: Path, iid: str | None) -> tuple[list[str], list[str]]:
         own = _harness.acceptance_files(root, sid)
         skip = _ignored(root, own)
         files.update(p.relative_to(root).as_posix() for p in own if p not in skip)
-        entries = [str(e) for e in leaf.get("migrates") or []] if iid is not None else []
+        entries = [str(e) for e in leaf.get("migrates") or []]
+        if iid is None:  # issue #149: only what its task or issue gate approved
+            approved = _migrate.approved(root, sid)[0] or []
+            entries = [e for e in entries if e in approved]
         problems += ineligible(root, sid, entries)
         files.update(entries)
     problems += [

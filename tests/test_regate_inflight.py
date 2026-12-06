@@ -76,13 +76,25 @@ SPEC2 = f"{ISSUE_DIR}/{LEAF2}-s.md"
 # ── builders ─────────────────────────────────────────────────────────────────
 
 
+def _reseal_done_oracle(project: Installed, sid: str) -> None:
+    """Setup only: give the done leaf <sid> a new sealed oracle. `seal <id>` refuses a
+    changed oracle of a done subtask (issue #149), so write its manifest directly."""
+    files = sorted((project.root / "tests/acceptance").glob(f"test_{sid}.*"))
+    lines = [
+        f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.relative_to(project.root).as_posix()}\n"
+        for f in files
+        if f.is_file() and f.stem == f"test_{sid}"
+    ]
+    (project.root / f"progress/acceptance_{sid}.sha256").write_text("".join(lines))
+
+
 def _inflight(tmp: Path) -> Installed:
     """ISS-14.1 done, its sealed oracle asserts greet() == "hello"; ISS-14.2
     in_progress, declares src/demo/greet.py, its own sealed oracle is red."""
     project = _issue_project(tmp)
     _write(project, PROD, 'def greet() -> str:\n    return "hello"\n')
     _write(project, ORACLE1, ORACLE1_BODY)
-    _seal(project, LEAF1)
+    _reseal_done_oracle(project, LEAF1)
     _edit(project, SPEC2, "- files:\n", f"- files:\n  - {PROD}\n")
     _resync(project)
     _seal(project, "issue", IID)
@@ -440,7 +452,7 @@ def test_a_rejection_records_nothing_and_seals_nothing(tmp_path: Path) -> None:
     unrelated regression: the prompt asks for both, the rejection seals nothing."""
     project = _inflight(tmp_path)
     _write(project, ORACLE1, TWO_TESTS_BODY)
-    _seal(project, LEAF1)
+    _reseal_done_oracle(project, LEAF1)
     _commit(project, "two tests")
     _write(project, PROD, 'def greet() -> str:\n    return "Hi"\n')  # breaks both
     _declare_migrates(project, ORACLE1)
@@ -887,7 +899,7 @@ def _c_inflight(tmp: Path, shape: str) -> Installed:
     _verdict(project, f"plan_review_{LEAF1}.md", "PLAN_APPROVED")
     _verdict(project, f"review_{LEAF1}.md", "APPROVED")
     _write(project, f"docs/reference/{LEAF1}-s.md", REFERENCE.format(sid=LEAF1))
-    _seal(project, LEAF1)
+    _reseal_done_oracle(project, LEAF1)
     _write(project, C_OWN, C_TEST % (LEAF2, 3))
     _verdict(project, f"plan_review_{LEAF2}.md", "PLAN_APPROVED")
     _seal(project, LEAF2)
