@@ -75,6 +75,7 @@ def test_discovery_does_not_cross_leaf_ids_in_either_direction(repo: Repo) -> No
 def test_seal_leaves_out_a_longer_id_matching_the_glob(repo: Repo) -> None:
     repo.write(STRAY, "x = 1\n")
     (repo.root / ACC_SEAL).unlink()
+    repo.commit("legacy: manifest never in HEAD")
     assert _seal(repo, SID).returncode == 0
     sealed = (repo.root / ACC_SEAL).read_text()
     assert ORACLE in sealed and STRAY not in sealed
