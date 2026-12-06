@@ -251,6 +251,24 @@ the doc if it also fails, may change.
 The first close commit also carries every plan file that was never committed
 (`docs/plan/`, verdicts, seals), since Claude cannot commit them earlier.
 
+**After coupled re-gates (§3b, WORKFLOW «Coupled re-gates»).** The close commit carries
+only the bookkeeping of its own chain. If the close fails with `outside the close
+manifest` on paths of another, already closed target (a sibling task's
+`progress/task_review_N.M.md`, its `verdict_…sha256` receipt,
+`progress/plan_task_N.M.sha256`, `progress/review_history/N.M.md`, the specs under
+`docs/plan/` its seal lists) or on `CLAUDE.md`, commit them yourself first, outside Claude:
+
+```bash
+git add -- CLAUDE.md progress/plan_task_1.3.sha256 progress/review_history/1.3.md \
+  progress/task_review_1.3.md progress/verdict_task_review_1.3.md.sha256 \
+  docs/plan/phase-01-<slug>/1.3.1-<slug>.md
+git diff --cached --name-only      # exactly the blocked paths, nothing else
+git commit -m "docs(plan): re-gate task 1.3"
+./harness/review_with_codex.sh close 1.5.4   # not `doc` again
+```
+
+Never edit or seal anything by hand to get past it.
+
 ## 7. Task pull request
 
 When a close finishes the **last subtask of a task** `N.M`, Codex also writes

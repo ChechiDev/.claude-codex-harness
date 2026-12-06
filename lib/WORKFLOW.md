@@ -173,6 +173,17 @@ oracle changes only through an issue subtask's `migrates:`.
 Never revert, edit or seal a verdict or a seal by hand to get out of it. Mind the
 round cap (`[review] max_rounds`): rejections caused by the coupling count too.
 
+**Re-gated sibling targets and CLAUDE.md.** The close manifest admits only the
+bookkeeping of the closing subtask's own chain. The approved re-gate of another,
+already closed target (a done sibling task: its `task_review_N.M.md`, receipt,
+`plan_task_N.M.sha256`, `review_history/N.M.md` and the specs its seal lists) and
+`CLAUDE.md` (the planner's `## Project context`) are outside it, and no close of that
+target will run again. They go in a **plan commit by the human** (outside Claude),
+before the close of the in-progress subtask: `git add -- <those paths>`, check with
+`git diff --cached --name-only` that exactly those paths are staged, `git commit`,
+then `close <id>` (reuses `progress/close_<id>.msg`; do not run `doc` again). The
+manifest stays strict: the FAIL message names this route for those paths.
+
 ### When the leader role does NOT apply
 
 - Conceptual questions / exploration (read-only) → answer directly yourself.

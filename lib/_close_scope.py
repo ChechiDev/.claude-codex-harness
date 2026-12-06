@@ -97,6 +97,25 @@ FIXED = frozenset(
 )
 
 
+RE_PLAN_ACCOUNTING = re.compile(
+    r"progress/(?:(?:plan|verdict|task_review|phase_review|issue_review|roadmap_review)_[^/]+"
+    r"|review_history/[^/]+)|docs/plan/.+"
+)
+ADVICE_PLAN_COMMIT = (
+    "if this is the approved re-gate of another target (a done sibling task or phase) "
+    "or CLAUDE.md, the human makes a plan commit of exactly these paths (outside Claude) "
+    "before the close, then runs close again"
+)
+ADVICE_MOVE_OUT = "move it out of the work tree or plan it in a subtask"
+
+
+def _advice(path: str) -> str:
+    """What to do with a path the manifest refuses: plan accounting needs the human."""
+    if path == "CLAUDE.md" or RE_PLAN_ACCOUNTING.fullmatch(path):
+        return ADVICE_PLAN_COMMIT
+    return ADVICE_MOVE_OUT
+
+
 @dataclass(frozen=True)
 class Change:
     """One entry of `git status --porcelain=v1 -z`."""
@@ -130,8 +149,7 @@ class ScopeReport:
     def explain(self) -> list[str]:
         lines = [
             f"{path!r} changed but is outside the close manifest of {self.sid} "
-            "(not in files:, its oracle, plan, reference or progress): "
-            "move it out of the work tree or plan it in a subtask"
+            f"(not in files:, its oracle, plan, reference or progress): {_advice(path)}"
             for path in self.disallowed
         ]
         lines += [

@@ -641,3 +641,28 @@ def test_draft_receipt_of_a_live_draft_review_blocks(repo: Path) -> None:
 def test_nothing_wider_of_the_draft_is_allowed(repo: Path, rel: str) -> None:
     _write(repo, rel)
     assert cs.check(repo, "1.1.1", _leaf()).disallowed == (rel,)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "CLAUDE.md",
+        "progress/task_review_1.3.md",
+        "progress/verdict_task_review_1.3.md.sha256",
+        "progress/plan_task_1.3.sha256",
+        "progress/review_history/1.3.md",
+        "docs/plan/phase-01-p01/1.3.1-other.md",
+    ],
+)
+def test_regate_accounting_of_another_target_points_to_a_human_plan_commit(path: str) -> None:
+    report = cs.ScopeReport("1.5.4", (), (path,), ())
+    (line,) = report.explain()
+    assert path in line
+    assert "plan commit" in line
+    assert "before the close" in line
+    assert "move it out" not in line
+
+
+def test_a_plain_foreign_path_keeps_the_move_out_advice() -> None:
+    (line,) = cs.ScopeReport("1.5.4", (), ("src/pkg/other.py",), ()).explain()
+    assert "move it out of the work tree or plan it in a subtask" in line
