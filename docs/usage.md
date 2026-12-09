@@ -570,28 +570,31 @@ gates, PRs and dates). One way, 0 tokens; details in
 [configuration](configuration.md#github-project-mirror-harnesstoml-project). Step by
 step, with a test Project first:
 
-1. Give gh the Project scope: `gh auth refresh -s project` (then `gh auth status`
-   lists `project`).
-2. Create an empty Project in the web (your profile or the organization → Projects →
-   New project → Table). Its URL ends in `/projects/<number>`.
-3. In the Project, open the `Status` field's settings and make its options exactly
-   Planned, In progress, In review, Done, Closed, Superseded (rename *Todo* to
-   *Planned*; *In Progress* and *Done* already match). The sync creates every other
-   field itself.
-4. Add to `harness.toml` (human-owned):
-
-   ```toml
-   [project]
-   owner = "<your login or org>"
-   number = <number>
-   ```
-
-5. `make plan`, then look first: `make project-sync PROJECT_SYNC_FLAGS=--dry-run`
+1. Give gh the Project scope (once per machine, by hand): `gh auth refresh -s
+   project` (then `gh auth status` lists `project`).
+2. `make project-init` (in your terminal: it asks). It checks the scope, asks the
+   owner (Enter: your gh login; or an organization), the title (Enter: the repo
+   name) and a confirmation, then creates the Project, leaves its `Status` field with
+   exactly Planned (gray), In progress (blue), In review (yellow), Done (green),
+   Closed (purple) and Superseded (red), and appends `[project]` (`owner`,
+   `number`) to `harness.toml`, leaving the rest of the file as it was. Commit
+   `harness.toml`: the team shares that one Project.
+   - Without questions (scripts, CI): `make project-init PROJECT_INIT_FLAGS="--yes
+     --owner=<org> --title=<title>"`. Without a terminal it needs `--yes`.
+   - `harness.toml` already has `[project]`: it creates nothing and says so.
+   - A failure after the Project was created prints how to resume it: `make
+     project-init PROJECT_INIT_FLAGS="--owner=<owner> --number=<n>"` configures that
+     Project instead of creating a second one (also for a Project you created by
+     hand: with items, it never replaces their Status options).
+   - If GitHub refuses to change the `Status` options, it says so and writes
+     nothing: set them by hand in the field's settings (rename *Todo* to *Planned*,
+     add the rest), then resume with `--number`.
+3. `make plan`, then look first: `make project-sync PROJECT_SYNC_FLAGS=--dry-run`
    (it lists the fields and items it would create, and writes nothing).
-6. `make project-sync`: it creates the fields and one item per phase and task, and
+4. `make project-sync`: it creates the fields and one item per phase and task, and
    writes `progress/project_items/*.json` (commit them with the rest of
    `progress/`, so the team and your other machines reuse the same items).
-7. Run it again: `Project ... is up to date` (no write). Arrange the views (board by
+5. Run it again: `Project ... is up to date` (no write). Arrange the views (board by
    Status, group by Area or Phase…) by hand in the web; the sync never touches them.
 
 A project already under way works the same: the first run rebuilds every item from

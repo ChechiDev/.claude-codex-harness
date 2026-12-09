@@ -401,6 +401,16 @@ timeout = 30       # seconds per gh call (1-600, default 30)
 The `gh` it runs is `[pr] gh`; it needs the `project` scope (`gh auth refresh -s
 project`). Without `[project]`, `make project-sync` says so and exits 0.
 
+`make project-init` writes this section for you (run it in your terminal; it asks
+the owner and title, Enter takes the gh login and the repo name): it creates the
+Project, sets its `Status` options (with colors) and appends `[project]` (`owner`,
+`number`) at the end of `harness.toml`, atomically, leaving the rest byte for byte
+(the file is created if missing). With `[project]` already there it creates nothing.
+Flags (`PROJECT_INIT_FLAGS`): `--yes` (no questions), `--owner`, `--title`,
+`--number N` (configure an existing Project instead of creating one: the resume
+after a failure half way), `--timeout`, `-v`. Steps in
+[usage](usage.md#12-github-project-mirror-make-project-sync).
+
 **Items** are the plan's phases and tasks. Subtasks are not items: they are a
 `- [x]`/`- [ ]` checklist in their task's body and the `Subtasks` field (`3/5`).
 Issues of the issues lane are not mirrored (they already are GitHub issues).

@@ -573,6 +573,7 @@ NOT_IN_CLAUDES_SANDBOX: dict[str, str] = {
     "_status_export.py": "writes only stdout or --out",
     "_supersede.py": "run by the gates (excluded); writes .git/harness-*",
     "project_sync.py": "human-run make project-sync (gh needs network); gates call it later",
+    "project_init.py": "human-run make project-init (asks; gh needs network)",
     "_verdict.py": "run by review_with_codex.sh (excluded); a sealer for Claude",
     "check.sh": "reads only",
     "run_check.sh": "writes $TMPDIR and .git/harness-check.ok, never progress/",
