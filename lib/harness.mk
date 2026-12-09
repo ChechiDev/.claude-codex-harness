@@ -6,7 +6,7 @@
 #   verify   lint + type + test, the "all green" gate (required)
 #   env-check  toolchain presence, used by harness/check.sh (required)
 # A target is defined in exactly one of the two files: never redefine these here.
-.PHONY: plan status status-area status-json status-export check issue issue-start issue-new
+.PHONY: plan status status-area status-json status-issues status-export check issue issue-start issue-new
 
 # Regenerate the derived feature_list.json from docs/plan/ (source of truth).
 plan:
@@ -23,6 +23,11 @@ status-area:
 
 status-json:
 	@python3 harness/plan_status.py --json
+
+# The issues lane alone (make status shows one summary line): the issues planned on
+# this branch in the plan's format, then the GitHub queue.
+status-issues:
+	@python3 harness/plan_status.py --issues
 
 # Read-only static status view (issue #47): gates, attempts, timings, evidence
 # links, optional token cost. Writes only to stdout or --out; never a gate.

@@ -340,12 +340,22 @@ The leader shows `make status` and waits. When a task's PR is merged, the next
 task starts from `main`. When a phase is done, the leader breaks down the next
 one (step 3).
 
-`make status` lists phases, tasks and subtasks in number order, with a blank line
-between phases. With [Areas](configuration.md#plan-areas-harnesstoml-areas) in
-`harness.toml`, each subtask also names its own Area (from its own `files:`), upper
-case and, on a terminal, in the Area's color:
+`make status` starts with the state lines (stack, changelog, releases, roadmap),
+then the `NEXT STEP` block, the one action to take now (orange on a terminal), then
+phases, tasks and subtasks in number order, with a blank line between phases. With
+[Areas](configuration.md#plan-areas-harnesstoml-areas) in `harness.toml`, each
+subtask also names its own Area (from its own `files:`), upper case and, on a
+terminal, in the Area's color:
 
 ```
+Stack      STACK_APPROVED
+Changelog  activated · 6 fragment(s) to consolidate
+Releases   docs/releases.md not filled in yet
+Roadmap    ROADMAP_APPROVED
+
+NEXT STEP
+  start subtask 2.3.4 (leader: in_progress + make plan)
+
 Phase 01 — Setup and walking skeleton · done · 23/23 done · close: PHASE_CLOSE_APPROVED
   1.1 Stack setup transition · done · task gate: TASK_APPROVED · close: TASK_CLOSE_APPROVED
     [DONE]  [GENERAL] 1.1.1 Toolchain manifest, lockfile and lint configuration
@@ -353,18 +363,30 @@ Phase 01 — Setup and walking skeleton · done · 23/23 done · close: PHASE_CL
     [DONE]  [CORE]    1.3.1 Models package and project error base
 
 Phase 02 — Generic core · …
+────────────────────────────────────────────────────────────
+45 done · 0 in progress · 2 pending · 0 blocked  (47 subtasks)
+
+Issues: 1 open · 0 in progress → make status-issues
 ```
 
-Two more views help to follow the plan by Area:
+The issues lane (§9) takes one line there, only when issues are planned on the
+branch. Three more views:
 
 ```bash
-make status-area   # whole tasks grouped by Area, General last
-make status-json   # the plan as data: phases, tasks (area), subtasks, issues
+make status-area     # whole tasks grouped by Area, General last
+make status-issues   # the issues alone, in the same format, then the GitHub queue
+make status-json     # the plan as data: phases, tasks (area), subtasks, issues
 ```
 
-`make status-area` puts each task, with all its subtasks, under its Area (the one
-that gathers most of its files), with one subtitle per phase that has tasks of that
-Area (the phase counts are for the whole phase):
+`make status-issues` lists the issues planned on the branch in number order, a
+blank line between them, each subtask as the tasks above (its own Area with
+`[[areas]]`), then the GitHub queue in priority order. Without planned issues it
+says so in one line, followed by the queue when it holds any.
+
+`make status-area` (same state lines, NEXT STEP block and issues line) puts each
+task, with all its subtasks, under its Area (the one that gathers most of its
+files), with one subtitle per phase that has tasks of that Area (the phase counts
+are for the whole phase):
 
 ```
 Area CORE · 2 tasks
@@ -380,7 +402,7 @@ Area CORE · 2 tasks
 After a crash, a closed session or a failed step, nothing has to be remembered:
 
 ```bash
-make status                  # the whole plan; its Next: line is the next action
+make status                  # the whole plan; its NEXT STEP is the next action
 python3 harness/_resume.py   # the same action, classified (add --json for tools)
 ```
 
@@ -428,7 +450,7 @@ gates (design: [design/issues-lane.md](design/issues-lane.md)).
 
 ```bash
 make issue N=14                      # queue it (PRIORITY=now|next|backlog, default next)
-make status                          # the queue (from GitHub) and Next:
+make status-issues                   # the planned issues and the queue (from GitHub)
 harness/issue.sh intake 14           # duplicates, missing info, scope (read only)
 harness/issue.sh ask 14              # with the user's OK: post the question, park (needs-info)
 harness/issue.sh unblock 14          # the author answered: back to the queue
@@ -534,8 +556,9 @@ later.
   `python3 harness/_changelog.py consolidate` shows the new `## [Unreleased]`
   section; `--apply` writes it and empties `changelog.d/`. Running it twice changes
   nothing.
-- **Release plan**: after the roadmap, `make status` proposes the release discovery
-  (`Also:`), which blocks nothing. `docs/releases.md` goes through
+- **Release plan**: after the roadmap, while the `Releases` line of `make status`
+  says `no docs/releases.md` (or `not filled in yet`), the leader proposes the
+  release discovery, which blocks nothing. `docs/releases.md` goes through
   `./harness/review_with_codex.sh releases` (`RELEASES_APPROVED`, sealed) and your
   OK. A later change, a roadmap change or an unplanned incompatible change only
   warns in `make check`.

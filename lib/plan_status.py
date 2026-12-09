@@ -5,19 +5,25 @@ pending or blocked, every Codex gate verdict, and the next step to take.
 Read-only and live: it reads feature_list.json (run `make plan` after editing
 docs/plan/) and the verdict files in progress/ as they are now.
 
-Issues lane: the issues planned on this branch (docs/plan/issues/) get their own
-block, apart from the phases and their counters, and the shared queue is read
-from GitHub (open issues labelled priority:* and not status:in-progress). Without
-gh or network the queue line says so and the rest prints as usual.
+The NEXT STEP block (the step to take, from `next_step`) sits between the status
+lines (Stack, Changelog, Releases, Roadmap) and the first phase.
 
-Phases, tasks and subtasks print in ascending number, a blank line between phases.
+Issues lane: `make status` sums the issues planned on this branch (docs/plan/issues/)
+up in one line, apart from the phases and their counters; `make status-issues`
+breaks them down in the project view's format, then the shared queue read from
+GitHub (open issues labelled priority:* and not status:in-progress). Without gh or
+network the queue line says so and the rest prints as usual.
+
+Phases, tasks and subtasks (and issues) print in ascending number, a blank line
+between phases (and between issues).
 
 Areas (GitHub Project mirror, opt-in): with `[[areas]]` in harness.toml each subtask
 line shows its own Area, upper case and colored on a terminal (`task_area` on its own
 files:, tests/ ignored, a tie to the first Area listed, no match = General). A task's
 Area is the same rule on all its subtasks' files.
 
-  plan_status.py [--by-area | --json]      (make status-area | make status-json)
+  plan_status.py [--by-area | --json | --issues]
+                  (make status-area | make status-json | make status-issues)
 
 --by-area groups whole tasks by Area (General last) instead of by phase; it needs
 [[areas]]. --json prints the plan as data (`plan_json`): phases, tasks with their
@@ -34,6 +40,7 @@ import os
 import posixpath
 import subprocess
 import sys
+import textwrap
 import unicodedata
 from collections.abc import Iterable, Sequence
 from pathlib import Path
@@ -77,6 +84,11 @@ STATUS_WIDTH = 8  # "[BLOCK] ": the subtask titles line up whatever the tag
 ZERO_WIDTH = frozenset({"Mn", "Me", "Cf"})  # marks drawn over the previous character
 JSON_SCHEMA = 1
 TESTS_DIR = "tests"  # files under it never decide an Area
+NEXT_TITLE = "NEXT STEP"
+NEXT_INDENT = "  "
+NEXT_WIDTH = 80  # the wrapped step, indent included, fits an 80-column terminal
+NO_ISSUES = "No issues planned on this branch (docs/plan/issues/)."
+RULE = "─" * 60
 
 
 def _verdict(path: Path) -> str:
@@ -201,23 +213,8 @@ def _release_lines() -> list[str]:
     return lines
 
 
-def _also_lines() -> list[str]:
-    """Asked, never blocking: it never takes the `Next:` line."""
-    if not _releases.discovery_due(Path(".").resolve()):
-        return []
-    return [
-        paint(
-            "Also: release discovery (propose it to the user; it blocks nothing): "
-            f"claude-planner writes {_releases.DOC}, then {GATE} releases",
-            "SKIP",
-            OUT,
-        )
-    ]
-
-
-def _header() -> list[str]:
-    roadmap = f"Roadmap    {_gate_state(_harness.ROADMAP_REVIEW, 'ROADMAP_APPROVED')}"
-    return [*_stack_lines(), *_release_lines(), roadmap, ""]
+def _roadmap_line() -> str:
+    return f"Roadmap    {_gate_state(_harness.ROADMAP_REVIEW, 'ROADMAP_APPROVED')}"
 
 
 def _number(item: Item) -> tuple[int, ...]:
@@ -237,8 +234,29 @@ def _subs_of(task: Item) -> list[Item]:
     return sorted(task["subtasks"], key=_number)
 
 
+def _next_block(step: str) -> list[str]:
+    """`NEXT STEP` and the step under it, wrapped (whole words: a command or a path is
+    never cut) and indented; both in the color the `Next:` line had."""
+    wrapped = textwrap.wrap(
+        step,
+        NEXT_WIDTH - len(NEXT_INDENT),
+        break_long_words=False,
+        break_on_hyphens=False,
+    )
+    return [paint(NEXT_TITLE, "SKIP", OUT), *(NEXT_INDENT + paint(w, "SKIP", OUT) for w in wrapped)]
+
+
+def _with_next(lines: list[str], at: int, step: str) -> list[str]:
+    """`lines` with the NEXT STEP block at index `at`, a blank line above and below it
+    (never at the very start or end, and never two blank lines in a row)."""
+    before, after = lines[:at], lines[at:]
+    above = [""] if before and before[-1] != "" else []
+    below = [""] if after and after[0] != "" else []
+    return [*before, *above, *_next_block(step), *below, *after]
+
+
 def _tree(data: Item, areas: Sequence[_config.Area]) -> list[str]:
-    lines = _header()
+    lines: list[str] = []
     for index, phase in enumerate(_phases(data)):
         lines += [""] * bool(index) + [_phase_line(data, phase)]
         for task in _tasks(data, phase["id"]):
@@ -251,7 +269,7 @@ def _area_tree(data: Item, areas: Sequence[_config.Area], by_task: dict[str, str
     """`--by-area`: whole tasks grouped by their Area, in the configured order, General
     last. Inside an Area each phase with tasks of that Area is a subtitle (the plain
     view's phase header, counts included), then its tasks one level down."""
-    lines = _header()
+    lines: list[str] = []
     for name in [*(a.name for a in areas), GENERAL]:
         tasks = [t for t in data["features"] if by_task.get(str(t["id"])) == name]
         if not tasks:
@@ -406,19 +424,41 @@ def _issue_line(issue: Item) -> str:
     return f"{head} · {state} · {done}/{len(subs)} done · {tail}"
 
 
+def _issue_number(issue: Item) -> tuple[int, ...]:
+    """The sort key of an issue: its GitHub number (ISS-9 before ISS-14)."""
+    number = str(issue.get("number") or str(issue["id"]).rsplit("-", 1)[-1])
+    return (int(number),) if number.isdigit() else (0,)
+
+
 def _issues_tree(data: Item, areas: Sequence[_config.Area]) -> list[str]:
-    issues: list[Item] = data.get("issues", [])
+    """`make status-issues`: the issues lane in the project view's format: number
+    order, a blank line between issues, each subtask with its own Area."""
+    issues: list[Item] = sorted(data.get("issues", []), key=_issue_number)
     if not issues:
-        return []
-    lines = ["", "Issues"]
-    for issue in issues:
-        lines.append(f"  {_issue_line(issue)}")
-        lines += [_sub_line(s, areas) for s in issue["subtasks"]]
+        return [NO_ISSUES]
+    lines = ["Issues"]
+    for index, issue in enumerate(issues):
+        lines += [""] * bool(index) + [f"  {_issue_line(issue)}"]
+        lines += [_sub_line(s, areas) for s in _subs_of(issue)]
     subs = [s for i in issues for s in i["subtasks"]]
     done = sum(s["status"] == "done" for s in subs)
     plural = "s" * (len(issues) != 1)
-    lines.append(f"{len(issues)} issue{plural} · {done}/{len(subs)} issue subtasks done")
+    lines += [RULE, f"{len(issues)} issue{plural} · {done}/{len(subs)} issue subtasks done"]
     return lines
+
+
+def _issues_summary(data: Item) -> list[str]:
+    """`make status`: one line for the issues lane (nothing without issues)."""
+    issues: list[Item] = data.get("issues", [])
+    if not issues:
+        return []
+    open_ = [i for i in issues if not (i["subtasks"] and _issue_done(i))]
+    busy = sum(any(s["status"] == "in_progress" for s in i["subtasks"]) for i in open_)
+    return ["", f"Issues: {len(open_)} open · {busy} in progress → make status-issues"]
+
+
+def _issue_done(issue: Item) -> bool:
+    return all(s["status"] == "done" for s in issue["subtasks"])
 
 
 def github_queue() -> list[Item] | None:
@@ -937,22 +977,39 @@ def _args(argv: list[str]) -> argparse.Namespace:
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--by-area", action="store_true", help="group the tasks by Area")
     mode.add_argument("--json", action="store_true", help="print the plan as data")
+    mode.add_argument("--issues", action="store_true", help="the issues lane alone")
     return ap.parse_args(argv)
 
 
-def _text(data: Item, areas: tuple[_config.Area, ...], by_area: bool) -> list[str]:
-    if not data["phases"]:
-        lines = [*_stack_lines(), *_release_lines(), "No phases planned yet."]
-    elif by_area:
-        lines = [*_area_tree(data, areas, plan_areas(data, areas)), "─" * 60, _summary(data)]
-    else:
-        lines = [*_tree(data, areas), "─" * 60, _summary(data)]
-    # Only a project that uses the issues lane (docs/plan/issues/, shipped with new
-    # projects and added by --migrate) asks GitHub: the others stay offline as before.
+def _lane_queue() -> tuple[bool, list[Item] | None]:
+    """(the project uses the issues lane, its GitHub queue). Only such a project
+    (docs/plan/issues/, shipped with new projects and added by --migrate) asks GitHub:
+    the others stay offline as before."""
     lane = (_harness.FEATURES_FILE.parent / "docs/plan/issues").is_dir()
-    queue = github_queue() if lane else None
-    lines += _issues_tree(data, areas) + (_queue_lines(data, queue) if lane else [])
-    return [*lines, "", *_also_lines(), paint(f"Next: {next_step(data, queue)}", "SKIP", OUT)]
+    return lane, github_queue() if lane else None
+
+
+def _text(
+    data: Item, areas: tuple[_config.Area, ...], by_area: bool, notes: Sequence[str] = ()
+) -> list[str]:
+    """`make status` / `make status-area`: the NEXT STEP block between the status lines
+    (`notes` last among them) and the first phase (or Area), the issues lane as one
+    summary line."""
+    status = [*_stack_lines(), *_release_lines()]
+    if not data["phases"]:
+        status, body = [*status, *notes], ["No phases planned yet."]
+    else:
+        tree = _area_tree(data, areas, plan_areas(data, areas)) if by_area else _tree(data, areas)
+        status, body = [*status, _roadmap_line(), *notes], [*tree, RULE, _summary(data)]
+    _, queue = _lane_queue()
+    lines = [*status, *body, *_issues_summary(data)]
+    return _with_next(lines, len(status), next_step(data, queue))
+
+
+def _issues_text(data: Item, areas: tuple[_config.Area, ...]) -> list[str]:
+    """`make status-issues`: the issues lane alone, then the GitHub queue."""
+    lane, queue = _lane_queue()
+    return _issues_tree(data, areas) + (_queue_lines(data, queue) if lane else [])
 
 
 def main(argv: list[str]) -> int:
@@ -973,12 +1030,15 @@ def main(argv: list[str]) -> int:
     if args.json:
         print(json.dumps(plan_json(data, areas), indent=2))
         return 0
-    lines = _text(data, areas, args.by_area)
-    # The plain view still guides the work, without any Area. Only an [[areas]] error
-    # is named: a file that cannot be read prints as before.
+    # The plain views still guide the work, without any Area. Only an [[areas]] error
+    # is named, above what lacks its Area: a file that cannot be read prints as before.
+    notes = []
     if isinstance(error, _config.AreasError):
-        warn = paint(f"[FAIL] {error} (no Area shown until it is fixed)", "FAIL", OUT)
-        lines.insert(len(lines) - 1, warn)
+        notes = [paint(f"[FAIL] {error} (no Area shown until it is fixed)", "FAIL", OUT)]
+    if args.issues:
+        lines = [*notes, *[""] * bool(notes), *_issues_text(data, areas)]
+    else:
+        lines = _text(data, areas, args.by_area, notes)
     print("\n".join(lines))
     return 0
 

@@ -21,6 +21,7 @@ from typing import Any
 
 import _resume
 import pytest
+from _status_out import next_step
 from conftest import DECLARED, LEAF_ID, Project, write_control
 
 GATE = "./harness/review_with_codex.sh"
@@ -125,9 +126,7 @@ def _status_next(project: Project) -> str:
         env=base,
     )
     assert res.returncode == 0, res.stderr
-    lines = [ln for ln in res.stdout.splitlines() if ln.startswith("Next: ")]
-    assert len(lines) == 1, res.stdout
-    return lines[0].removeprefix("Next: ")
+    return next_step(res.stdout)
 
 
 def _resume_json(project: Project) -> dict[str, Any]:

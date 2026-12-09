@@ -40,7 +40,7 @@ Codex close, one commit per subtask, one PR).
 | 8 | Creation | `make issue N=<n>` imports an open issue (Codex reviews it at the issue gate). `make issue-new`: leader drafts `progress/issue_draft.md` → Codex draft review (`DRAFT_APPROVED`, sealed) → user OK → `harness/issue.sh publish`. |
 | 9 | Sealed oracles | A spec declares `migrates:`; Codex migrates those files at its plan gate and the harness re-seals them (section 3.4); nothing else sealed may change. |
 | 10 | Close | Last subtask closed → push + PR with `Closes #<n>`; merge is the user's. Push/`gh` failure stays a warning with a retry command, as for tasks. |
-| 11 | Status | `make status` shows a separate "Issues" block (active issue from the plan, queue from GitHub) with its own counters; `feature_list.json` gets an `issues` list. |
+| 11 | Status | `make status` sums the issues up in one line (`Issues: N open · M in progress → make status-issues`); `make status-issues` breaks them down (planned issues from the plan, queue from GitHub) with their own counters; `feature_list.json` gets an `issues` list. |
 | 12 | Rollout | This document (Codex design review) → implementation on a harness branch with tests → validation on codexion with issue #14. |
 | 13 | Subtask rules | Same as planned work: `files:` 1-3, `Structural refactor (no behaviour change)` with regression oracles. |
 | 14 | Size | An issue bigger than one task of work (≈4-5 subtasks) is rejected at the issue gate (`CHANGES_REQUESTED`, "too big for an issue"); the user splits it or plans it as a new phase (roadmap gate). No automatic promotion in v1. |
@@ -200,7 +200,7 @@ branch, `make status` and `resume` read it from
 `git show origin/main:feature_list.json` (issue merged) or from the issue
 branch tip (not merged yet).
 Once the issue PR is merged into `origin/main`, `make status` shows
-`Next: resume task <N.M>`, and
+`resume task <N.M>` as its NEXT STEP, and
 the leader runs `harness/issue.sh resume`: `git fetch`, switch to the task
 branch, `git merge origin/main` (merge, not rebase: the task branch may be
 pushed and shared). Before the issue is merged, `resume` refuses. On a merge
@@ -482,7 +482,7 @@ It is idempotent. New projects are installed in the new shape.
 | `lib/_guard.py` | `RE_CODEX_OWNED` and the shell-write protected paths add `issue_review_*`, `issue_draft_review.md`, `issue_draft.sha256`, `oracle_migrations/*.json`, `issue_migrations_*.json`; `check_branch` uses the issue branch; `commit_message()` accepts `[ISS-<n>.<k>]` and the issue `Plan:` footer; seal step for `migrates:` (3.4). |
 | `lib/review_with_codex.sh` | Modes `issue`, `issue-draft`; `plan/code/doc/pr` accept `ISS-` ids; pre-check of `migrates:` paths at the plan gate. |
 | `lib/_pr.py` | Issue PR from the issue body, `Closes #<n>`, branch/type from the header, "Documentation" links the issue folder; same push/`gh` warning + retry. |
-| `lib/plan_status.py`, `lib/_status.py` | "Issues" block (active from the plan, queue from `gh`, offline-safe), own counters, `Next:` for the issues lane and `resume task`. |
+| `lib/plan_status.py`, `lib/_status.py` | Issues summary line in `make status`, `--issues` view (`make status-issues`: active from the plan, queue from `gh`, offline-safe), own counters, the NEXT STEP for the issues lane and `resume task`. |
 | `lib/issue.sh` (new) | `make issue`, `make issue-start`, `make issue-new`, `resume` (`gh`, labels, claim, header, branch, merge). |
 | `lib/issue_template.md` (new) | Issue template (section 6). |
 | `lib/harness.mk` (new) | Shared Make targets, including `issue` / `issue-new`. |

@@ -163,12 +163,6 @@ def label(root: Path) -> str | None:
     return LABELS[state(root)] if _changelog.activated(root) else None
 
 
-def discovery_due(root: Path) -> bool:
-    """The release discovery is asked for: activated, roadmap approved, no plan yet."""
-    roadmap = _harness.read_verdict(root / _harness.ROADMAP_REVIEW) == "ROADMAP_APPROVED"
-    return roadmap and _changelog.activated(root) and state(root) in (MISSING, DRAFT)
-
-
 def _incompatible_warnings(root: Path) -> list[str]:
     text = _text(root / DOC) or ""
     frags, _ = _changelog.read_fragments(root)

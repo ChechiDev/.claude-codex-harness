@@ -151,7 +151,7 @@ After `max_rounds` consecutive `CHANGES_REQUESTED` verdicts of one gate on one i
 (stack, roadmap, phase `NN`, issue `ISS-n`, issue draft, or the `plan` / `code` gate of
 one subtask), counted from `progress/review_history/`, `review_with_codex.sh`
 refuses to launch that review (non-zero exit, nothing written) and `make status`
-shows `Next: needs human (N rounds) ...`. The subtask stays `in_progress`. An
+shows `needs human (N rounds) ...` as its NEXT STEP. The subtask stays `in_progress`. An
 approval of that gate resets the count; a red check in code mode never makes a
 round, so it never counts. Each gate and id has its own counter.
 
@@ -180,7 +180,7 @@ the round cap) is not an attempt: it launches nothing and names its own cause.
 
 After `max_attempts` failed attempts in a row, `review_with_codex.sh` refuses that
 step before it launches anything (no check, no Codex, no commit, no push), and
-`make status` shows `Next: needs human (N failed attempts) ...` with the last
+`make status` shows `needs human (N failed attempts) ...` (NEXT STEP) with the last
 reason and the ledger path. Each step and id has its own count (a cap above the 20
 entries the ledger keeps still works). The budget check and the start of an
 attempt are one locked step, and a ledger that cannot be read or written stops the
