@@ -105,3 +105,10 @@ sandbox-check:
 .PHONY: project-sync
 project-sync:
 	@python3 -B harness/project_sync.py $(PROJECT_SYNC_FLAGS)
+
+# Create the GitHub Project, set its Status options and write [project] into
+# harness.toml (run by the human: it asks; --yes/--owner/--title/--number skip it).
+# e.g. make project-init PROJECT_INIT_FLAGS="--yes --owner=acme"
+.PHONY: project-init
+project-init:
+	@python3 -B harness/project_init.py $(PROJECT_INIT_FLAGS)
