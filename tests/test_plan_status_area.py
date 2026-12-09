@@ -222,10 +222,67 @@ def test_by_area_groups_with_unassigned_last(plan: Plan) -> None:
     heads = [ln for ln in lines if ln.startswith("Area ")]
     assert heads == ["Area Input · 1 task", "Area Core · 1 task", "Area Unassigned · 1 task"]
     start = lines.index("Area Input · 1 task")
-    assert lines[start + 1] == "  1.1 Task 1.1 · phase 01 · in progress"
-    assert lines[start + 2].endswith("1.1.1 Sub 1.1.1")
-    assert "Phase 01 — P01" not in out  # the phase tree is replaced by the groups
+    assert lines[start + 1].startswith("  Phase 01 — P01 · ")
+    assert lines[start + 2] == "    1.1 Task 1.1 · in progress"
+    assert lines[start + 3].endswith("1.1.1 Sub 1.1.1")
+    assert lines[start + 3].startswith("      ")  # subtasks one level below their task
+    assert "phase 01 ·" not in out  # the task line no longer repeats the phase
     assert "Next: " in out and "(3 subtasks)" not in out and "(4 subtasks)" in out
+
+
+def _two_phases(plan: Plan) -> Plan:
+    """Phase 01: 1.1 Input, 1.2 Core. Phase 02: 2.1 Input, 2.2 Unassigned (no Core)."""
+    plan.phase("01", "1.1", "1.2").sub("1.1.1", "done").sub("1.2.1", "done")
+    plan.phase("02", "2.1", "2.2").sub("2.1.1").sub("2.2.1")
+    plan.approve_roadmap().approve_phase("01").approve_phase("02").sync()
+    _files(plan, "1.1.1", "src/parser/a.py")
+    _files(plan, "1.2.1", "src/graph/g.py")
+    _files(plan, "2.1.1", "src/parser/b.py")
+    _files(plan, "2.2.1", "docs/x.md")
+    plan.config(AREAS_TOML)
+    res = plan.run_py("sync_plan.py")
+    assert res.returncode == 0, res.stdout + res.stderr
+    return plan
+
+
+def _group(out: str, head: str) -> list[str]:
+    lines = out.splitlines()
+    start = lines.index(head)
+    end = next((i for i in range(start + 1, len(lines)) if not lines[i].startswith("  ")), None)
+    return lines[start + 1 : end]
+
+
+def test_by_area_phase_is_a_subtitle_with_title_and_state(plan: Plan) -> None:
+    rc, out, err = _run(_two_phases(plan), "--by-area")
+    assert rc == 0, err
+    normal = {ln.split(" · ")[0]: ln for ln in _run(plan)[1].splitlines() if ln.startswith("Phase")}
+    group = _group(out, "Area Input · 2 tasks")
+    phases = [ln for ln in group if ln.startswith("  Phase")]
+    assert [p.split(" · ")[0] for p in phases] == ["  Phase 01 — P01", "  Phase 02 — P02"]
+    for ph in phases:  # same text and state as the normal view's phase header
+        assert ph.strip() == normal[ph.split(" · ")[0].strip()]
+    assert group.index("    1.1 Task 1.1 · done") < group.index(phases[1])
+    assert "    2.1 Task 2.1 · pending" in group
+    assert "      [TODO]  2.1.1 Sub 2.1.1" in group
+
+
+def test_by_area_skips_phases_without_tasks_of_that_area(plan: Plan) -> None:
+    rc, out, err = _run(_two_phases(plan), "--by-area")
+    assert rc == 0, err
+    core = _group(out, "Area Core · 1 task")
+    assert [ln for ln in core if ln.startswith("  Phase")][0].startswith("  Phase 01 — P01")
+    assert not any("Phase 02" in ln for ln in core)
+    unassigned = _group(out, "Area Unassigned · 1 task")
+    assert not any("Phase 01" in ln for ln in unassigned)
+    assert any(ln.startswith("  Phase 02 — P02") for ln in unassigned)
+
+
+def test_by_area_json_and_normal_view_untouched(plan: Plan) -> None:
+    _two_phases(plan)
+    normal = _run(plan)[1]
+    assert "Phase 02 — P02" in normal and "  2.1 Task 2.1 · pending · area: Input" in normal
+    data = json.loads(_run(plan, "--json")[1])
+    assert {t["id"]: t["area"] for ph in data["phases"] for t in ph["tasks"]}["2.2"] == "Unassigned"
 
 
 def test_by_area_without_areas_is_refused(plan: Plan) -> None:

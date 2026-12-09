@@ -111,8 +111,8 @@ def _shows_task_flow(pid: str) -> bool:
     return sealed and _harness.phase_flow(pid) == _harness.TASK_FLOW
 
 
-def _task_line(task: Item, area: str | None = None) -> str:
-    line = f"  {task['id']} {task['title']} · {task['status'].replace('_', ' ')}"
+def _task_line(task: Item, area: str | None = None, indent: str = "  ") -> str:
+    line = f"{indent}{task['id']} {task['title']} · {task['status'].replace('_', ' ')}"
     if _shows_task_flow(str(task["phase"])):
         gate = _verdict(_harness.task_review(task["id"])) or "—"
         close = _verdict(_harness.task_close(task["id"])) or "—"
@@ -120,9 +120,9 @@ def _task_line(task: Item, area: str | None = None) -> str:
     return f"{line} · area: {area}" if area else line
 
 
-def _sub_line(sub: Item) -> str:
+def _sub_line(sub: Item, indent: str = "    ") -> str:
     label, kind = TAGS.get(sub["status"], ("[?]", None))
-    line = f"    {paint(label, kind, OUT)}{' ' * (8 - len(label))}{sub['id']} {sub['title']}"
+    line = f"{indent}{paint(label, kind, OUT)}{' ' * (8 - len(label))}{sub['id']} {sub['title']}"
     if sub["status"] == "in_progress":
         plan = _verdict(Path(f"progress/plan_review_{sub['id']}.md")) or "—"
         code = _verdict(Path(f"progress/review_{sub['id']}.md")) or "—"
@@ -184,17 +184,23 @@ def _tree(data: Item, by_task: dict[str, str]) -> list[str]:
 
 
 def _area_tree(data: Item, areas: Sequence[_config.Area], by_task: dict[str, str]) -> list[str]:
-    """`--by-area`: the tasks grouped by Area, in the configured order, Unassigned last."""
+    """`--by-area`: the tasks grouped by Area, in the configured order, Unassigned last.
+    Inside an Area each phase with tasks of that Area is a subtitle (the plain view's
+    phase header, counts included), then its tasks one level down."""
     lines = _header()
     for name in [*(a.name for a in areas), UNASSIGNED]:
         tasks = [t for t in data["features"] if by_task.get(str(t["id"])) == name]
         if not tasks:
             continue
         lines.append(f"Area {name} · {len(tasks)} task{'s' * (len(tasks) != 1)}")
-        for task in tasks:
-            status = str(task["status"]).replace("_", " ")
-            lines.append(f"  {task['id']} {task['title']} · phase {task['phase']} · {status}")
-            lines += [_sub_line(s) for s in task["subtasks"]]
+        for phase in data["phases"]:
+            mine = [t for t in tasks if t["phase"] == phase["id"]]
+            if not mine:
+                continue
+            lines.append(f"  {_phase_line(data, phase)}")
+            for task in mine:
+                lines.append(_task_line(task, indent="    "))
+                lines += [_sub_line(s, "      ") for s in task["subtasks"]]
     return lines
 
 

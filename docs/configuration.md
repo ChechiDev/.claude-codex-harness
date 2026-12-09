@@ -358,7 +358,8 @@ same rule (in `--json`).
 Without `[[areas]]` nothing changes: no Area in `make status`, `--by-area` is
 refused. With them, `make status` adds `· area: <name>` to each task line,
 `make status STATUS_FLAGS=--by-area` groups the tasks by Area (Unassigned last, empty
-Areas omitted), and `make status STATUS_FLAGS=--json` prints the plan as data
+Areas omitted; inside each Area, one subtitle per phase that has tasks of that Area,
+with the same text and state as the plain view's phase header, and the tasks below it), and `make status STATUS_FLAGS=--json` prints the plan as data
 (phases, tasks with `area`, subtasks with `files`, issues; `area` is `null` without
 Areas).
 
