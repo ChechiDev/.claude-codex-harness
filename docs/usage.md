@@ -348,6 +348,18 @@ make status STATUS_FLAGS=--by-area   # the tasks grouped by Area, Unassigned las
 make status STATUS_FLAGS=--json      # the plan as data: phases, tasks (area), subtasks, issues
 ```
 
+`--by-area` shows each Area with one subtitle per phase that has tasks of that Area
+(the phase counts are for the whole phase); the task line drops `· area:`:
+
+```
+Area Core · 2 tasks
+  Phase 01 — Setup and walking skeleton · done · 23/23 done
+    1.3 Pipeline contracts and orchestrator · done
+      [DONE]  1.3.1 Models package and project error base
+  Phase 02 — Generic core · PHASE_APPROVED · 21/24 done
+    2.3 Graph · in progress
+```
+
 ## 8b. Resume after an interruption
 
 After a crash, a closed session or a failed step, nothing has to be remembered:
