@@ -20,6 +20,7 @@ and computes the cascade of the counterfactual run (_plan_seal.cascade).
 
 Usage: _expect_red.py <ISS-n>   (cwd = project root)
        _expect_red.py leaf      T of the open subtasks (same exit codes)
+       _expect_red.py own <id>  T of a re-plan's plan gate: the subtask's own oracle files
        _expect_red.py cascade <target>  the other pending re-gates, none above <target>,
           comma separated on one line (possibly empty); exit 2 for a malformed target
        _expect_red.py sealed <target>  exit 0 when <target> was sealed before (a
@@ -48,6 +49,8 @@ import _plan_seal
 
 # Paths the gate can pass to pytest/make exactly: no whitespace, quotes, globs or `$`.
 SAFE_PATH = re.compile(r"^[A-Za-z0-9._/+-]+$")
+# A subtask id: N.M.K or ISS-n.k.
+LEAF_ID = re.compile(r"^(?:\d+\.\d+\.\d+|ISS-\d+\.\d+)$")
 
 
 def _open(root: Path, leaf: dict[str, Any]) -> bool:
@@ -117,6 +120,17 @@ def tolerated(root: Path, iid: str | None) -> tuple[list[str], list[str]]:
     if problems:
         return [], problems
     return sorted(files), []
+
+
+def own(root: Path, leaf: str) -> tuple[list[str], list[str]]:
+    """(T, problems) of the re-plan's third run (fly-in 2.3.1): the leaf's own oracle
+    files only, never a `migrates:` entry (those must still match their seals)."""
+    paths = _harness.acceptance_files(root, leaf)
+    skip = _ignored(root, paths)
+    files = sorted(p.relative_to(root).as_posix() for p in paths if p not in skip)
+    problems = [f"{rel}: path the gate cannot exclude exactly" for rel in files
+                if not SAFE_PATH.match(rel)]  # fmt: skip
+    return ([], problems) if problems else (files, [])
 
 
 # ── changed test configuration (issue #125, B1-config) ───────────────────────
@@ -281,14 +295,15 @@ def main(argv: list[str]) -> int:
         return (_cmd_cascade if argv[0] == "cascade" else _cmd_sealed)(argv[1])
     if argv == ["config-ok"]:
         return _cmd_config_ok()
-    if argv == ["leaf"]:
-        iid: str | None = None
+    if argv[:1] == ["own"] and len(argv) == 2 and LEAF_ID.match(argv[1]):
+        files, problems = own(Path.cwd(), argv[1])
+    elif argv == ["leaf"]:
+        files, problems = tolerated(Path.cwd(), None)
     elif len(argv) == 1 and _harness.RE_ISSUE_ID.match(argv[0]):
-        iid = argv[0]
+        files, problems = tolerated(Path.cwd(), argv[0])
     else:
         print(__doc__, file=sys.stderr)
         return 2
-    files, problems = tolerated(Path.cwd(), iid)
     for line in problems or files:
         print(line)
     return 3 if problems else 0

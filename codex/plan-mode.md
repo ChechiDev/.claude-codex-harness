@@ -67,6 +67,20 @@ criterion change; an unexplained change means CHANGES_REQUESTED. Tests that the 
 progress already satisfies may pass. Your approval re-seals the oracle and voids any
 earlier code approval of the subtask.
 
+A red first run whose failure is in the oracle itself (its lint, format or types, e.g.
+`ruff format --check` on `tests/acceptance/test_<id>.*`): fix it in your rewrite and
+request changes, since no run has checked the rewrite yet; never approve it in the same
+round. In the next round the rewritten oracle no longer matches its seal, so the first
+run fails integrity, and the prompt reports a **Counterfactual run (re-plan)** with
+`HARNESS_ASSUME_APPROVED=oracle:<id>`: only the seal of this subtask's own oracle reads
+matching, every other seal, the spec and the plan are checked as usual. If it is red, a
+third run leaves out this subtask's own oracle tests (red by design while it is built).
+Approve only if one of them is green, never weakening a test without an approved
+criterion change, and with `## Oracle changes` naming every test (and every helper,
+constant or import) whose code differs from the read-only copy, each at the start of its
+own entry (`- test_ac1_<slug>: ...`, before the colon); a reformatting alone needs no line. The gate checks both before your verdict counts and refuses the approval
+otherwise. Any other changed seal or file keeps the runs red: request changes.
+
 Verdict in `progress/plan_review_<N.M.K>.md`:
 
 ```markdown

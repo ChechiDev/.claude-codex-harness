@@ -494,7 +494,8 @@ def test_another_checkouts_snapshot_is_refused(plan: Plan, tmp_path: Path) -> No
 FAKE_REPLAN = r"""#!/usr/bin/env bash
 cat > /dev/null
 cp "$FAKE_ORACLE" tests/acceptance/test_1.1.2.py
-printf '# Review\n\n**Verdict:** PLAN_APPROVED\n' > progress/plan_review_1.1.2.md
+printf '# Review\n\n**Verdict:** PLAN_APPROVED\n\n## Oracle changes\n- test_ac2: added.\n' \
+  > progress/plan_review_1.1.2.md
 """
 
 

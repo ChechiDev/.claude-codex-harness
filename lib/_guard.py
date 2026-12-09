@@ -268,6 +268,8 @@ RE_EXPORT_FUNCTION = re.compile(
 )
 # A Bash startup file runs in every child Bash before its first line.
 RE_STARTUP = re.compile(r"\bBASH_ENV\b")
+# The trusted launcher's counterfactual option: only a gate passes it (best effort).
+RE_RUN_CHECK_ASSUME = re.compile(r"run_check(?:\.sh)?\b.*--assume\b", re.S)
 MSG_STARTUP = (
     "BLOCKED: BASH_ENV is not allowed: the startup file it names runs inside the "
     "harness scripts before their first line."
@@ -291,7 +293,8 @@ MSG_NO_COV_THRESHOLD = (
 
 
 MSG_ASSUME = (
-    "BLOCKED: HARNESS_ASSUME_APPROVED is set only by the roadmap/phase/issue/stack gate for "
+    "BLOCKED: HARNESS_ASSUME_APPROVED is set only by the stack/roadmap/phase/task/issue gate "
+    "and the re-plan's plan gate for "
     "its counterfactual run (review_with_codex.sh). Run `make check` without it."
 )
 
@@ -2512,6 +2515,8 @@ def _precheck(command: str) -> None:
     """Line-level rules checked before the shell analysis."""
     if "HARNESS_ASSUME_APPROVED" in command:  # best effort (issue #27)
         raise Blocked(MSG_ASSUME)
+    if RE_RUN_CHECK_ASSUME.search(command):  # best effort: the launcher sets it
+        raise Blocked(MSG_ASSUME)
     if "HARNESS_EXPECT_RED" in command:  # best effort (issue #31)
         raise Blocked(MSG_EXPECT_RED)
     if "HARNESS_NO_COV_THRESHOLD" in command:  # best effort (Python profile v4)
@@ -2625,16 +2630,41 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _assumed_oracle(leaf: str, rel: str, target: Path) -> bool:
+    """The re-plan's counterfactual run (HARNESS_ASSUME_APPROVED=oracle:<leaf>): only the
+    leaf's own oracle files (tests/acceptance/test_<leaf>.*) in its own manifest read
+    matching, and only while they exist as regular files. Every other entry, and every
+    other manifest, is checked as usual."""
+    path = Path(rel)
+    if not (
+        _harness.assumed("oracle", leaf)
+        and path.parent.as_posix() == "tests/acceptance"
+        and path.stem == f"test_{leaf}"
+        and target.is_file()
+    ):
+        return False
+    here = ROOT
+    for part in path.parts:  # no link anywhere below the root: no aliased read
+        here = here / part
+        if here.is_symlink():
+            return False
+    return True
+
+
 def check_seals() -> int:
     rc = 0
     manifests = sorted((ROOT / "progress").glob("acceptance_*.sha256"))
     for manifest in manifests:
+        leaf = manifest.name.removeprefix("acceptance_").removesuffix(".sha256")
         entries, malformed = _seal_required.read_manifest(manifest)
         for problem in malformed:
             say("FAIL", problem)
             rc = 1
         for rel, digest in entries.items():
             target = ROOT / rel
+            if _assumed_oracle(leaf, rel, target):
+                say("OK", f"[ASSUMED] {rel} reads matching its seal (oracle:{leaf})")
+                continue
             if not target.is_file() or _sha256(target) != digest:
                 say(
                     "FAIL",

@@ -172,6 +172,18 @@ the subtask out of that run. A done subtask's plan gate never runs again (nor
 `seal <id>` on a changed oracle): its sealed oracle changes only through the
 `migrates:` of a later subtask, in either lane (issue #149).
 
+A re-plan may take two rounds: a defect of the oracle itself (e.g. `ruff format
+--check` red on it) is rewritten by Codex, who then requests changes, because no run has
+checked the rewrite yet. In the next round the oracle no longer matches its seal, so the
+first run fails integrity; the plan gate then runs the check again with
+`HARNESS_ASSUME_APPROVED=oracle:<id>` (only that seal reads matching: every other seal,
+the spec and the plan are checked as usual) and, if that is red, a third time without
+the subtask's own oracle tests. Codex approves only with one of them green, and the gate
+refuses the approval (the previous verdict stays) unless one is green and the verdict's
+`## Oracle changes` names every test, helper, constant or import that differs from the
+verified copy of the sealed oracle (formatting alone does not count). Just relaunch the
+plan gate; never restore or edit the oracle by hand.
+
 **Migrating a done subtask's oracle (task lane).** When an approved change makes a
 criterion of a done subtask obsolete: (1) claude-planner lists that oracle in the
 `migrates:` of the spec that changes the behaviour (kickoff of the task); (2) `make
