@@ -525,6 +525,45 @@ later.
   OK. A later change, a roadmap change or an unplanned incompatible change only
   warns in `make check`.
 
+## 12. GitHub Project mirror (`make project-sync`)
+
+Optional: a GitHub Project that shows the plan (phases and tasks, their status,
+gates, PRs and dates). One way, 0 tokens; details in
+[configuration](configuration.md#github-project-mirror-harnesstoml-project). Step by
+step, with a test Project first:
+
+1. Give gh the Project scope: `gh auth refresh -s project` (then `gh auth status`
+   lists `project`).
+2. Create an empty Project in the web (your profile or the organization → Projects →
+   New project → Table). Its URL ends in `/projects/<number>`.
+3. In the Project, open the `Status` field's settings and make its options exactly
+   Planned, In progress, In review, Done, Closed, Superseded (rename *Todo* to
+   *Planned*; *In Progress* and *Done* already match). The sync creates every other
+   field itself.
+4. Add to `harness.toml` (human-owned):
+
+   ```toml
+   [project]
+   owner = "<your login or org>"
+   number = <number>
+   ```
+
+5. `make plan`, then look first: `make project-sync PROJECT_SYNC_FLAGS=--dry-run`
+   (it lists the fields and items it would create, and writes nothing).
+6. `make project-sync`: it creates the fields and one item per phase and task, and
+   writes `progress/project_items/*.json` (commit them with the rest of
+   `progress/`, so the team and your other machines reuse the same items).
+7. Run it again: `Project ... is up to date` (no write). Arrange the views (board by
+   Status, group by Area or Phase…) by hand in the web; the sync never touches them.
+
+A project already under way works the same: the first run rebuilds every item from
+the plan, `progress/` (verdicts, review rounds) and git (close commits, branches,
+merges). After a re-plan, run it again: renumbered tasks keep their items (paired by
+branch/PR, then by title) and what the plan dropped turns *Superseded*.
+
+For now you run it by hand; delivery 3 makes the gates call it (a WARN with a
+timeout, never blocking a gate).
+
 ## Checking that Codex really ran
 
 Every gate is a `codex exec` session with the project as its working dir. Its

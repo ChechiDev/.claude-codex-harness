@@ -86,3 +86,10 @@ $(HARNESS_ENV_CHECK): sandbox-check
 
 sandbox-check:
 	@python3 -B harness/_sandbox_check.py || true
+
+# Mirror the plan into a GitHub Project (opt-in: [project] in harness.toml; one
+# way, plan -> Project, 0 tokens). Without [project] it says so and exits 0.
+# e.g. make project-sync PROJECT_SYNC_FLAGS="--dry-run" (or --timeout 20, -v)
+.PHONY: project-sync
+project-sync:
+	@python3 -B harness/project_sync.py $(PROJECT_SYNC_FLAGS)
