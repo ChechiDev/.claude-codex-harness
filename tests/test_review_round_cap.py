@@ -14,6 +14,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from _status_out import next_step
 from conftest import DECLARED, LEAF_ID, Project
 
 
@@ -191,14 +192,14 @@ def test_invalid_max_rounds_fails_clearly(code_ready: Project, tmp_path: Path, t
 def test_status_shows_needs_human(code_ready: Project) -> None:
     _rejected(code_ready, 3)
     out = _status(code_ready)
-    assert "Next: needs human (3 rounds)" in out
+    assert next_step(out).startswith("needs human (3 rounds)")
     assert "code gate" in out and LEAF_ID in out
 
 
 def test_status_below_the_cap_is_unchanged(code_ready: Project) -> None:
     _rejected(code_ready, 2)
     out = _status(code_ready)
-    assert f"Next: fix {LEAF_ID}" in out
+    assert next_step(out).startswith(f"fix {LEAF_ID}")
 
 
 def test_status_respects_zero(code_ready: Project) -> None:
@@ -210,9 +211,9 @@ def test_status_respects_zero(code_ready: Project) -> None:
 def test_status_caps_even_without_a_verdict_file(code_ready: Project) -> None:
     (code_ready.root / f"progress/review_{LEAF_ID}.md").unlink()
     _rejected(code_ready, 3)
-    assert "Next: needs human (3 rounds)" in _status(code_ready)
+    assert next_step(_status(code_ready)).startswith("needs human (3 rounds)")
 
 
 def test_status_shows_the_real_count(code_ready: Project) -> None:
     _rejected(code_ready, 5)
-    assert "Next: needs human (5 rounds)" in _status(code_ready)
+    assert next_step(_status(code_ready)).startswith("needs human (5 rounds)")

@@ -118,9 +118,11 @@ anything is written.
 
 ## 5. Release discovery and its gate
 
-After the roadmap is approved, in an activated project only, `make status` adds
-`Also: release discovery` (never the `Next:` line): the leader proposes it to the
-user and continues if they postpone it. No execution gate depends on it.
+In an activated project the `Releases` line of `make status` always shows the
+state of the release plan. Once the roadmap is approved, while that line says
+`no docs/releases.md` (or `docs/releases.md not filled in yet`), the leader proposes
+the discovery to the user and continues if they postpone it; it is never the
+`NEXT STEP`. No execution gate depends on it.
 
 `docs/releases.md`:
 

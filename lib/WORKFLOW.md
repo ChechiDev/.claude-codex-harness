@@ -96,7 +96,7 @@ nothing is committed and the harness repairs it instead of failing outright:
 
 1. Read `AGENTS.md`, `docs/plan/PLAN.md`, `progress/current.md`.
 2. Run `make check`. If it fails, stop and report (red plan-gate oracles are expected, except those passing under a confirmed marker).
-3. Run `make status` and continue from its `Next:` line (flow in `.claude/agents/leader.md`).
+3. Run `make status` and continue from its `NEXT STEP` block (flow in `.claude/agents/leader.md`).
 
 ### Resume after an interruption
 
@@ -266,8 +266,9 @@ release plan; version bumps and publishing come later).
 - **Last close**: Codex writes `changelog.d/<N.M | ISS-n>.md` from what was delivered
   (`python3 harness/_changelog.py due <id>` says when); `make check` refuses that
   close without it, so it rides in the PR.
-- **Release plan**: after the roadmap, `make status` proposes the release discovery
-  (`Also:`); it blocks nothing. claude-planner writes `docs/releases.md` →
+- **Release plan**: after the roadmap, while `make status` shows `Releases   no
+  docs/releases.md` (or `not filled in yet`), the leader proposes the release
+  discovery; it blocks nothing. claude-planner writes `docs/releases.md` →
   `./harness/review_with_codex.sh releases` → `RELEASES_APPROVED` (sealed) → the
   user's OK. Any later change, a roadmap change or an unplanned incompatible change
   only warns: revise it then.

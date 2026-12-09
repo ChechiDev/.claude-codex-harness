@@ -14,7 +14,7 @@ Budget: after harness.toml [review] max_attempts failed attempts in a row (defau
 needs the human. The count starts with this ledger: older gate records never count.
 
 Resume: one next action derived from the artifacts (specs, verdicts, seals, gate
-records, this ledger), never from memory: the `Next:` line of `make status`,
+records, this ledger), never from memory: the NEXT STEP of `make status`,
 classified. Only an action the human already authorized carries a command: the
 cycle of the single in_progress leaf (its gates, fixes, close and PR) and the
 review gates, which never approve anything by themselves. Everything else (start a
@@ -584,7 +584,7 @@ HUMAN_STEPS = (
 
 
 def known_prefix(prefix: str) -> bool:
-    """True when a `Next:` phrase starting with <prefix> has a rule (tests use it)."""
+    """True when a NEXT STEP phrase starting with <prefix> has a rule (tests use it)."""
     return any(r.startswith(prefix) or prefix.startswith(r) for r in AUTHORIZED_STEPS + HUMAN_STEPS)
 
 

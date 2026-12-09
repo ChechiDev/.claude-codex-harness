@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from _status_out import next_step
 from conftest import TOOLKIT, Plan, Project, bash_payload, write_control, write_payload
 
 sys.path.insert(0, str(TOOLKIT / "lib"))
@@ -366,31 +367,33 @@ def test_planner_writes_docs_stack(project: Project) -> None:
 
 def test_status_starts_with_the_stack_step(plan: Plan) -> None:
     _stack(plan, TEMPLATES[0].read_text()).sync()
-    assert "Next: ask the leader to define the stack" in _status(plan)
+    assert next_step(_status(plan)).startswith("ask the leader to define the stack")
 
 
 def test_status_points_at_the_stack_gate(plan: Plan) -> None:
     out = _status(_stack(plan).sync())
-    assert f"Next: stack gate: {GATE} stack" in out
+    assert next_step(out).startswith(f"stack gate: {GATE} stack")
 
 
 def test_status_asks_to_fix_a_rejected_stack(plan: Plan) -> None:
     _stack(plan).verdict("stack_review.md", "CHANGES_REQUESTED").sync()
     out = _status(plan)
-    assert f"Next: fix the stack (progress/stack_review.md), then stack gate: {GATE} stack" in out
+    assert next_step(out).startswith(
+        f"fix the stack (progress/stack_review.md), then stack gate: {GATE} stack"
+    )
 
 
 def test_status_moves_to_discovery_once_approved(plan: Plan) -> None:
     out = _status(_approve_stack(_stack(plan)).sync())
-    assert "Next: ask the leader to plan the project" in out
+    assert next_step(out).startswith("ask the leader to plan the project")
 
 
 def test_status_regates_a_changed_stack(plan: Plan) -> None:
     _approve_stack(_stack(plan)).phase("01").approve_roadmap().sync()
     _stack(plan, FILLED.replace("typer", "click"))
     out = _status(plan)
-    assert (
-        f"Next: docs/stack.md changed since STACK_APPROVED: stack gate again: {GATE} stack" in out
+    assert next_step(out) == (
+        f"docs/stack.md changed since STACK_APPROVED: stack gate again: {GATE} stack"
     )
     assert "Stack      changed since STACK_APPROVED" in out
 
@@ -402,13 +405,13 @@ def test_status_shows_the_stack_line(plan: Plan) -> None:
 
 def test_status_of_an_existing_project_is_unchanged(plan: Plan) -> None:
     out = _status(plan.phase("01").phase("02").approve_roadmap().sync())
-    assert "Next: break down phase 01 into tasks" in out
+    assert next_step(out).startswith("break down phase 01 into tasks")
     assert "Stack" not in out
 
 
 def test_status_asks_the_human_to_seal_an_unsealed_stack(plan: Plan) -> None:
     out = _status(_approve_stack(_stack(plan), seal=False).sync())
-    assert f"Next: needs human: seal the stack (human only): {GATE} seal stack" in out
+    assert next_step(out).startswith(f"needs human: seal the stack (human only): {GATE} seal stack")
 
 
 # ── resume: the new Next phrases are classified ──────────────────────────────
@@ -645,9 +648,8 @@ def test_a_changed_stack_comes_before_the_issue_queue(plan: Plan) -> None:
         timeout=60,
     )
     assert res.returncode == 0, res.stderr
-    assert (
-        f"Next: docs/stack.md changed since STACK_APPROVED: stack gate again: {GATE} stack"
-        in res.stdout
+    assert next_step(res.stdout) == (
+        f"docs/stack.md changed since STACK_APPROVED: stack gate again: {GATE} stack"
     ), res.stdout
 
 
@@ -656,7 +658,9 @@ def test_existing_project_with_an_approved_unsealed_stack_is_held_to_it(plan: Pl
     res = _run(plan, "check")
     assert res.returncode == 1
     assert "seal stack" in res.stdout
-    assert f"Next: needs human: seal the stack (human only): {GATE} seal stack" in _status(plan)
+    assert next_step(_status(plan)).startswith(
+        f"needs human: seal the stack (human only): {GATE} seal stack"
+    )
 
 
 @pytest.mark.parametrize("evidence", ["phase_review", "phase_seal"])
@@ -695,4 +699,4 @@ def test_a_project_without_stack_file_nor_approved_plan_is_held_to_the_stack(
 def test_a_fresh_project_without_stack_file_starts_with_the_stack_step(plan: Plan) -> None:
     plan.sync()
     assert _run(plan, "check").returncode == 0
-    assert "Next: ask the leader to define the stack" in _status(plan)
+    assert next_step(_status(plan)).startswith("ask the leader to define the stack")

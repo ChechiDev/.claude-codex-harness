@@ -31,12 +31,13 @@ Source of truth: `docs/plan/`. Status is written **only** in the subtask specs;
 
 1. Read `AGENTS.md`, `docs/plan/PLAN.md`, `progress/current.md`.
 2. Run `make check`. If it fails, **stop and report**.
-3. Run `make status` and continue from its `Next:` line.
+3. Run `make status` and continue from its `NEXT STEP` block (between the `Roadmap`
+   line and the first phase).
 
 ## Resume after an interruption
 
 After a crash, a new session or a failed step, never rebuild the state from
-memory: run `python3 harness/_resume.py` (the `Next:` line of `make status`,
+memory: run `python3 harness/_resume.py` (the `NEXT STEP` of `make status`,
 classified). It reads only the specs, verdicts, seals, gate records and the
 attempt ledger.
 
@@ -173,9 +174,10 @@ When the user gives you an idea, a context or a repository to plan (or
   whether anything breaks) and pass it in the claude-planner brief: every spec
   carries `- changelog:` and `- incompatible:`. The task and issue gates refuse to
   run without it. Codex writes the fragment `changelog.d/<id>.md` at the last close.
-- **Release discovery**: when `make status` prints `Also: release discovery`
-  (activated, roadmap approved, no release plan yet), propose it to the user in one
-  question. If they postpone it, go on with `Next:`: nothing waits for it. Otherwise
+- **Release discovery**: when `make status` shows `Releases   no docs/releases.md`
+  or `Releases   docs/releases.md not filled in yet` with `Roadmap    ROADMAP_APPROVED`
+  (activated, no release plan yet), propose it to the user in one question. If they
+  postpone it, go on with the `NEXT STEP`: nothing waits for it. Otherwise
   ask one question at a time (whether the project ships releases at all and to
   whom; versioning, SemVer by default; the phases each planned release closes;
   the compatibility policy; when patches or early releases are cut). The version
@@ -308,7 +310,7 @@ Never plan an issue as a task of a phase.
    the user to fix the label.
 2. **When**: `next` starts once the task in progress is merged into `main`;
    `now` interrupts a task **between subtasks**, run from that task's branch;
-   `backlog` only when the user asks. `make status` shows the queue and `Next:`.
+   `backlog` only when the user asks. `make status-issues` shows the issues and the queue; `make status`, the `NEXT STEP`.
 3. **Intake** (before the claim, no branch, leaf, oracle or seal yet):
    `harness/issue.sh intake <n>` diagnoses duplicates, missing information and
    scope (`READY`, `CHECK` or `NEEDS-INFO`). Show every finding to the user; a

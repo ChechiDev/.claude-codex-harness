@@ -27,6 +27,7 @@ import _config
 import _resume
 import pytest
 from _gate_run import live_run
+from _status_out import next_step
 from conftest import DECLARED, LEAF_ID, TOOLKIT, Plan, Project, bind_code_approval
 
 GATE = "./harness/review_with_codex.sh"
@@ -85,9 +86,7 @@ def _resume_json(project: Project) -> dict[str, Any]:
 def _status_next(project: Project) -> str:
     res = _py(project, "plan_status.py")
     assert res.returncode == 0, res.stderr
-    lines = [ln for ln in res.stdout.splitlines() if ln.startswith("Next: ")]
-    assert len(lines) == 1, res.stdout
-    return lines[0].removeprefix("Next: ")
+    return next_step(res.stdout)
 
 
 def _fake_codex(tmp: Path, verdict: str = "CHANGES_REQUESTED", rc: int = 0) -> dict[str, str]:
@@ -1102,7 +1101,7 @@ def test_make_status_does_not_act_on_a_stale_index(plan: Plan) -> None:
     spec = plan.root / "docs/plan/phase-01-p01/1.1.1-s.md"
     spec.write_text(spec.read_text().replace("status: in_progress", "status: done"))
     out = plan.run_py("plan_status.py").stdout
-    assert f"Next: {_resume.STALE_INDEX}" in out
+    assert next_step(out) == _resume.STALE_INDEX
 
 
 def test_a_live_gate_run_marker_is_waited_for(code_ready: Project) -> None:

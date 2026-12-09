@@ -20,6 +20,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from _status_out import next_step
 from conftest import TOOLKIT, Plan, write_control
 
 SPEC_DIR = "docs/plan/phase-01-p01"
@@ -95,7 +96,7 @@ def _status(plan: Plan) -> str:
 
 
 def _next(plan: Plan) -> str:
-    return next(line for line in _status(plan).splitlines() if line.startswith("Next:"))
+    return next_step(_status(plan))
 
 
 # ── seals ────────────────────────────────────────────────────────────────────

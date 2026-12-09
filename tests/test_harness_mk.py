@@ -17,6 +17,7 @@ HARNESS_TARGETS = (
     "status",
     "status-area",
     "status-json",
+    "status-issues",
     "check",
     "issue",
     "issue-start",

@@ -134,3 +134,20 @@ def test_make_status_colors_the_areas_on_a_terminal(plan: Plan) -> None:
     out = _on_tty(["python3", script], _env(), cwd=plan.root)
     assert f"{CYAN}[APP]{NC}" in out
     assert "\033[" not in _on_tty(["python3", script], _env(NO_COLOR="1"), cwd=plan.root)
+
+
+ORANGE = COLORS["skip"][1]
+
+
+def test_make_status_colors_the_next_step_block_like_next(plan: Plan) -> None:
+    plan.phase("01", "1.1").sub("1.1.1").approve_roadmap().approve_phase("01").sync()
+    script = str(TOOLKIT / "lib" / "plan_status.py")
+    out = _on_tty(["python3", script], _env(), cwd=plan.root)
+    assert f"{ORANGE}NEXT STEP{NC}" in out
+    assert f"  {ORANGE}start subtask 1.1.1 (leader: in_progress + make plan){NC}" in out
+    plain = _on_tty(["python3", script], _env(NO_COLOR="1"), cwd=plan.root)
+    assert "\033[" not in plain and "NEXT STEP" in plain
+    captured = subprocess.run(
+        ["python3", script], cwd=plan.root, env=_env(), text=True, capture_output=True
+    )
+    assert "\033[" not in captured.stdout and "\nNEXT STEP\n" in captured.stdout

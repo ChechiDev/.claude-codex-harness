@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from _status_out import next_step
 from conftest import TOOLKIT, Plan
 
 sys.path.insert(0, str(TOOLKIT / "lib"))
@@ -729,13 +730,17 @@ def test_status_of_an_unactivated_project_has_no_changelog_line(plan: Plan) -> N
     assert "Changelog" not in out and "Releases" not in out and "Also:" not in out
 
 
-def test_status_asks_for_the_release_discovery_once_the_roadmap_is_approved(plan: Plan) -> None:
+def test_status_shows_a_due_release_discovery_only_on_the_releases_line(plan: Plan) -> None:
+    """The discovery is due (activated, roadmap approved, no release plan): the
+    `Releases` line says so; no `Also:` line, and it never takes the next step."""
     _activate(_task_plan(plan))
     out = _status(plan)
     assert "Releases   no docs/releases.md" in out
-    assert "Also: release discovery" in out
-    next_line = next(line for line in out.splitlines() if line.startswith("Next:"))
-    assert "release" not in next_line
+    assert "Also:" not in out and "release discovery" not in out
+    assert "release" not in next_step(out)
+    _releases_doc(plan, "# Releases\n")  # a draft: still due
+    out = _status(plan)
+    assert "Releases   docs/releases.md not filled in yet" in out and "Also:" not in out
 
 
 def test_status_shows_the_approved_release_plan(plan: Plan) -> None:

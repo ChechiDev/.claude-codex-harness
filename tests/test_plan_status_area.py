@@ -21,6 +21,7 @@ from pathlib import Path
 import _config
 import plan_status
 import pytest
+from _status_out import next_lines, next_step
 from conftest import TOOLKIT, Plan
 
 AREAS_TOML = """
@@ -324,7 +325,9 @@ def test_blank_line_between_phases_without_areas(plan: Plan) -> None:
         assert lines[at - 1] == "", head
         assert lines[at - 2] != ""
     first = next(i for i, ln in enumerate(lines) if ln.startswith("Phase 01"))
-    assert lines[first - 1] == "" and lines[first - 2].startswith("Roadmap")
+    block = lines.index("NEXT STEP")
+    assert lines[first - 1] == "" and lines[first - 2] == next_lines(out)[-1]
+    assert lines[block - 1] == "" and lines[block - 2].startswith("Roadmap")
 
 
 def test_area_colors_follow_the_area_order(plan: Plan) -> None:
@@ -368,7 +371,7 @@ def test_by_area_groups_with_general_last(plan: Plan) -> None:
     assert lines[start + 3].endswith("1.1.1 Sub 1.1.1")
     assert lines[start + 3].startswith("      ")  # subtasks one level below their task
     assert "phase 01 ·" not in out  # the task line no longer repeats the phase
-    assert "Next: " in out and "(3 subtasks)" not in out and "(4 subtasks)" in out
+    assert next_step(out) and "(3 subtasks)" not in out and "(4 subtasks)" in out
 
 
 def _two_phases(plan: Plan) -> Plan:
@@ -508,7 +511,14 @@ def test_invalid_areas_fail_closed_in_status(plan: Plan) -> None:
     rc, out, err = _run(plan)  # the plain view still prints, without any Area
     assert rc == 0, err
     assert "area:" not in out and "[GENERAL]" not in out
-    assert "[FAIL] harness.toml: [[areas]]" in out
+    lines = out.splitlines()
+    warn = next(i for i, ln in enumerate(lines) if ln.startswith("[FAIL] harness.toml: [[areas]]"))
+    at = lines.index("NEXT STEP")  # named above the block and the rows without Area
+    assert lines[warn - 1].startswith("Roadmap    ") and lines[warn + 1 : at] == [""]
+    rc, out, err = _run(plan, "--issues")  # the issues view too, first
+    assert rc == 0, err
+    assert out.splitlines()[0].startswith("[FAIL] harness.toml: [[areas]]")
+    assert out.splitlines()[1:] == ["", "No issues planned on this branch (docs/plan/issues/)."]
 
 
 def test_a_config_path_that_is_not_a_file_fails_closed(plan: Plan) -> None:
@@ -601,3 +611,82 @@ def test_make_status_takes_no_flags(plan: Plan) -> None:
     flagged = _make(plan, "status", "STATUS_FLAGS=--json")  # no longer passed on
     assert flagged.stdout == plain.stdout
     assert "STATUS_FLAGS" not in (TOOLKIT / "lib" / "harness.mk").read_text()
+
+
+# ── NEXT STEP, issues summary and make status-issues ─────────────────────────
+
+
+def _issue_files(plan: Plan, sid: str, *files: str) -> None:
+    """Replace the `files:` of a synced issue subtask spec, then sync again."""
+    iid = sid.rsplit(".", 1)[0]
+    folder = plan.root / "docs" / "plan" / "issues" / f"{iid}-i{iid.split('-', 1)[1]}"
+    spec = folder / f"{sid}-s.md"
+    block = "- files:\n" + "".join(f"  - {f}\n" for f in files)
+    spec.write_text(
+        spec.read_text().replace(DEFAULT_FILES.format(slug=sid.replace(".", "")), block)
+    )
+    res = plan.run_py("sync_plan.py")
+    assert res.returncode == 0, res.stdout + res.stderr
+
+
+def _with_issue(plan: Plan) -> Plan:
+    plan.issue(7).isub("ISS-7.1").approve_issue(7)
+    _project(plan)
+    _issue_files(plan, "ISS-7.1", "src/models/x.py", "tests/test_x.py")
+    return plan
+
+
+def test_status_area_has_the_next_step_block_and_the_issue_summary(plan: Plan) -> None:
+    rc, out, err = _run(_with_issue(plan), "--by-area")
+    assert rc == 0, err
+    lines = out.splitlines()
+    at = lines.index("NEXT STEP")
+    assert lines[at - 2].startswith("Roadmap    ") and lines[at - 1] == ""
+    assert lines[at + 1].startswith("  ") and lines[at + 2] == ""
+    assert lines[at + 3] == "Area INPUT · 1 task"
+    assert lines[-1] == "Issues: 1 open · 0 in progress → make status-issues"
+    assert "Sub ISS-7.1" not in out and "ISS-7 Issue 7" not in out
+
+
+def test_status_issues_has_the_project_format(plan: Plan) -> None:
+    rc, project, err = _run(_with_issue(plan))
+    assert rc == 0, err
+    rc, issues, err = _run(plan, "--issues")
+    assert rc == 0, err
+    task_sub = next(ln for ln in project.splitlines() if ln.endswith("1.3.1 Sub 1.3.1"))
+    issue_sub = next(ln for ln in issues.splitlines() if ln.endswith("ISS-7.1 Sub ISS-7.1"))
+    assert issue_sub == "    [TODO]  [CORE]    ISS-7.1 Sub ISS-7.1"  # its own Area, tests/ ignored
+    assert issue_sub.removesuffix("ISS-7.1 Sub ISS-7.1") == task_sub.removesuffix("1.3.1 Sub 1.3.1")
+    issue_line = next(ln for ln in issues.splitlines() if "ISS-7 Issue 7" in ln)
+    assert issue_line.startswith("  ISS-7 Issue 7 · ISSUE_APPROVED · 0/1 done")
+
+
+def test_status_issues_colors_like_the_project(plan: Plan) -> None:
+    _with_issue(plan)
+    env = {**os.environ, "FORCE_COLOR": "1"}
+    env.pop("NO_COLOR", None)
+    script = str(TOOLKIT / "lib" / "plan_status.py")
+    run = subprocess.run(
+        ["python3", script, "--issues"], cwd=plan.root, env=env, text=True, capture_output=True
+    )
+    assert "\033[0;35m[CORE]\033[0m" in run.stdout  # Core is the second Area
+
+
+def test_make_status_issues_target(plan: Plan) -> None:
+    _with_issue(plan)
+    res = _make(plan, "status-issues")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert res.stdout == _run(plan, "--issues")[1]
+    assert "ISS-7.1 Sub ISS-7.1" in res.stdout
+
+
+def test_make_status_issues_without_issues(plan: Plan) -> None:
+    res = _make(_project(plan), "status-issues")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert res.stdout == "No issues planned on this branch (docs/plan/issues/).\n"
+
+
+def test_issues_and_the_other_views_are_exclusive(plan: Plan) -> None:
+    for other in ("--json", "--by-area"):
+        rc, out, _ = _run(_project(plan), "--issues", other)
+        assert rc == 2 and out == ""
