@@ -158,6 +158,13 @@ LEGACY_RECIPES: dict[str, tuple[tuple[str, ...], ...]] = {
             "\texit $$rc",
         ),
     ),
+    # Before STATUS_FLAGS (plan Areas: make status STATUS_FLAGS=--by-area|--json).
+    "status": (
+        (
+            "status:",
+            "\t@python3 harness/plan_status.py",
+        ),
+    ),
 }
 
 

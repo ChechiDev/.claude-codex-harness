@@ -84,3 +84,19 @@ def test_clean_env_strips_inherited_check_lock_held() -> None:
         check=True,
     ).stdout
     assert out.strip() == "held=unset"
+
+
+def test_pre_areas_status_recipe_migrates() -> None:
+    """A Makefile copied before STATUS_FLAGS (plan Areas) still migrates."""
+    up = _upgrade()
+    text = "all:\n\techo hi\n\nstatus:\n\t@python3 harness/plan_status.py\n"
+    out = up.migrated_makefile(text)
+    assert out is not None and "\techo hi" in out
+    assert "plan_status.py" not in out and up.INCLUDE in out
+
+
+def test_really_custom_status_recipe_is_refused() -> None:
+    up = _upgrade()
+    text = "status:\n\t@python3 harness/plan_status.py --verbose\n"
+    with pytest.raises(up.MigrationError, match="status: customised"):
+        up.migrated_makefile(text)
