@@ -26,6 +26,12 @@ prove something if the normal check selects and executes them. This module:
                                 manifest (exit 1 if none can be made: fail closed).
   replan-history <leaf> <dir>   after the re-plan's seal: append the superseded
                                 oracle's diff to the leaf's review history.
+  replan-drift <leaf>           exit 0 when the oracle no longer matches its seal (an
+                                earlier round of the re-plan rewrote it), 1 when it does.
+  replan-accounted <leaf> <dir> <verdict>
+                                a re-plan's PLAN_APPROVED names every changed test in its
+                                `## Oracle changes` (exit 1 lists the ones it does not).
+  replan-digest <leaf>          one digest of the current oracle files.
 
 Without a sealed baseline none of the checks is active (a note says so). Every
 finding is a [WARN] with its remedy; the exit code never changes (FAIL is the
@@ -1181,6 +1187,219 @@ def replan_history(args: list[str]) -> int:
     return 0
 
 
+def replan_drift(args: list[str]) -> int:
+    """Exit 0 when the leaf's oracle no longer matches its seal (an earlier round of its
+    re-plan rewrote it), 1 when it matches, 2 when the seal is unreadable or names files
+    outside the oracle (no drift is assumed: the gate then runs no counterfactual run)."""
+    if len(args) != 1 or not RE_LEAF.match(args[0]):
+        print(__doc__, file=sys.stderr)
+        return 2
+    text = _read(_oracle_manifest(args[0]))
+    entries = _manifest_entries(text, args[0]) if text is not None else None
+    if entries is None:
+        say("FAIL", f"replan-drift {args[0]}: no readable seal of its oracle alone")
+        return 2
+    current = {f.relative_to(ROOT).as_posix() for f in _harness.acceptance_files(ROOT, args[0])}
+    return 1 if current == set(entries) and _verified(ROOT, entries) else 0
+
+
+def replan_digest(args: list[str]) -> int:
+    """Print one digest of the leaf's current oracle files (paths and bytes): the gate
+    binds a green run to the oracle it checked."""
+    if len(args) != 1 or not RE_LEAF.match(args[0]):
+        print(__doc__, file=sys.stderr)
+        return 2
+    rels = [f.relative_to(ROOT).as_posix() for f in _harness.acceptance_files(ROOT, args[0])]
+    # A link anywhere below the root marks the file: the same bytes through a link are
+    # not the file the run checked.
+    lines = [
+        f"{_sha_file(path) if (path := _regular(ROOT, rel)) else 'not-a-regular-file'}  {rel}\n"
+        for rel in rels
+    ]
+    print(_sha_bytes("".join(lines).encode("utf-8")))
+    return 0
+
+
+RE_ORACLE_CHANGES = re.compile(r"^##\s+Oracle changes\b")
+RE_HEADING = re.compile(r"^#{1,2}\s")
+# An entry of `## Oracle changes`: `- <what changed>: <cause> → <why>`; only its lead
+# (up to the first colon followed by a space) names what it accounts for, qualified
+# names (`TestA.test_x`, `file.py::test_x`) included.
+RE_ENTRY = re.compile(r"^\s*[-*]\s+(?P<lead>.+?):\s+\S")
+UNNAMED = "<module>"
+
+
+def _oracle_changes(text: str) -> str:
+    """The leads of the entries of the verdict's `## Oracle changes` section, one per
+    line ("" when there is none)."""
+    leads: list[str] = []
+    inside = fenced = False
+    for line in text.splitlines():
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+        elif fenced:
+            continue  # an example in a code block is not an entry
+        elif RE_ORACLE_CHANGES.match(line):
+            inside = True
+        elif inside and RE_HEADING.match(line):
+            break
+        elif inside and (entry := RE_ENTRY.match(line)):
+            leads.append(entry["lead"])
+    return "\n".join(leads)
+
+
+DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+
+
+def _bound_names(node: ast.stmt) -> list[str]:
+    """The names a top-level statement binds; for a compound statement (if, try, with...)
+    every definition inside it; none for an expression."""
+    if isinstance(node, DEFS):
+        return [node.name]
+    if isinstance(node, (ast.Import, ast.ImportFrom)):
+        return [a.asname or a.name.split(".")[0] for a in node.names]
+    targets: list[ast.expr] = []
+    if isinstance(node, ast.Assign):
+        targets = node.targets
+    elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+        targets = [node.target]
+    else:
+        return sorted({n.name for n in ast.walk(node) if isinstance(n, DEFS)})
+    return [n.id for t in targets for n in ast.walk(t) if isinstance(n, ast.Name)]
+
+
+def _members(node: ast.stmt) -> list[tuple[str, str]]:
+    """A test class (pytest) splits into its header (name, bases, decorators, any
+    non-method statement) and one entry per method, so a changed method is named."""
+    if not isinstance(node, ast.ClassDef):
+        return [(name, ast.dump(node)) for name in _bound_names(node) or [UNNAMED]]
+    methods = [m for m in node.body if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    rest = [m for m in node.body if m not in methods]
+    header = ast.ClassDef(
+        name=node.name, bases=node.bases, keywords=node.keywords, body=rest,
+        decorator_list=node.decorator_list, type_params=getattr(node, "type_params", []),
+    )  # fmt: skip
+    return [(node.name, ast.dump(header)), *((m.name, ast.dump(m)) for m in methods)]
+
+
+Statements = list[tuple[str, str]]
+
+
+def _statements(data: bytes | None) -> Statements | None:
+    """The top-level statements in order, as (bound name, AST dump): formatting never
+    shows. None when the source does not parse; an absent file is an empty module."""
+    if data is None:
+        return []
+    try:
+        tree = ast.parse(data)
+    except (SyntaxError, ValueError):
+        return None
+    return [member for node in tree.body for member in _members(node)]
+
+
+def _grouped(stmts: Statements) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for name, dump in stmts:
+        out.setdefault(name, []).append(dump)
+    return out
+
+
+def _python_changes(old: Statements, new: Statements) -> set[str]:
+    """Each name whose statements changed, were added or removed, and each name of an
+    unchanged statement that moved relative to the others (an assignment moved across
+    a definition changes what the definition reads)."""
+    before, after = _grouped(old), _grouped(new)
+    changed = {k for k in before.keys() | after.keys() if before.get(k) != after.get(k)}
+    rest_old = [s for s in old if s[0] not in changed]
+    rest_new = [s for s in new if s[0] not in changed]
+    if rest_old != rest_new:
+        changed |= {a[0] for a, b in zip(rest_old, rest_new, strict=True) if a != b}
+    return changed
+
+
+def _changed_names(rel: str, before: bytes | None, after: bytes | None) -> list[str]:
+    """What the verdict must name for one oracle file: each top-level test, helper,
+    constant or import whose code changed, moved, was added or removed (the file's name
+    for other module-level code). A file that is not Python, or does not parse, falls
+    back to the file's name and every test_* name in either version (fail closed)."""
+    if before == after:
+        return []
+    name = PurePosixPath(rel).name
+    old = _statements(before) if rel.endswith(".py") else None
+    new = _statements(after) if rel.endswith(".py") else None
+    if old is None or new is None:
+        text = (before or b"").decode("utf-8", "replace") + "\n"
+        text += (after or b"").decode("utf-8", "replace")
+        return sorted({name, *re.findall(r"\btest_\w+", text)})
+    return sorted(name if k == UNNAMED else k for k in _python_changes(old, new))
+
+
+def _named(name: str, leads: str) -> bool:
+    return re.search(rf"(?<!\w){re.escape(name)}(?!\w)", leads) is not None
+
+
+def _file_bytes(path: Path) -> bytes | None:
+    """The file's bytes; None when it is absent. An unreadable file raises (the caller
+    fails closed)."""
+    return path.read_bytes() if path.is_file() else None
+
+
+def _unaccounted(leaf: str, snap: Path, old: dict[str, str], leads: str) -> list[str]:
+    new = {p.relative_to(ROOT).as_posix() for p in _harness.acceptance_files(ROOT, leaf)}
+    missing: list[str] = []
+    for rel in sorted(old.keys() | new):
+        before = _file_bytes(snap / "oracle" / rel) if rel in old else None
+        after = _file_bytes(ROOT / rel) if rel in new else None
+        missing += [f"{rel}: {n}" for n in _changed_names(rel, before, after)
+                    if not _named(n, leads)]  # fmt: skip
+    return missing
+
+
+def _accounting(leaf: str, snap: Path, old: dict[str, str], leads: str) -> list[str] | str:
+    """The unaccounted changes, or why they cannot be computed."""
+    try:
+        return _unaccounted(leaf, snap, old, leads)
+    except OSError as exc:
+        return f"an oracle file cannot be read: {exc}"
+
+
+def replan_accounted(args: list[str]) -> int:
+    """A re-plan's PLAN_APPROVED stands only when its `## Oracle changes` names every
+    test (and helper, constant or import) of the oracle that differs from the harness's
+    verified copy of the sealed oracle; formatting alone never counts (AST compare).
+    Exit 0 for any other verdict. Exit 1 lists what is not accounted for, or why the
+    copy is refused (fail closed: the gate then refuses the approval)."""
+    if len(args) != 3 or not RE_LEAF.match(args[0]):
+        print(__doc__, file=sys.stderr)
+        return 2
+    _project_git_only()
+    leaf, raw, verdict = args
+    text = _read(ROOT / verdict)
+    if text is None:
+        say("FAIL", f"replan-accounted {leaf}: {verdict} is missing or not UTF-8 text")
+        return 1
+    if _harness.read_verdict(ROOT / verdict) != "PLAN_APPROVED":
+        return 0
+    found = _snapshot_of(leaf, raw)
+    if isinstance(found, str):
+        say("FAIL", f"replan-accounted {leaf}: refused: {found}")
+        return 1
+    snap, old = found
+    missing = _accounting(leaf, snap, old, _oracle_changes(text))
+    if isinstance(missing, str):
+        say("FAIL", f"replan-accounted {leaf}: refused: {missing}")
+        return 1
+    for item in missing:
+        say(
+            "FAIL",
+            f"re-plan of {leaf}: {item} differs from the sealed oracle and is not named in "
+            f"the `## Oracle changes` section of {verdict}",
+        )
+    if not missing:
+        say("OK", f"re-plan of {leaf}: every oracle change is accounted for")
+    return 1 if missing else 0
+
+
 COMMANDS = {
     "evidence": evidence,
     "inventory": lambda _: print(json.dumps(inventory(), indent=2, sort_keys=True)) or 0,
@@ -1194,6 +1413,9 @@ COMMANDS = {
     "contract-approve": contract_approve,
     "replan-snapshot": replan_snapshot,
     "replan-history": replan_history,
+    "replan-drift": replan_drift,
+    "replan-accounted": replan_accounted,
+    "replan-digest": replan_digest,
 }
 
 

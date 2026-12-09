@@ -1072,6 +1072,77 @@ run's FAIL lines in your verdict."
     fi
   fi
 fi
+# Re-plan counterfactual run (fly-in 2.3.1): a rejected round of this re-plan may have
+# rewritten the oracle, which then no longer matches its seal, so the first run fails
+# integrity and only an approval re-seals it. Run the check again assuming exactly that
+# one seal matching (oracle:<id>: every other seal, the spec and the plan still checked);
+# if red, a third time without the subtask's own oracle tests (red by design while it is
+# built). An approval stands only with one run green and every oracle change accounted
+# for: both are enforced after the reviewer, before its verdict counts (fail closed).
+REPLAN_DRIFT=""; REPLAN_GREEN=""; REPLAN_FP=""
+replan_third_run() {
+  local files rc log
+  files="$(python3 "$HARNESS_DIR/_expect_red.py" own "$ID" 2>&1)"; rc=$?
+  if [ "$rc" -ne 0 ] || [ -z "$files" ]; then
+    ASSUME_STEP="$ASSUME_STEP
+No third run: the oracle files of $ID cannot be excluded exactly."
+    return 0
+  fi
+  log="$(new_log "$PHASE-expect-red")"
+  run_check_tolerating "$log" "oracle:$ID" "$files"; rc=$?
+  if [ "$rc" -eq 99 ]; then
+    rm -f "$log"
+    ASSUME_STEP="$ASSUME_STEP
+No third run: this project's tests cannot be filtered by file, or its test configuration
+changed (the counterfactual run decides alone)."
+    return 0
+  fi
+  [ "$rc" -ne 0 ] || REPLAN_GREEN=1
+  ASSUME_STEP="$ASSUME_STEP
+Third run (re-plan): \`$CHECK_CMD\` again with HARNESS_ASSUME_APPROVED=oracle:$ID and
+HARNESS_EXPECT_RED=$(printf '%s' "$files" | paste -sd, -) (the gate excluded these oracle files of $ID
+from the tests, and in a C project from their build and format too; the counterfactual run
+above still linted, built and collected them):
+$(printf '%s\n' "$files" | sed 's/^/  - /')
+exit code $rc, full output in $log.
+With this run green, read the counterfactual run's log: each of its failures must be a test of
+these files failing, red by design while the subtask is built (the plan-mode exception). A
+lint, format, type, import, collection or build error in them, or any other failure, blocks."
+  if [ -n "$TOLERATED_CFG" ]; then
+    ASSUME_STEP="$ASSUME_STEP
+Changed test configuration, tolerated only because each file is in the files: of $ID; read
+each diff and confirm it changes no test collection or selection:
+$(printf '%s\n' "$TOLERATED_CFG" | sed 's/^/  - /')"
+  fi
+}
+REPLAN_DRC=1
+[ -z "$REPLAN_SNAP" ] || { python3 "$HARNESS_DIR/_oracle.py" replan-drift "$ID" 2>/dev/null; REPLAN_DRC=$?; }
+# Exit 1 is the only "no drift"; an error counts as drift with no green run (fail closed).
+[ "$REPLAN_DRC" -eq 1 ] || REPLAN_DRIFT=1
+if [ "$REPLAN_DRC" -eq 0 ]; then
+  # The green evidence is bound to the oracle these runs check (and the first run is
+  # never it: with a drifted oracle only a HARNESS_CHECK_CMD override can be green).
+  REPLAN_FP="$(python3 "$HARNESS_DIR/_oracle.py" replan-digest "$ID")" || REPLAN_FP=""
+  if [ "$CHECK_RC" -ne 0 ] && [ -z "${HARNESS_CHECK_CMD+set}" ] && [ -n "$REPLAN_FP" ]; then
+    REPLAN_LOG="$(new_log "$PHASE-assumed")"
+    run_check_assuming "$REPLAN_LOG" "oracle:$ID"
+    REPLAN_RC=$?
+    [ "$REPLAN_RC" -ne 0 ] || REPLAN_GREEN=1
+    ASSUME_STEP="
+Counterfactual run (re-plan): \`$CHECK_CMD\` again with HARNESS_ASSUME_APPROVED=oracle:$ID
+(only the seal of this subtask's own oracle, progress/acceptance_$ID.sha256, reads matching
+its current files; every other seal, the spec and the plan are checked as usual):
+exit code $REPLAN_RC, full output in $REPLAN_LOG.
+The first run fails integrity because a rejected round of this re-plan rewrote the oracle,
+and only an approval re-seals it. You may approve only if this run is green, or the third
+run below is green; and your \`## Oracle changes\` must account, test by test, for every
+difference between the oracle and your read-only copy of the sealed oracle (list the first
+run's FAIL lines too). The oracle these runs checked is the one to approve: if you change it
+again, request changes (the next round checks it). The gate checks all of this before your
+verdict counts and refuses an approval otherwise."
+    [ "$REPLAN_RC" -eq 0 ] || replan_third_run
+  fi
+fi
 CLOSE_STEP=""
 if [ "$PHASE" = "doc" ]; then
   CLOSE_STEP="
@@ -1213,6 +1284,13 @@ if [ "$MODE_EXEC" = "manual" ]; then
   echo "--- prompt ---"
   echo "$PROMPT"
   [ -z "$VERDICT_FILE" ] || echo "--- verdict file: $VERDICT_FILE ---"
+  if [ -n "$REPLAN_SNAP" ]; then
+    echo "--- before sealing a re-plan's approval: every oracle change accounted for ---"
+    echo "python3 harness/_oracle.py replan-accounted $ID $REPLAN_SNAP $VERDICT_FILE"
+    if [ -n "$REPLAN_DRIFT" ] && [ -z "$REPLAN_GREEN" ]; then
+      echo "--- and the oracle drifted from its seal with no green run: do not seal an approval ---"
+    fi
+  fi
   if [ -n "$SEAL_ON" ]; then
     echo "--- after $SEAL_ON, seal what was approved (human only) ---"
     echo "./harness/review_with_codex.sh seal ${SEAL_ARGS[*]}"
@@ -1292,6 +1370,27 @@ if [ $RC -ne 0 ]; then
   fail "the reviewer exited $RC: $VERDICT_FILE not accepted, nothing recorded or sealed" >&2
   attempt_end "$STEP" "$ID" fail "reviewer exited $RC"
   exit $RC
+fi
+# A re-plan's approval (fly-in 2.3.1) counts only with a green run when its oracle had
+# drifted from its seal, and with every oracle change named in its `## Oracle changes`;
+# otherwise the EXIT trap restores the previous verdict and nothing is sealed.
+# Only a verdict read as CHANGES_REQUESTED skips this: an unreadable one is checked too.
+REPLAN_TOKEN="$(python3 "$HARNESS_PY" verdict "$VERDICT_FILE" 2>/dev/null)" || REPLAN_TOKEN=""
+if [ -n "$REPLAN_SNAP" ] && [ "$REPLAN_TOKEN" != "CHANGES_REQUESTED" ]; then
+  if [ -n "$REPLAN_DRIFT" ] && { [ -z "$REPLAN_GREEN" ] || [ -z "$REPLAN_FP" ] ||
+      [ "$(python3 "$HARNESS_DIR/_oracle.py" replan-digest "$ID" 2>/dev/null)" != "$REPLAN_FP" ]; }; then
+    fail "re-plan of $ID: its oracle differs from its seal, and no counterfactual or third" \
+      "run was green on the oracle now under approval: the approval is refused, the previous" \
+      "verdict restored (request changes; the next round checks the oracle)" >&2
+    attempt_end "$STEP" "$ID" fail "re-plan approved without a green run on its oracle"
+    exit 1
+  fi
+  if ! python3 "$HARNESS_DIR/_oracle.py" replan-accounted "$ID" "$REPLAN_SNAP" "$VERDICT_FILE"; then
+    fail "re-plan of $ID: the approval does not account for every oracle change: refused," \
+      "the previous verdict restored" >&2
+    attempt_end "$STEP" "$ID" fail "re-plan oracle changes not accounted for"
+    exit 1
+  fi
 fi
 # Validate and make the verdict final (receipt included); an invalid one is undone.
 if ! TOKEN="$(python3 "$VERDICT_PY" commit --owner $$ "$PHASE" "$VERDICT_FILE")"; then
