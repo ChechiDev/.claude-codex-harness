@@ -567,10 +567,27 @@ def test_area_field_with_areas(project: Path) -> None:
     gh = FakeGitHub()
     assert _run(gh) == 0
     area = gh.field_named("Area")
-    assert [o["name"] for o in area["options"]] == ["Input", "Core", "Unassigned"]
+    assert [o["name"] for o in area["options"]] == ["Input", "Core", "General"]
     assert gh.one("1.1")["values"]["Area"] == "Input"
-    assert gh.one("1.2")["values"]["Area"] == "Unassigned"
+    assert gh.one("1.2")["values"]["Area"] == "General"
     assert "Area" not in gh.one("01")["values"]  # phases have no Area
+
+
+def test_a_project_with_the_old_unassigned_option_asks_for_general(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A Project mirrored before «General» replaced «Unassigned»: the sync stops before
+    any write and names the option to add (docs: rename Unassigned to General)."""
+    (project / "harness.toml").write_text(PROJECT_TOML + AREAS)
+    gh = FakeGitHub()
+    names = ["Input", "Core", "Unassigned"]
+    options = [{"id": f"O_area_{n}", "name": n} for n in names]
+    gh.fields.append(
+        {"id": "F_area", "name": "Area", "dataType": "SINGLE_SELECT", "options": options}
+    )
+    assert _run(gh) == 1
+    assert gh.writes == []
+    assert 'field "Area" lacks the option(s) General' in capsys.readouterr().err
 
 
 def test_area_name_with_comma_cannot_be_created(
@@ -587,7 +604,7 @@ def test_area_name_with_comma_cannot_be_created(
 
 def test_invalid_areas_fail_closed(project: Path) -> None:
     (project / "harness.toml").write_text(
-        PROJECT_TOML + '\n[[areas]]\nname = "Unassigned"\npaths = ["x"]\n'
+        PROJECT_TOML + '\n[[areas]]\nname = "General"\npaths = ["x"]\n'
     )
     gh = FakeGitHub()
     assert _run(gh) == 1

@@ -9,7 +9,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import TOOLKIT, Project
+from conftest import TOOLKIT, Plan, Project
 
 NC = "\033[0m"
 COLORS = {
@@ -99,3 +99,38 @@ def test_force_color_colors_captured_output(source: int) -> None:
     cmd = _sources("ok")[source]
     res = subprocess.run(cmd, env=_env(FORCE_COLOR="1"), text=True, capture_output=True)
     assert f"{color}{tag}{NC}" in res.stdout
+
+
+# ── colored(): any ANSI code under the same rule as the status tags ──────────
+
+PY_COLORED = "import sys, _status; print(_status.colored('AREA', '\\033[0;36m', sys.stdout))"
+CYAN = "\033[0;36m"
+
+
+def test_colored_on_a_terminal() -> None:
+    out = _on_tty(["python3", "-c", PY_COLORED], _env())
+    assert f"{CYAN}AREA{NC}" in out
+
+
+def test_colored_is_plain_when_captured_or_with_no_color() -> None:
+    cmd = ["python3", "-c", PY_COLORED]
+    res = subprocess.run(cmd, env=_env(), text=True, capture_output=True, check=False)
+    assert res.stdout == "AREA\n"
+    assert "\033[" not in _on_tty(cmd, _env(NO_COLOR="1"))
+    forced = subprocess.run(
+        cmd, env=_env(FORCE_COLOR="1"), text=True, capture_output=True, check=False
+    )
+    assert forced.stdout == f"{CYAN}AREA{NC}\n"
+    both = subprocess.run(
+        cmd, env=_env(FORCE_COLOR="1", NO_COLOR="1"), text=True, capture_output=True, check=False
+    )
+    assert both.stdout == "AREA\n"
+
+
+def test_make_status_colors_the_areas_on_a_terminal(plan: Plan) -> None:
+    plan.phase("01", "1.1").sub("1.1.1").approve_roadmap().approve_phase("01").sync()
+    plan.config('[[areas]]\nname = "App"\npaths = ["src/app/**"]\n')
+    script = str(TOOLKIT / "lib" / "plan_status.py")
+    out = _on_tty(["python3", script], _env(), cwd=plan.root)
+    assert f"{CYAN}[APP]{NC}" in out
+    assert "\033[" not in _on_tty(["python3", script], _env(NO_COLOR="1"), cwd=plan.root)

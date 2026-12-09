@@ -15,7 +15,7 @@ are the human's, set by hand in the web):
   Level     Phase | Task          Phase     the phase id      Subtasks  done/total
   Gate      the last gate round   PR        #n of the task    Rounds    review rounds
   Started   first commit (git)    Finished  merge or close (git)
-  Plan ID   the plan id           Area      [[areas]] + Unassigned (only with [[areas]])
+  Plan ID   the plan id           Area      [[areas]] + General (only with [[areas]])
 
 Status of a task: Planned (nothing started) · In progress (started, not all done) ·
 In review (all done; task-close gate pending or its PR open) · Done (closed, not
@@ -201,7 +201,7 @@ def field_specs(areas: Sequence[_config.Area]) -> list[FieldSpec]:
         FieldSpec("Plan ID", TEXT),
     ]
     if areas:
-        names = (*(a.name for a in areas), _config.UNASSIGNED)
+        names = (*(a.name for a in areas), _config.GENERAL)
         specs.append(FieldSpec("Area", SINGLE_SELECT, names))
     return specs
 
@@ -416,7 +416,7 @@ class PlanReader:
         if not facts.known:
             del values["Status"]
         if self.cfg.areas:
-            values["Area"] = self.areas.get(tid, _config.UNASSIGNED)
+            values["Area"] = self.areas.get(tid, _config.GENERAL)
         title = one_line(str(task.get("title", "")))
         lines = [_check(_harness.complete(s), s["id"], s["name"]) for s in subs]
         body = _body(f"Task {tid} of phase {pid}.", lines, TASK, tid)

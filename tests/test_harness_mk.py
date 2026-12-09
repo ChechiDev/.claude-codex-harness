@@ -12,7 +12,16 @@ from pathlib import Path
 import pytest
 from conftest import TOOLKIT
 
-HARNESS_TARGETS = ("plan", "status", "check", "issue", "issue-start", "issue-new")
+HARNESS_TARGETS = (
+    "plan",
+    "status",
+    "status-area",
+    "status-json",
+    "check",
+    "issue",
+    "issue-start",
+    "issue-new",
+)
 OWN_TARGETS = ("lint", "type", "test", "env-check")  # verify has no recipe of its own
 TEMPLATES = ("templates", "templates-c")
 

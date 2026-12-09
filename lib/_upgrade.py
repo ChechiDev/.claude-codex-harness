@@ -158,11 +158,16 @@ LEGACY_RECIPES: dict[str, tuple[tuple[str, ...], ...]] = {
             "\texit $$rc",
         ),
     ),
-    # Before STATUS_FLAGS (plan Areas: make status STATUS_FLAGS=--by-area|--json).
+    # Before STATUS_FLAGS (plan Areas, #154), and with it (until make status-area /
+    # status-json replaced it): every recipe a copied Makefile may still hold.
     "status": (
         (
             "status:",
             "\t@python3 harness/plan_status.py",
+        ),
+        (
+            "status:",
+            "\t@python3 harness/plan_status.py $(STATUS_FLAGS)",
         ),
     ),
 }

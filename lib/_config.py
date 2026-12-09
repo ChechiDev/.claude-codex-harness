@@ -53,7 +53,7 @@
   [[areas]]                              Areas of the plan (GitHub Project mirror), in order:
   name = "Input"                         a task's Area is the one whose `paths` gather most
   paths = ["src/parser/**"]              of its subtasks' files: (tests/ ignored; a tie goes
-                                         to the first Area listed; no match = Unassigned).
+                                         to the first Area listed; no match = General).
                                          Globs as high_risk_paths. Unknown keys, an empty
                                          list, a duplicate or reserved name fail closed.
                                          Without [[areas]] nothing changes (opt-in).
@@ -108,7 +108,7 @@ RE_RULE_NAME = re.compile(r"^[a-z][a-z0-9-]{0,39}$")
 RULE_KEYS = frozenset({"codex_effort", "checklists"})
 SURFACE_KEYS = RULE_KEYS | {"paths"}
 # Areas of the plan (GitHub Project mirror): the name of a task with no matching file.
-UNASSIGNED = "Unassigned"
+GENERAL = "General"
 AREA_KEYS = frozenset({"name", "paths"})
 AREA_NAME_MAX = 50
 # GitHub Project mirror: a user or organization login, and the per-call gh timeout.
@@ -421,12 +421,19 @@ def _area_name(table: dict[str, Any], seen: set[str]) -> str:
             f"{CONFIG_FILE}: [[areas]] name must be a one-line string of 1-{AREA_NAME_MAX} "
             "characters, without surrounding spaces"
         )
-    if name.casefold() == UNASSIGNED.casefold():
+    key = _area_key(name)
+    if key == _area_key(GENERAL):
         raise AreasError(f"{CONFIG_FILE}: [[areas]] name {name!r} is reserved")
-    if name.casefold() in seen:
+    if key in seen:
         raise AreasError(f"{CONFIG_FILE}: [[areas]] duplicate area name {name!r}")
-    seen.add(name.casefold())
+    seen.add(key)
     return name
+
+
+def _area_key(name: str) -> str:
+    """Two names are one Area when they print as the same upper-case label in
+    `make status` or match ignoring case."""
+    return name.upper().casefold()
 
 
 def _area(table: object, seen: set[str]) -> Area:

@@ -95,6 +95,16 @@ def test_pre_areas_status_recipe_migrates() -> None:
     assert "plan_status.py" not in out and up.INCLUDE in out
 
 
+def test_status_flags_recipe_migrates() -> None:
+    """A Makefile copied with the STATUS_FLAGS recipe (#154, before make status-area /
+    status-json) still migrates: both older recipes are recognised."""
+    up = _upgrade()
+    text = "all:\n\techo hi\n\nstatus:\n\t@python3 harness/plan_status.py $(STATUS_FLAGS)\n"
+    out = up.migrated_makefile(text)
+    assert out is not None and "\techo hi" in out
+    assert "plan_status.py" not in out and up.INCLUDE in out
+
+
 def test_really_custom_status_recipe_is_refused() -> None:
     up = _upgrade()
     text = "status:\n\t@python3 harness/plan_status.py --verbose\n"
