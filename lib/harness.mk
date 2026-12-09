@@ -6,16 +6,23 @@
 #   verify   lint + type + test, the "all green" gate (required)
 #   env-check  toolchain presence, used by harness/check.sh (required)
 # A target is defined in exactly one of the two files: never redefine these here.
-.PHONY: plan status status-export check issue issue-start issue-new
+.PHONY: plan status status-area status-json status-export check issue issue-start issue-new
 
 # Regenerate the derived feature_list.json from docs/plan/ (source of truth).
 plan:
 	python3 harness/sync_plan.py
 
 # The whole plan at a glance: done / in progress / pending, gates, next step.
-# With [[areas]] in harness.toml: make status STATUS_FLAGS=--by-area (or --json).
+# With [[areas]] in harness.toml each subtask also names its Area.
 status:
-	@python3 harness/plan_status.py $(STATUS_FLAGS)
+	@python3 harness/plan_status.py
+
+# The plan grouped by Area (needs [[areas]] in harness.toml), and the plan as data.
+status-area:
+	@python3 harness/plan_status.py --by-area
+
+status-json:
+	@python3 harness/plan_status.py --json
 
 # Read-only static status view (issue #47): gates, attempts, timings, evidence
 # links, optional token cost. Writes only to stdout or --out; never a gate.

@@ -324,8 +324,9 @@ launcher; remove them when convenient. The launcher never creates the worktree.
 ## Plan Areas (`harness.toml` `[[areas]]`)
 
 Opt-in. Each Area is a name and the path globs it owns, in order (the order breaks
-ties). They label the plan's tasks in `make status` and the Area field of the
-GitHub Project mirror (`make project-sync`, below):
+ties). They label the plan's subtasks in `make status`, group its tasks in
+`make status-area`, and fill the Area field of the GitHub Project mirror
+(`make project-sync`, below):
 
 ```toml
 [[areas]]
@@ -348,28 +349,38 @@ change, there is no override in it):
   files under `tests/` and paths outside the project are ignored;
 - the Area with most files wins; a tie goes to the Area listed first;
 - no file matches (only tests, only files outside every Area's `paths`, or no
-  subtasks yet): `Unassigned`.
+  subtasks yet): `General`.
 
 Globs work as in `[sessions] high_risk_paths`: `*` and `?` stay within one path
 segment, `**` crosses them, a glob that names a directory covers the files under it;
 only `*`, `?` and `**` are glob syntax. Issues of the issues lane get an Area by the
-same rule (in `--json`).
+same rule (in `make status-json`). A subtask's own Area is the same rule applied to
+its own `files:` alone.
 
-Without `[[areas]]` nothing changes: no Area in `make status`, `--by-area` is
-refused. With them, `make status` adds `· area: <name>` to each task line,
-`make status STATUS_FLAGS=--by-area` groups the tasks by Area (Unassigned last, empty
-Areas omitted; inside each Area, one subtitle per phase that has tasks of that Area,
-with the same text and state as the plain view's phase header, and the tasks below it), and `make status STATUS_FLAGS=--json` prints the plan as data
-(phases, tasks with `area`, subtasks with `files`, issues; `area` is `null` without
-Areas).
+Without `[[areas]]` nothing changes: no Area in `make status`, `make status-area` is
+refused. With them:
+
+- `make status` labels each subtask with its own Area, upper case, after its status
+  (`[DONE]  [INPUT]   2.1.5 Map grammar`; `[GENERAL]` when none matches). On a
+  terminal each Area has a fixed color from its place in the list (General a
+  neutral grey); captured output stays plain (unless `FORCE_COLOR`) and `NO_COLOR`
+  always wins, as for every status color.
+  The order is still by number, whatever the Area;
+- `make status-area` (`plan_status.py --by-area`) groups whole tasks by their Area
+  (in the configured order, General last, empty Areas omitted; the Area name upper
+  case and colored). Inside each Area, one subtitle per phase that has tasks of that
+  Area, with the same text and state as the plain view's phase header, and the tasks
+  below it, in number order, each with all its subtasks;
+- `make status-json` (`plan_status.py --json`) prints the plan as data (phases,
+  tasks with `area`, subtasks with `files`, issues; `area` is `null` without Areas).
 
 **Fails closed.** `[[areas]]` must be an array of tables with exactly `name` and
 `paths`: a one-line name of 1-50 characters (no surrounding spaces), unique ignoring
-case and never `Unassigned`; a non-empty list of project-relative globs. Anything
+case (and as the upper-case label `make status` prints) and never `General`; a non-empty list of project-relative globs. Anything
 else (an empty `areas = []`, an unknown key, `[..]`/`{..}` in a glob, `/abs` or
 `..`), a name with a line break, or a `harness.toml` that cannot be read (a
-dangling link included) is a config error: `--by-area` and `--json` exit 1 with
-`[FAIL]`; the plain `make status` still prints, without any Area, and names an
+dangling link included) is a config error: `make status-area` and `make status-json` fail
+(`plan_status.py --by-area` / `--json` exit 1) with `[FAIL]`; the plain `make status` still prints, without any Area, and names an
 `[[areas]]` error (a file that cannot be read prints as before). As
 every section, invalid `[[areas]]` make the gates that read `harness.toml` fail
 closed too.
@@ -410,7 +421,7 @@ the web):
 | Finished | date | merge commit of the branch on the base, else the task-close / phase-close commit (git) |
 | Rounds | number | review rounds recorded in `progress/review_history/` |
 | Plan ID | text | `01`, `1.2` |
-| Area | single select | the `[[areas]]` names + `Unassigned`; only with `[[areas]]` |
+| Area | single select | the `[[areas]]` names + `General`; only with `[[areas]]` (a Project mirrored when it was `Unassigned`: rename that option to `General` in the field's settings; the sync stops and names it until then) |
 
 **Status.** A task: *Planned* (no subtask started) · *In progress* · *In review*
 (every subtask complete; its task-close gate pending or its PR open) · *Done*

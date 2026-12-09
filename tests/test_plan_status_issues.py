@@ -162,4 +162,6 @@ def test_without_the_lane_the_output_is_byte_for_byte_the_previous_one(plan: Pla
         check=True,
     ).stdout
     script.unlink()
-    assert _status(plan) == before
+    # The only change since: a blank line between two phases (make status UX).
+    assert "\n\nPhase 02" not in before
+    assert _status(plan) == before.replace("\nPhase 02", "\n\nPhase 02")

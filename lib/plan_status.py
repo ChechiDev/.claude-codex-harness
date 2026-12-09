@@ -10,13 +10,16 @@ block, apart from the phases and their counters, and the shared queue is read
 from GitHub (open issues labelled priority:* and not status:in-progress). Without
 gh or network the queue line says so and the rest prints as usual.
 
-Areas (GitHub Project mirror, opt-in): with `[[areas]]` in harness.toml each task
-line shows its Area (`task_area`: the Area gathering most of its subtasks' files:,
-tests/ ignored, a tie to the first Area listed, no match = Unassigned).
+Phases, tasks and subtasks print in ascending number, a blank line between phases.
 
-  plan_status.py [--by-area | --json]
+Areas (GitHub Project mirror, opt-in): with `[[areas]]` in harness.toml each subtask
+line shows its own Area, upper case and colored on a terminal (`task_area` on its own
+files:, tests/ ignored, a tie to the first Area listed, no match = General). A task's
+Area is the same rule on all its subtasks' files.
 
---by-area groups the tasks by Area (Unassigned last) instead of by phase; it needs
+  plan_status.py [--by-area | --json]      (make status-area | make status-json)
+
+--by-area groups whole tasks by Area (General last) instead of by phase; it needs
 [[areas]]. --json prints the plan as data (`plan_json`): phases, tasks with their
 Area (null without [[areas]]) and subtasks, and the issues. Invalid [[areas]] (or an
 unreadable harness.toml) fail closed: --by-area / --json exit 1, the plain view
@@ -31,6 +34,7 @@ import os
 import posixpath
 import subprocess
 import sys
+import unicodedata
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
@@ -44,7 +48,7 @@ import _releases
 import _resume
 import _session_launch
 import _stack
-from _status import Kind, paint
+from _status import Kind, colored, paint
 
 Item = dict[str, Any]
 OUT = sys.stdout
@@ -58,7 +62,19 @@ TAGS: dict[str, tuple[str, Kind | None]] = {
     "pending": ("[TODO]", None),
 }
 GATE = "./harness/review_with_codex.sh"
-UNASSIGNED = _config.UNASSIGNED
+GENERAL = _config.GENERAL
+# An Area's color is its position in [[areas]] (cycling); General stays neutral grey.
+AREA_COLORS = (
+    "\033[0;36m",
+    "\033[0;35m",
+    "\033[0;34m",
+    "\033[0;96m",
+    "\033[0;95m",
+    "\033[0;94m",
+)
+GENERAL_COLOR = "\033[0;90m"
+STATUS_WIDTH = 8  # "[BLOCK] ": the subtask titles line up whatever the tag
+ZERO_WIDTH = frozenset({"Mn", "Me", "Cf"})  # marks drawn over the previous character
 JSON_SCHEMA = 1
 TESTS_DIR = "tests"  # files under it never decide an Area
 
@@ -111,18 +127,49 @@ def _shows_task_flow(pid: str) -> bool:
     return sealed and _harness.phase_flow(pid) == _harness.TASK_FLOW
 
 
-def _task_line(task: Item, area: str | None = None, indent: str = "  ") -> str:
+def _task_line(task: Item, indent: str = "  ") -> str:
     line = f"{indent}{task['id']} {task['title']} · {task['status'].replace('_', ' ')}"
     if _shows_task_flow(str(task["phase"])):
         gate = _verdict(_harness.task_review(task["id"])) or "—"
         close = _verdict(_harness.task_close(task["id"])) or "—"
         line += f" · task gate: {gate} · close: {close}"
-    return f"{line} · area: {area}" if area else line
+    return line
 
 
-def _sub_line(sub: Item, indent: str = "    ") -> str:
+def _area_paint(text: str, name: str, areas: Sequence[_config.Area]) -> str:
+    """`text` in the color of Area `name` (its place in [[areas]]; General neutral)."""
+    names = [a.name for a in areas]
+    code = AREA_COLORS[names.index(name) % len(AREA_COLORS)] if name in names else GENERAL_COLOR
+    return colored(text, code, OUT)
+
+
+def _area_tag(sub: Item, areas: Sequence[_config.Area]) -> str:
+    """`[AREA] ` of the subtask's own files:, padded to the widest Area; "" without Areas."""
+    name = task_area([str(f) for f in sub.get("files") or []], areas)
+    if name is None:
+        return ""
+    label = f"[{name.upper()}]"
+    width = max(_columns(f"[{n.upper()}]") for n in [*(a.name for a in areas), GENERAL]) + 1
+    return _area_paint(label, name, areas) + " " * (width - _columns(label))
+
+
+def _columns(text: str) -> int:
+    """Terminal columns of `text`: wide (CJK) characters take two; combining,
+    enclosing and format marks none."""
+    return sum(
+        0
+        if unicodedata.category(c) in ZERO_WIDTH
+        else 2
+        if unicodedata.east_asian_width(c) in "WF"
+        else 1
+        for c in text
+    )
+
+
+def _sub_line(sub: Item, areas: Sequence[_config.Area] = (), indent: str = "    ") -> str:
     label, kind = TAGS.get(sub["status"], ("[?]", None))
-    line = f"{indent}{paint(label, kind, OUT)}{' ' * (8 - len(label))}{sub['id']} {sub['title']}"
+    tag = paint(label, kind, OUT) + " " * (STATUS_WIDTH - len(label))
+    line = f"{indent}{tag}{_area_tag(sub, areas)}{sub['id']} {sub['title']}"
     if sub["status"] == "in_progress":
         plan = _verdict(Path(f"progress/plan_review_{sub['id']}.md")) or "—"
         code = _verdict(Path(f"progress/review_{sub['id']}.md")) or "—"
@@ -173,34 +220,52 @@ def _header() -> list[str]:
     return [*_stack_lines(), *_release_lines(), roadmap, ""]
 
 
-def _tree(data: Item, by_task: dict[str, str]) -> list[str]:
+def _number(item: Item) -> tuple[int, ...]:
+    """The sort key of a phase, task or subtask id: 1.2 before 1.10."""
+    return tuple(int(p) if p.isdigit() else 0 for p in str(item["id"]).split("."))
+
+
+def _phases(data: Item) -> list[Item]:
+    return sorted(data["phases"], key=_number)
+
+
+def _tasks(data: Item, pid: str) -> list[Item]:
+    return sorted((t for t in data["features"] if t["phase"] == pid), key=_number)
+
+
+def _subs_of(task: Item) -> list[Item]:
+    return sorted(task["subtasks"], key=_number)
+
+
+def _tree(data: Item, areas: Sequence[_config.Area]) -> list[str]:
     lines = _header()
-    for phase in data["phases"]:
-        lines.append(_phase_line(data, phase))
-        for task in (t for t in data["features"] if t["phase"] == phase["id"]):
-            lines.append(_task_line(task, by_task.get(str(task["id"]))))
-            lines += [_sub_line(s) for s in task["subtasks"]]
+    for index, phase in enumerate(_phases(data)):
+        lines += [""] * bool(index) + [_phase_line(data, phase)]
+        for task in _tasks(data, phase["id"]):
+            lines.append(_task_line(task))
+            lines += [_sub_line(s, areas) for s in _subs_of(task)]
     return lines
 
 
 def _area_tree(data: Item, areas: Sequence[_config.Area], by_task: dict[str, str]) -> list[str]:
-    """`--by-area`: the tasks grouped by Area, in the configured order, Unassigned last.
-    Inside an Area each phase with tasks of that Area is a subtitle (the plain view's
-    phase header, counts included), then its tasks one level down."""
+    """`--by-area`: whole tasks grouped by their Area, in the configured order, General
+    last. Inside an Area each phase with tasks of that Area is a subtitle (the plain
+    view's phase header, counts included), then its tasks one level down."""
     lines = _header()
-    for name in [*(a.name for a in areas), UNASSIGNED]:
+    for name in [*(a.name for a in areas), GENERAL]:
         tasks = [t for t in data["features"] if by_task.get(str(t["id"])) == name]
         if not tasks:
             continue
-        lines.append(f"Area {name} · {len(tasks)} task{'s' * (len(tasks) != 1)}")
-        for phase in data["phases"]:
-            mine = [t for t in tasks if t["phase"] == phase["id"]]
+        head = _area_paint(name.upper(), name, areas)
+        lines.append(f"Area {head} · {len(tasks)} task{'s' * (len(tasks) != 1)}")
+        for phase in _phases(data):
+            mine = sorted((t for t in tasks if t["phase"] == phase["id"]), key=_number)
             if not mine:
                 continue
             lines.append(f"  {_phase_line(data, phase)}")
             for task in mine:
                 lines.append(_task_line(task, indent="    "))
-                lines += [_sub_line(s, "      ") for s in task["subtasks"]]
+                lines += [_sub_line(s, areas, "      ") for s in _subs_of(task)]
     return lines
 
 
@@ -227,7 +292,7 @@ def _area_index(path: str, areas: Sequence[_config.Area]) -> int | None:
 def task_area(files: Iterable[str], areas: Sequence[_config.Area]) -> str | None:
     """The Area of a task from its subtasks' files: the one that gathers most distinct
     files (each counts for its first matching Area; tests/ are ignored), a tie to the
-    first Area listed, Unassigned when none matches; None without Areas (opt-in).
+    first Area listed, General when none matches; None without Areas (opt-in).
     Pure: no I/O, the single rule for `make status` and the Project sync."""
     if not areas:
         return None
@@ -237,7 +302,7 @@ def task_area(files: Iterable[str], areas: Sequence[_config.Area]) -> str | None
         if index is not None:
             counts[index] += 1
     best = max(counts)
-    return areas[counts.index(best)].name if best else UNASSIGNED
+    return areas[counts.index(best)].name if best else GENERAL
 
 
 def _unit_files(unit: Item) -> list[str]:
@@ -249,7 +314,7 @@ def plan_areas(data: Item, areas: Sequence[_config.Area]) -> dict[str, str]:
     if not areas:
         return {}
     units = [*data.get("features", []), *data.get("issues", [])]
-    return {str(u["id"]): task_area(_unit_files(u), areas) or UNASSIGNED for u in units}
+    return {str(u["id"]): task_area(_unit_files(u), areas) or GENERAL for u in units}
 
 
 def _sub_json(sub: Item) -> Item:
@@ -341,14 +406,14 @@ def _issue_line(issue: Item) -> str:
     return f"{head} · {state} · {done}/{len(subs)} done · {tail}"
 
 
-def _issues_tree(data: Item) -> list[str]:
+def _issues_tree(data: Item, areas: Sequence[_config.Area]) -> list[str]:
     issues: list[Item] = data.get("issues", [])
     if not issues:
         return []
     lines = ["", "Issues"]
     for issue in issues:
         lines.append(f"  {_issue_line(issue)}")
-        lines += [_sub_line(s) for s in issue["subtasks"]]
+        lines += [_sub_line(s, areas) for s in issue["subtasks"]]
     subs = [s for i in issues for s in i["subtasks"]]
     done = sum(s["status"] == "done" for s in subs)
     plural = "s" * (len(issues) != 1)
@@ -876,18 +941,17 @@ def _args(argv: list[str]) -> argparse.Namespace:
 
 
 def _text(data: Item, areas: tuple[_config.Area, ...], by_area: bool) -> list[str]:
-    by_task = plan_areas(data, areas)
     if not data["phases"]:
         lines = [*_stack_lines(), *_release_lines(), "No phases planned yet."]
     elif by_area:
-        lines = [*_area_tree(data, areas, by_task), "─" * 60, _summary(data)]
+        lines = [*_area_tree(data, areas, plan_areas(data, areas)), "─" * 60, _summary(data)]
     else:
-        lines = [*_tree(data, by_task), "─" * 60, _summary(data)]
+        lines = [*_tree(data, areas), "─" * 60, _summary(data)]
     # Only a project that uses the issues lane (docs/plan/issues/, shipped with new
     # projects and added by --migrate) asks GitHub: the others stay offline as before.
     lane = (_harness.FEATURES_FILE.parent / "docs/plan/issues").is_dir()
     queue = github_queue() if lane else None
-    lines += _issues_tree(data) + (_queue_lines(data, queue) if lane else [])
+    lines += _issues_tree(data, areas) + (_queue_lines(data, queue) if lane else [])
     return [*lines, "", *_also_lines(), paint(f"Next: {next_step(data, queue)}", "SKIP", OUT)]
 
 

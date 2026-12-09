@@ -24,12 +24,17 @@ _RESET = "\033[0m"
 _WIDTH = 8  # "[FAIL]  " — messages line up whatever the tag
 
 
+def colored(text: str, code: str, stream: TextIO) -> str:
+    """`text` in the ANSI color `code`, honoring tty / FORCE_COLOR / NO_COLOR."""
+    wants = stream.isatty() or bool(os.environ.get("FORCE_COLOR"))
+    if not wants or os.environ.get("NO_COLOR"):
+        return text
+    return f"{code}{text}{_RESET}"
+
+
 def paint(text: str, kind: Kind | None, stream: TextIO) -> str:
     """`text` in the color of `kind` (None: plain), honoring tty / FORCE_COLOR / NO_COLOR."""
-    wants = stream.isatty() or bool(os.environ.get("FORCE_COLOR"))
-    if kind is None or not wants or os.environ.get("NO_COLOR"):
-        return text
-    return f"{_COLORS[kind]}{text}{_RESET}"
+    return text if kind is None else colored(text, _COLORS[kind], stream)
 
 
 def tag(kind: Kind, stream: TextIO) -> str:

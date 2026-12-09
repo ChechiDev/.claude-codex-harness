@@ -340,22 +340,37 @@ The leader shows `make status` and waits. When a task's PR is merged, the next
 task starts from `main`. When a phase is done, the leader breaks down the next
 one (step 3).
 
-With [Areas](configuration.md#plan-areas-harnesstoml-areas) in `harness.toml`, each
-task line also names its Area, and two views help to follow the plan by Area:
+`make status` lists phases, tasks and subtasks in number order, with a blank line
+between phases. With [Areas](configuration.md#plan-areas-harnesstoml-areas) in
+`harness.toml`, each subtask also names its own Area (from its own `files:`), upper
+case and, on a terminal, in the Area's color:
+
+```
+Phase 01 — Setup and walking skeleton · done · 23/23 done · close: PHASE_CLOSE_APPROVED
+  1.1 Stack setup transition · done · task gate: TASK_APPROVED · close: TASK_CLOSE_APPROVED
+    [DONE]  [GENERAL] 1.1.1 Toolchain manifest, lockfile and lint configuration
+  1.3 Pipeline contracts and orchestrator · done · …
+    [DONE]  [CORE]    1.3.1 Models package and project error base
+
+Phase 02 — Generic core · …
+```
+
+Two more views help to follow the plan by Area:
 
 ```bash
-make status STATUS_FLAGS=--by-area   # the tasks grouped by Area, Unassigned last
-make status STATUS_FLAGS=--json      # the plan as data: phases, tasks (area), subtasks, issues
+make status-area   # whole tasks grouped by Area, General last
+make status-json   # the plan as data: phases, tasks (area), subtasks, issues
 ```
 
-`--by-area` shows each Area with one subtitle per phase that has tasks of that Area
-(the phase counts are for the whole phase); the task line drops `· area:`:
+`make status-area` puts each task, with all its subtasks, under its Area (the one
+that gathers most of its files), with one subtitle per phase that has tasks of that
+Area (the phase counts are for the whole phase):
 
 ```
-Area Core · 2 tasks
+Area CORE · 2 tasks
   Phase 01 — Setup and walking skeleton · done · 23/23 done
     1.3 Pipeline contracts and orchestrator · done
-      [DONE]  1.3.1 Models package and project error base
+      [DONE]  [CORE]    1.3.1 Models package and project error base
   Phase 02 — Generic core · PHASE_APPROVED · 21/24 done
     2.3 Graph · in progress
 ```

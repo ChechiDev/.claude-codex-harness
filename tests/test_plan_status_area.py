@@ -2,9 +2,11 @@
 
 harness.toml lists the project's Areas in order (`[[areas]]`: name + path globs).
 A task's Area is the one that gathers most of its subtasks' `files:` (tests/ are
-ignored; a tie goes to the first Area in the list; no match = Unassigned). Without
-Areas nothing changes. `--by-area` groups the tree by Area, `--json` prints the plan
-as data (phase / task / subtask, status, Area).
+ignored; a tie goes to the first Area in the list; no match = General). In
+`make status` each subtask shows its own Area (the same rule on its own files:),
+upper case and colored on a terminal; without Areas nothing changes. `--by-area`
+(`make status-area`) groups the tree by Area, `--json` (`make status-json`) prints the
+plan as data (phase / task / subtask, status, Area).
 """
 
 from __future__ import annotations
@@ -112,7 +114,13 @@ def test_load_carries_the_areas(tmp_path: Path) -> None:
             '[[areas]]\nname = "A"\npaths = ["a/**"]\n[[areas]]\nname = "a"\npaths = ["b/**"]\n',
             "duplicate area name",
         ),
-        ('[[areas]]\nname = "Unassigned"\npaths = ["src/**"]\n', "is reserved"),
+        ('[[areas]]\nname = "General"\npaths = ["src/**"]\n', "is reserved"),
+        ('[[areas]]\nname = "general"\npaths = ["src/**"]\n', "is reserved"),
+        (  # distinct names that print as the same upper-case label
+            '[[areas]]\nname = "Input"\npaths = ["a/**"]\n'
+            '[[areas]]\nname = "\u0131nput"\npaths = ["b/**"]\n',
+            "duplicate area name",
+        ),
         ("[[areas]\n", "unreadable"),
     ],
 )
@@ -142,10 +150,16 @@ def test_tests_are_ignored(areas: tuple[_config.Area, ...]) -> None:
     assert plan_status.task_area(files, areas) == "Input"
 
 
-def test_only_tests_docs_or_outside_is_unassigned(areas: tuple[_config.Area, ...]) -> None:
+def test_only_tests_docs_or_outside_is_general(areas: tuple[_config.Area, ...]) -> None:
     files = ["tests/test_a.py", "docs/x.md", "README.md", "../src/parser/p.py"]
-    assert plan_status.task_area(files, areas) == plan_status.UNASSIGNED == "Unassigned"
-    assert plan_status.task_area([], areas) == "Unassigned"
+    assert plan_status.task_area(files, areas) == plan_status.GENERAL == "General"
+    assert _config.GENERAL == "General"
+    assert plan_status.task_area([], areas) == "General"
+
+
+def test_unassigned_is_an_ordinary_area_name(tmp_path: Path) -> None:
+    areas = _areas('[[areas]]\nname = "Unassigned"\npaths = ["src/**"]\n', tmp_path)
+    assert plan_status.task_area(["src/a.py"], areas) == "Unassigned"
 
 
 def test_no_areas_means_no_area() -> None:
@@ -160,10 +174,10 @@ def test_globs(tmp_path: Path) -> None:
         tmp_path,
     )
     assert plan_status.task_area(["src/a.py"], areas) == "Top"
-    assert plan_status.task_area(["src/pkg/a.py"], areas) == "Unassigned"  # * = one segment
+    assert plan_status.task_area(["src/pkg/a.py"], areas) == "General"  # * = one segment
     assert plan_status.task_area(["src/x/y/models/m.py"], areas) == "Deep"
     assert plan_status.task_area(["src/models/m.py"], areas) == "Deep"  # **/ = zero or more
-    assert plan_status.task_area(["src/models/mm.py"], areas) == "Unassigned"
+    assert plan_status.task_area(["src/models/mm.py"], areas) == "General"
     assert plan_status.task_area(["main.py"], areas) == "Entry"
     assert plan_status.task_area(["src/cli/run.py"], areas) == "Entry"  # a dir covers its files
     assert plan_status.task_area(["./src/./cli/run.py"], areas) == "Entry"
@@ -184,7 +198,7 @@ def test_plan_areas_per_task_from_its_subtasks(plan: Plan) -> None:
     areas = _config.load_areas(plan.root)
     assert plan_status.plan_areas(data, areas) == {
         "1.1": "Input",
-        "1.2": "Unassigned",
+        "1.2": "General",
         "1.3": "Core",
     }
     assert plan_status.plan_areas(data, ()) == {}
@@ -198,30 +212,157 @@ def _run(plan: Plan, *args: str) -> tuple[int, str, str]:
     return res.returncode, res.stdout, res.stderr
 
 
-def test_area_column_only_with_areas(plan: Plan) -> None:
+def test_each_subtask_shows_its_own_area(plan: Plan) -> None:
     rc, out, err = _run(_project(plan))
     assert rc == 0, err
-    assert "  1.1 Task 1.1 · in progress · area: Input" in out
-    assert "  1.2 Task 1.2 · pending · area: Unassigned" in out
-    assert "  1.3 Task 1.3 · pending · area: Core" in out
+    # The task line no longer names an Area: each subtask does, from its own files:
+    # (1.1.1: Input and Core tie, the first listed wins; tests/ never count).
+    assert "  1.1 Task 1.1 · in progress\n" in out
+    assert "area:" not in out
+    assert "    [DONE]  [INPUT]   1.1.1 Sub 1.1.1\n" in out
+    assert "    [TODO]  [INPUT]   1.1.2 Sub 1.1.2\n" in out
+    assert "    [TODO]  [GENERAL] 1.2.1 Sub 1.2.1\n" in out
+    assert "    [TODO]  [CORE]    1.3.1 Sub 1.3.1\n" in out
+
+
+def test_wide_area_names_keep_the_columns(tmp_path: Path) -> None:
+    areas = _areas('[[areas]]\nname = "開発"\npaths = ["src/**"]\n', tmp_path)
+    wide = plan_status._area_tag({"files": ["src/a.py"]}, areas)
+    general = plan_status._area_tag({"files": []}, areas)
+    assert (wide, general) == ("[開発]    ", "[GENERAL] ")  # both 10 terminal columns
+    accent = _areas('[[areas]]\nname = "A\u0301REA"\npaths = ["src/**"]\n', tmp_path)
+    tag = plan_status._area_tag({"files": ["src/a.py"]}, accent)
+    assert tag == "[A\u0301REA]    "  # the combining accent takes no column: 10 columns
+    circled = _areas('[[areas]]\nname = "A\u20ddREA"\npaths = ["src/**"]\n', tmp_path)
+    assert plan_status._area_tag({"files": ["src/a.py"]}, circled) == "[A\u20ddREA]    "
+
+
+def test_a_subtask_area_is_its_own_not_its_tasks(plan: Plan) -> None:
+    plan.phase("01", "1.1").sub("1.1.1").sub("1.1.2").sub("1.1.3")
+    plan.approve_roadmap().approve_phase("01").sync()
+    _files(plan, "1.1.1", "src/graph/a.py")
+    _files(plan, "1.1.2", "src/parser/p.py", "src/graph/b.py", "src/graph/c.py")
+    _files(plan, "1.1.3", "tests/test_x.py")
+    plan.config(AREAS_TOML)
+    assert plan.run_py("sync_plan.py").returncode == 0
+    rc, out, err = _run(plan)
+    assert rc == 0, err
+    assert "[CORE]    1.1.1 Sub 1.1.1" in out
+    assert "[CORE]    1.1.2 Sub 1.1.2" in out  # 2 Core files beat 1 Input file
+    assert "[GENERAL] 1.1.3 Sub 1.1.3" in out  # only tests: General
 
 
 def test_without_areas_nothing_changes(plan: Plan) -> None:
     rc, out, err = _run(_project(plan, config=None))
     assert rc == 0, err
-    assert "area:" not in out
+    assert "area:" not in out and "[GENERAL]" not in out and "[INPUT]" not in out
     assert "  1.1 Task 1.1 · in progress\n" in out
+    assert "    [DONE]  1.1.1 Sub 1.1.1\n" in out
     plan.config('[git]\nbranch = "feat/{task}-{slug}"\n')
     assert _run(plan)[1] == out
 
 
-def test_by_area_groups_with_unassigned_last(plan: Plan) -> None:
+def test_numeric_order_whatever_the_area(plan: Plan) -> None:
+    """Phases, tasks and subtasks print in ascending number (1.2 before 1.10), the
+    Areas mixed; a blank line separates two phases."""
+    plan.phase("01", "1.10", "1.2").sub("1.10.1").sub("1.2.2").sub("1.2.10")
+    plan.phase("02", "2.1").sub("2.1.1")
+    plan.approve_roadmap().approve_phase("01").approve_phase("02").sync()
+    _files(plan, "1.10.1", "src/parser/a.py")
+    _files(plan, "1.2.2", "src/cli/c.py")
+    _files(plan, "1.2.10", "src/graph/g.py")
+    _files(plan, "2.1.1", "src/models/m.py")
+    plan.config(AREAS_TOML)
+    assert plan.run_py("sync_plan.py").returncode == 0
+    rc, out, err = _run(plan)
+    assert rc == 0, err
+    lines = out.splitlines()
+    ids = [ln.split()[2] if ln.startswith("    [") else ln.split()[0] for ln in lines if ln]
+    order = [i for i in ids if i in ("1.2", "1.2.2", "1.2.10", "1.10", "1.10.1", "2.1", "2.1.1")]
+    assert order == ["1.2", "1.2.2", "1.2.10", "1.10", "1.10.1", "2.1", "2.1.1"]
+    phase2 = next(i for i, ln in enumerate(lines) if ln.startswith("Phase 02"))
+    assert lines[phase2 - 1] == ""
+    assert lines[phase2 - 2].endswith("1.10.1 Sub 1.10.1")
+
+
+def test_the_view_sorts_whatever_the_index_order(plan: Plan) -> None:
+    """The view itself sorts by number: an index listing phases, tasks and subtasks
+    out of order still prints 01 before 02, 1.2 before 1.10, 1.2.2 before 1.2.10."""
+    plan.phase("01", "1.2", "1.10").sub("1.2.2").sub("1.2.10").sub("1.10.1")
+    plan.phase("02", "2.1").sub("2.1.1")
+    plan.approve_roadmap().approve_phase("01").approve_phase("02").sync()
+    index = plan.root / "feature_list.json"
+    data = json.loads(index.read_text())
+    data["phases"].reverse()
+    data["features"].reverse()
+    for task in data["features"]:
+        task["subtasks"].reverse()
+    index.write_text(json.dumps(data))
+    rc, out, err = _run(plan)
+    assert rc == 0, err
+    for view in (out, _run(_project_areas(plan), "--by-area")[1]):
+        firsts = [next((w for w in ln.split() if w[:1].isdigit()), "") for ln in view.splitlines()]
+        ids = [w for w in firsts if w in ("01", "02", "1.2", "1.2.2", "1.2.10", "1.10", "1.10.1")]
+        assert ids == ["01", "1.2", "1.2.2", "1.2.10", "1.10", "1.10.1", "02"], view
+
+
+def _project_areas(plan: Plan) -> Plan:
+    """[[areas]] without a new sync: the index keeps its (shuffled) order."""
+    plan.config('[[areas]]\nname = "App"\npaths = ["src/app/**"]\n')
+    return plan
+
+
+def test_blank_line_between_phases_without_areas(plan: Plan) -> None:
+    plan.phase("01", "1.1").sub("1.1.1").phase("02", "2.1").sub("2.1.1")
+    plan.phase("03")
+    plan.approve_roadmap().approve_phase("01").approve_phase("02").sync()
+    rc, out, err = _run(plan)
+    assert rc == 0, err
+    lines = out.splitlines()
+    for head in ("Phase 02", "Phase 03"):
+        at = next(i for i, ln in enumerate(lines) if ln.startswith(head))
+        assert lines[at - 1] == "", head
+        assert lines[at - 2] != ""
+    first = next(i for i, ln in enumerate(lines) if ln.startswith("Phase 01"))
+    assert lines[first - 1] == "" and lines[first - 2].startswith("Roadmap")
+
+
+def test_area_colors_follow_the_area_order(plan: Plan) -> None:
+    _project(plan)
+    env = {k: v for k, v in os.environ.items() if k != "NO_COLOR"}
+    res = subprocess.run(
+        ["python3", str(TOOLKIT / "lib" / "plan_status.py")],
+        cwd=plan.root,
+        env={**env, "FORCE_COLOR": "1"},
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    palette = plan_status.AREA_COLORS
+    assert f"{palette[0]}[INPUT]\033[0m   1.1.1" in res.stdout
+    assert f"{palette[1]}[CORE]\033[0m    1.3.1" in res.stdout
+    assert f"{plan_status.GENERAL_COLOR}[GENERAL]\033[0m 1.2.1" in res.stdout
+    assert len(set(palette)) == len(palette) and plan_status.GENERAL_COLOR not in palette
+    plain = subprocess.run(
+        ["python3", str(TOOLKIT / "lib" / "plan_status.py")],
+        cwd=plan.root,
+        env={**env, "FORCE_COLOR": "1", "NO_COLOR": "1"},
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert "\033[" not in plain.stdout
+    assert "\033[" not in _run(plan)[1]  # captured: plain
+
+
+def test_by_area_groups_with_general_last(plan: Plan) -> None:
     rc, out, err = _run(_project(plan), "--by-area")
     assert rc == 0, err
     lines = out.splitlines()
     heads = [ln for ln in lines if ln.startswith("Area ")]
-    assert heads == ["Area Input · 1 task", "Area Core · 1 task", "Area Unassigned · 1 task"]
-    start = lines.index("Area Input · 1 task")
+    assert heads == ["Area INPUT · 1 task", "Area CORE · 1 task", "Area GENERAL · 1 task"]
+    start = lines.index("Area INPUT · 1 task")
     assert lines[start + 1].startswith("  Phase 01 — P01 · ")
     assert lines[start + 2] == "    1.1 Task 1.1 · in progress"
     assert lines[start + 3].endswith("1.1.1 Sub 1.1.1")
@@ -231,7 +372,7 @@ def test_by_area_groups_with_unassigned_last(plan: Plan) -> None:
 
 
 def _two_phases(plan: Plan) -> Plan:
-    """Phase 01: 1.1 Input, 1.2 Core. Phase 02: 2.1 Input, 2.2 Unassigned (no Core)."""
+    """Phase 01: 1.1 Input, 1.2 Core. Phase 02: 2.1 Input, 2.2 General (no Core)."""
     plan.phase("01", "1.1", "1.2").sub("1.1.1", "done").sub("1.2.1", "done")
     plan.phase("02", "2.1", "2.2").sub("2.1.1").sub("2.2.1")
     plan.approve_roadmap().approve_phase("01").approve_phase("02").sync()
@@ -256,33 +397,58 @@ def test_by_area_phase_is_a_subtitle_with_title_and_state(plan: Plan) -> None:
     rc, out, err = _run(_two_phases(plan), "--by-area")
     assert rc == 0, err
     normal = {ln.split(" · ")[0]: ln for ln in _run(plan)[1].splitlines() if ln.startswith("Phase")}
-    group = _group(out, "Area Input · 2 tasks")
+    group = _group(out, "Area INPUT · 2 tasks")
     phases = [ln for ln in group if ln.startswith("  Phase")]
     assert [p.split(" · ")[0] for p in phases] == ["  Phase 01 — P01", "  Phase 02 — P02"]
     for ph in phases:  # same text and state as the normal view's phase header
         assert ph.strip() == normal[ph.split(" · ")[0].strip()]
     assert group.index("    1.1 Task 1.1 · done") < group.index(phases[1])
     assert "    2.1 Task 2.1 · pending" in group
-    assert "      [TODO]  2.1.1 Sub 2.1.1" in group
+    assert "      [TODO]  [INPUT]   2.1.1 Sub 2.1.1" in group
 
 
 def test_by_area_skips_phases_without_tasks_of_that_area(plan: Plan) -> None:
     rc, out, err = _run(_two_phases(plan), "--by-area")
     assert rc == 0, err
-    core = _group(out, "Area Core · 1 task")
+    core = _group(out, "Area CORE · 1 task")
     assert [ln for ln in core if ln.startswith("  Phase")][0].startswith("  Phase 01 — P01")
     assert not any("Phase 02" in ln for ln in core)
-    unassigned = _group(out, "Area Unassigned · 1 task")
-    assert not any("Phase 01" in ln for ln in unassigned)
-    assert any(ln.startswith("  Phase 02 — P02") for ln in unassigned)
+    general = _group(out, "Area GENERAL · 1 task")
+    assert not any("Phase 01" in ln for ln in general)
+    assert any(ln.startswith("  Phase 02 — P02") for ln in general)
+
+
+def test_by_area_keeps_whole_tasks_in_number_order(plan: Plan) -> None:
+    """A task goes whole under its main Area, its subtasks inside (each with its own
+    Area label); the tasks of a group in ascending number."""
+    plan.phase("01", "1.10", "1.2").sub("1.10.1").sub("1.2.1").sub("1.2.2").sub("1.2.3")
+    plan.approve_roadmap().approve_phase("01").sync()
+    _files(plan, "1.10.1", "src/parser/a.py")
+    _files(plan, "1.2.1", "src/parser/b.py")
+    _files(plan, "1.2.2", "src/graph/g.py")
+    _files(plan, "1.2.3", "src/parser/c.py")
+    plan.config(AREAS_TOML)
+    assert plan.run_py("sync_plan.py").returncode == 0
+    rc, out, err = _run(plan, "--by-area")
+    assert rc == 0, err
+    group = _group(out, "Area INPUT · 2 tasks")
+    assert group[1:] == [
+        "    1.2 Task 1.2 · pending",
+        "      [TODO]  [INPUT]   1.2.1 Sub 1.2.1",
+        "      [TODO]  [CORE]    1.2.2 Sub 1.2.2",
+        "      [TODO]  [INPUT]   1.2.3 Sub 1.2.3",
+        "    1.10 Task 1.10 · pending",
+        "      [TODO]  [INPUT]   1.10.1 Sub 1.10.1",
+    ]
+    assert "Area CORE" not in out  # 1.2.2 stays with its task
 
 
 def test_by_area_json_and_normal_view_untouched(plan: Plan) -> None:
     _two_phases(plan)
     normal = _run(plan)[1]
-    assert "Phase 02 — P02" in normal and "  2.1 Task 2.1 · pending · area: Input" in normal
+    assert "Phase 02 — P02" in normal and "  2.1 Task 2.1 · pending\n" in normal
     data = json.loads(_run(plan, "--json")[1])
-    assert {t["id"]: t["area"] for ph in data["phases"] for t in ph["tasks"]}["2.2"] == "Unassigned"
+    assert {t["id"]: t["area"] for ph in data["phases"] for t in ph["tasks"]}["2.2"] == "General"
 
 
 def test_by_area_without_areas_is_refused(plan: Plan) -> None:
@@ -303,7 +469,7 @@ def test_json_is_the_plan_as_data(plan: Plan) -> None:
     tasks = {t["id"]: t for t in phase["tasks"]}
     assert tasks["1.1"]["area"] == "Input"
     assert tasks["1.1"]["status"] == "in_progress"
-    assert tasks["1.2"]["area"] == "Unassigned"
+    assert tasks["1.2"]["area"] == "General"
     sub = tasks["1.1"]["subtasks"][0]
     assert sub == {
         "id": "1.1.1",
@@ -328,7 +494,7 @@ def test_json_covers_issues(plan: Plan) -> None:
     assert rc == 0, err
     (issue,) = json.loads(out)["issues"]
     assert issue["id"] == "ISS-7"
-    assert issue["area"] == "Unassigned"  # src/app/... matches no Area
+    assert issue["area"] == "General"  # src/app/... matches no Area
     assert [s["id"] for s in issue["subtasks"]] == ["ISS-7.1"]
 
 
@@ -341,7 +507,7 @@ def test_invalid_areas_fail_closed_in_status(plan: Plan) -> None:
     assert (rc, out) == (1, "")
     rc, out, err = _run(plan)  # the plain view still prints, without any Area
     assert rc == 0, err
-    assert "area:" not in out
+    assert "area:" not in out and "[GENERAL]" not in out
     assert "[FAIL] harness.toml: [[areas]]" in out
 
 
@@ -405,16 +571,33 @@ def test_unknown_flag_is_refused(plan: Plan) -> None:
     assert rc == 2 and out == ""
 
 
-def test_make_status_passes_the_flags(plan: Plan) -> None:
-    _project(plan)
-    (plan.root / "harness").symlink_to(TOOLKIT / "lib")
-    shutil.copy(TOOLKIT / "templates" / "Makefile", plan.root / "Makefile")
-    res = subprocess.run(
-        ["make", "-s", "status", "STATUS_FLAGS=--json"],
-        cwd=plan.root,
-        text=True,
-        capture_output=True,
-        check=False,
+def _make(plan: Plan, *args: str) -> subprocess.CompletedProcess[str]:
+    if not (plan.root / "harness").exists():
+        (plan.root / "harness").symlink_to(TOOLKIT / "lib")
+        shutil.copy(TOOLKIT / "templates" / "Makefile", plan.root / "Makefile")
+    return subprocess.run(
+        ["make", "-s", *args], cwd=plan.root, text=True, capture_output=True, check=False
     )
+
+
+def test_make_status_json_target(plan: Plan) -> None:
+    res = _make(_project(plan), "status-json")
     assert res.returncode == 0, res.stdout + res.stderr
     assert json.loads(res.stdout)["areas"] == ["Input", "Core", "CLI"]
+
+
+def test_make_status_area_target(plan: Plan) -> None:
+    res = _make(_project(plan), "status-area")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert res.stdout == _run(plan, "--by-area")[1]
+    assert "Area INPUT · 1 task" in res.stdout
+
+
+def test_make_status_takes_no_flags(plan: Plan) -> None:
+    _project(plan)
+    plain = _make(plan, "status")
+    assert plain.returncode == 0, plain.stdout + plain.stderr
+    assert plain.stdout == _run(plan)[1]
+    flagged = _make(plan, "status", "STATUS_FLAGS=--json")  # no longer passed on
+    assert flagged.stdout == plain.stdout
+    assert "STATUS_FLAGS" not in (TOOLKIT / "lib" / "harness.mk").read_text()
