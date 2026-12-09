@@ -9,14 +9,29 @@ Issues lane: the issues planned on this branch (docs/plan/issues/) get their own
 block, apart from the phases and their counters, and the shared queue is read
 from GitHub (open issues labelled priority:* and not status:in-progress). Without
 gh or network the queue line says so and the rest prints as usual.
+
+Areas (GitHub Project mirror, opt-in): with `[[areas]]` in harness.toml each task
+line shows its Area (`task_area`: the Area gathering most of its subtasks' files:,
+tests/ ignored, a tie to the first Area listed, no match = Unassigned).
+
+  plan_status.py [--by-area | --json]
+
+--by-area groups the tasks by Area (Unassigned last) instead of by phase; it needs
+[[areas]]. --json prints the plan as data (`plan_json`): phases, tasks with their
+Area (null without [[areas]]) and subtasks, and the issues. Invalid [[areas]] (or an
+unreadable harness.toml) fail closed: --by-area / --json exit 1, the plain view
+prints without any Area and names an [[areas]] error.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
+import posixpath
 import subprocess
 import sys
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +42,7 @@ import _harness
 import _pr
 import _releases
 import _resume
+import _session_launch
 import _stack
 from _status import Kind, paint
 
@@ -42,6 +58,9 @@ TAGS: dict[str, tuple[str, Kind | None]] = {
     "pending": ("[TODO]", None),
 }
 GATE = "./harness/review_with_codex.sh"
+UNASSIGNED = _config.UNASSIGNED
+JSON_SCHEMA = 1
+TESTS_DIR = "tests"  # files under it never decide an Area
 
 
 def _verdict(path: Path) -> str:
@@ -92,13 +111,13 @@ def _shows_task_flow(pid: str) -> bool:
     return sealed and _harness.phase_flow(pid) == _harness.TASK_FLOW
 
 
-def _task_line(task: Item) -> str:
+def _task_line(task: Item, area: str | None = None) -> str:
     line = f"  {task['id']} {task['title']} · {task['status'].replace('_', ' ')}"
     if _shows_task_flow(str(task["phase"])):
         gate = _verdict(_harness.task_review(task["id"])) or "—"
         close = _verdict(_harness.task_close(task["id"])) or "—"
         line += f" · task gate: {gate} · close: {close}"
-    return line
+    return f"{line} · area: {area}" if area else line
 
 
 def _sub_line(sub: Item) -> str:
@@ -149,15 +168,144 @@ def _also_lines() -> list[str]:
     ]
 
 
-def _tree(data: Item) -> list[str]:
+def _header() -> list[str]:
     roadmap = f"Roadmap    {_gate_state(_harness.ROADMAP_REVIEW, 'ROADMAP_APPROVED')}"
-    lines = [*_stack_lines(), *_release_lines(), roadmap, ""]
+    return [*_stack_lines(), *_release_lines(), roadmap, ""]
+
+
+def _tree(data: Item, by_task: dict[str, str]) -> list[str]:
+    lines = _header()
     for phase in data["phases"]:
         lines.append(_phase_line(data, phase))
         for task in (t for t in data["features"] if t["phase"] == phase["id"]):
-            lines.append(_task_line(task))
+            lines.append(_task_line(task, by_task.get(str(task["id"]))))
             lines += [_sub_line(s) for s in task["subtasks"]]
     return lines
+
+
+def _area_tree(data: Item, areas: Sequence[_config.Area], by_task: dict[str, str]) -> list[str]:
+    """`--by-area`: the tasks grouped by Area, in the configured order, Unassigned last."""
+    lines = _header()
+    for name in [*(a.name for a in areas), UNASSIGNED]:
+        tasks = [t for t in data["features"] if by_task.get(str(t["id"])) == name]
+        if not tasks:
+            continue
+        lines.append(f"Area {name} · {len(tasks)} task{'s' * (len(tasks) != 1)}")
+        for task in tasks:
+            status = str(task["status"]).replace("_", " ")
+            lines.append(f"  {task['id']} {task['title']} · phase {task['phase']} · {status}")
+            lines += [_sub_line(s) for s in task["subtasks"]]
+    return lines
+
+
+# ── Areas (GitHub Project mirror) ────────────────────────────────────────────
+
+
+def _area_path(raw: str) -> str | None:
+    """The project-relative path that may decide an Area: None for tests/ and for a
+    path outside the project."""
+    path = posixpath.normpath(raw)
+    if path in (".", "..") or path.startswith(("/", "../")):
+        return None
+    return None if path.split("/", 1)[0] == TESTS_DIR else path
+
+
+def _area_index(path: str, areas: Sequence[_config.Area]) -> int | None:
+    """The first Area (in the configured order) whose globs match the path."""
+    for index, area in enumerate(areas):
+        if any(_session_launch.matches(path, glob) for glob in area.paths):
+            return index
+    return None
+
+
+def task_area(files: Iterable[str], areas: Sequence[_config.Area]) -> str | None:
+    """The Area of a task from its subtasks' files: the one that gathers most distinct
+    files (each counts for its first matching Area; tests/ are ignored), a tie to the
+    first Area listed, Unassigned when none matches; None without Areas (opt-in).
+    Pure: no I/O, the single rule for `make status` and the Project sync."""
+    if not areas:
+        return None
+    counts = [0] * len(areas)
+    for path in dict.fromkeys(p for p in map(_area_path, files) if p is not None):
+        index = _area_index(path, areas)
+        if index is not None:
+            counts[index] += 1
+    best = max(counts)
+    return areas[counts.index(best)].name if best else UNASSIGNED
+
+
+def _unit_files(unit: Item) -> list[str]:
+    return [str(f) for sub in unit.get("subtasks") or [] for f in sub.get("files") or []]
+
+
+def plan_areas(data: Item, areas: Sequence[_config.Area]) -> dict[str, str]:
+    """Task id (and issue id) -> its Area, from feature_list.json data; {} without Areas."""
+    if not areas:
+        return {}
+    units = [*data.get("features", []), *data.get("issues", [])]
+    return {str(u["id"]): task_area(_unit_files(u), areas) or UNASSIGNED for u in units}
+
+
+def _sub_json(sub: Item) -> Item:
+    return {
+        "id": sub["id"],
+        "title": sub.get("title", ""),
+        "status": sub.get("status", "pending"),
+        "files": list(sub.get("files") or []),
+    }
+
+
+def _task_json(task: Item, area: str | None) -> Item:
+    return {
+        "id": task["id"],
+        "title": task.get("title", ""),
+        "status": task.get("status", "pending"),
+        "area": area,
+        "subtasks": [_sub_json(s) for s in task.get("subtasks") or []],
+    }
+
+
+def _issue_json(issue: Item, area: str | None) -> Item:
+    subs = issue.get("subtasks") or []
+    return {
+        "id": issue["id"],
+        "number": issue.get("number"),
+        "title": issue.get("title", ""),
+        "type": issue.get("type", ""),
+        "priority": issue.get("priority", ""),
+        "done": sum(s.get("status") == "done" for s in subs),
+        "total": len(subs),
+        "area": area,
+        "subtasks": [_sub_json(s) for s in subs],
+    }
+
+
+def plan_json(data: Item, areas: Sequence[_config.Area]) -> Item:
+    """The plan as data (`--json`): phase / task / subtask with status and Area. Reads
+    the phase verdicts under progress/, so it runs from the project root."""
+    by_unit = plan_areas(data, areas)
+    phases = []
+    for phase in data.get("phases", []):
+        pid = str(phase["id"])
+        subs = _subs(data, pid)
+        tasks = [t for t in data.get("features", []) if t["phase"] == pid]
+        phases.append(
+            {
+                "id": pid,
+                "title": phase.get("title", ""),
+                "verdict": _verdict(_harness.phase_review(pid)),
+                "done": sum(_complete(s, pid) for s in subs),
+                "total": len(subs),
+                "tasks": [_task_json(t, by_unit.get(str(t["id"]))) for t in tasks],
+            }
+        )
+    issues = [_issue_json(i, by_unit.get(str(i["id"]))) for i in data.get("issues", [])]
+    return {
+        "schema": JSON_SCHEMA,
+        "areas": [a.name for a in areas],
+        "phases": phases,
+        "issues": issues,
+    }
 
 
 def _summary(data: Item) -> str:
@@ -705,26 +853,65 @@ def next_step(data: Item, queue: list[Item] | None = None) -> str:
     return _breakdown_next(data, phase["id"]) if phase else "all planned work is done"
 
 
-def main() -> int:
+def _load_areas() -> tuple[tuple[_config.Area, ...], _config.ConfigError | None]:
+    """(the project's Areas, the error that voids them): never raises."""
+    try:
+        return _config.load_areas(Path.cwd()), None
+    except _config.ConfigError as exc:
+        return (), exc
+
+
+def _args(argv: list[str]) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(prog="plan_status.py", description="make status")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--by-area", action="store_true", help="group the tasks by Area")
+    mode.add_argument("--json", action="store_true", help="print the plan as data")
+    return ap.parse_args(argv)
+
+
+def _text(data: Item, areas: tuple[_config.Area, ...], by_area: bool) -> list[str]:
+    by_task = plan_areas(data, areas)
+    if not data["phases"]:
+        lines = [*_stack_lines(), *_release_lines(), "No phases planned yet."]
+    elif by_area:
+        lines = [*_area_tree(data, areas, by_task), "─" * 60, _summary(data)]
+    else:
+        lines = [*_tree(data, by_task), "─" * 60, _summary(data)]
+    # Only a project that uses the issues lane (docs/plan/issues/, shipped with new
+    # projects and added by --migrate) asks GitHub: the others stay offline as before.
+    lane = (_harness.FEATURES_FILE.parent / "docs/plan/issues").is_dir()
+    queue = github_queue() if lane else None
+    lines += _issues_tree(data) + (_queue_lines(data, queue) if lane else [])
+    return [*lines, "", *_also_lines(), paint(f"Next: {next_step(data, queue)}", "SKIP", OUT)]
+
+
+def main(argv: list[str]) -> int:
+    args = _args(argv)
     if not _harness.FEATURES_FILE.exists():
         print("No feature_list.json (run: make plan)", file=sys.stderr)
         return 1
     data = _harness.plan_data()
     data.setdefault("phases", [])
     data.setdefault("features", [])
-    if data["phases"]:
-        lines = [*_tree(data), "─" * 60, _summary(data)]
-    else:
-        lines = [*_stack_lines(), *_release_lines(), "No phases planned yet."]
-    # Only a project that uses the issues lane (docs/plan/issues/, shipped with new
-    # projects and added by --migrate) asks GitHub: the others stay offline as before.
-    lane = (_harness.FEATURES_FILE.parent / "docs/plan/issues").is_dir()
-    queue = github_queue() if lane else None
-    lines += _issues_tree(data) + (_queue_lines(data, queue) if lane else [])
-    lines += ["", *_also_lines(), paint(f"Next: {next_step(data, queue)}", "SKIP", OUT)]
+    areas, error = _load_areas()
+    if error and (args.json or args.by_area):  # fail closed: no Area rather than a wrong one
+        print(f"[FAIL] {error}", file=sys.stderr)
+        return 1
+    if args.by_area and not areas:
+        print(f"[FAIL] --by-area needs [[areas]] in {_config.CONFIG_FILE}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(plan_json(data, areas), indent=2))
+        return 0
+    lines = _text(data, areas, args.by_area)
+    # The plain view still guides the work, without any Area. Only an [[areas]] error
+    # is named: a file that cannot be read prints as before.
+    if isinstance(error, _config.AreasError):
+        warn = paint(f"[FAIL] {error} (no Area shown until it is fixed)", "FAIL", OUT)
+        lines.insert(len(lines) - 1, warn)
     print("\n".join(lines))
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

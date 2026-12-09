@@ -13,8 +13,9 @@ plan:
 	python3 harness/sync_plan.py
 
 # The whole plan at a glance: done / in progress / pending, gates, next step.
+# With [[areas]] in harness.toml: make status STATUS_FLAGS=--by-area (or --json).
 status:
-	@python3 harness/plan_status.py
+	@python3 harness/plan_status.py $(STATUS_FLAGS)
 
 # Read-only static status view (issue #47): gates, attempts, timings, evidence
 # links, optional token cost. Writes only to stdout or --out; never a gate.

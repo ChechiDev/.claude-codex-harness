@@ -321,6 +321,58 @@ the files under it. An unknown key or invalid value fails closed. `high_risk_mod
 and `high_risk_effort` are **obsolete**: still accepted, ignored, with a WARN from the
 launcher; remove them when convenient. The launcher never creates the worktree.
 
+## Plan Areas (`harness.toml` `[[areas]]`)
+
+Opt-in. Each Area is a name and the path globs it owns, in order (the order breaks
+ties). They label the plan's tasks in `make status` and, later, the Area field of the
+GitHub Project mirror:
+
+```toml
+[[areas]]
+name = "Input"
+paths = ["src/parser/**", "src/validator/**"]
+
+[[areas]]
+name = "Core"
+paths = ["src/graph/**", "src/models/**"]
+
+[[areas]]
+name = "CLI"
+paths = ["src/cli/**", "main.py"]
+```
+
+A task's Area comes from the `files:` of its subtasks (the plan format does not
+change, there is no override in it):
+
+- each distinct file counts once, for the first Area whose `paths` match it;
+  files under `tests/` and paths outside the project are ignored;
+- the Area with most files wins; a tie goes to the Area listed first;
+- no file matches (only tests, only files outside every Area's `paths`, or no
+  subtasks yet): `Unassigned`.
+
+Globs work as in `[sessions] high_risk_paths`: `*` and `?` stay within one path
+segment, `**` crosses them, a glob that names a directory covers the files under it;
+only `*`, `?` and `**` are glob syntax. Issues of the issues lane get an Area by the
+same rule (in `--json`).
+
+Without `[[areas]]` nothing changes: no Area in `make status`, `--by-area` is
+refused. With them, `make status` adds `· area: <name>` to each task line,
+`make status STATUS_FLAGS=--by-area` groups the tasks by Area (Unassigned last, empty
+Areas omitted), and `make status STATUS_FLAGS=--json` prints the plan as data
+(phases, tasks with `area`, subtasks with `files`, issues; `area` is `null` without
+Areas).
+
+**Fails closed.** `[[areas]]` must be an array of tables with exactly `name` and
+`paths`: a one-line name of 1-50 characters (no surrounding spaces), unique ignoring
+case and never `Unassigned`; a non-empty list of project-relative globs. Anything
+else (an empty `areas = []`, an unknown key, `[..]`/`{..}` in a glob, `/abs` or
+`..`), a name with a line break, or a `harness.toml` that cannot be read (a
+dangling link included) is a config error: `--by-area` and `--json` exit 1 with
+`[FAIL]`; the plain `make status` still prints, without any Area, and names an
+`[[areas]]` error (a file that cannot be read prints as before). As
+every section, invalid `[[areas]]` make the gates that read `harness.toml` fail
+closed too.
+
 ## Environment variables
 
 | Variable | Values | Default | Read by |

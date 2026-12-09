@@ -50,6 +50,14 @@
                                          high_risk_model / high_risk_effort are obsolete:
                                          accepted and ignored (the launcher warns).
 
+  [[areas]]                              Areas of the plan (GitHub Project mirror), in order:
+  name = "Input"                         a task's Area is the one whose `paths` gather most
+  paths = ["src/parser/**"]              of its subtasks' files: (tests/ ignored; a tie goes
+                                         to the first Area listed; no match = Unassigned).
+                                         Globs as high_risk_paths. Unknown keys, an empty
+                                         list, a duplicate or reserved name fail closed.
+                                         Without [[areas]] nothing changes (opt-in).
+
 The gates ignore the old HARNESS_CODEX_* / HARNESS_GH / HARNESS_AUTO_PR environment
 overrides (issue #90): these values live here, where Claude cannot change them.
 
@@ -92,10 +100,18 @@ CODEX_EFFORTS = ("low", "medium", "high", "xhigh")
 RE_RULE_NAME = re.compile(r"^[a-z][a-z0-9-]{0,39}$")
 RULE_KEYS = frozenset({"codex_effort", "checklists"})
 SURFACE_KEYS = RULE_KEYS | {"paths"}
+# Areas of the plan (GitHub Project mirror): the name of a task with no matching file.
+UNASSIGNED = "Unassigned"
+AREA_KEYS = frozenset({"name", "paths"})
+AREA_NAME_MAX = 50
 
 
 class ConfigError(Exception):
     """harness.toml exists but cannot be trusted: the harness fails closed."""
+
+
+class AreasError(ConfigError):
+    """The [[areas]] of harness.toml are invalid (the rest of the file may be fine)."""
 
 
 @dataclass(frozen=True)
@@ -117,6 +133,14 @@ DEFAULT_SURFACE_RULES: dict[str, ReviewRule] = {
     "data": ReviewRule("", ("data",)),
     "migrations": ReviewRule("xhigh", ("migrations",)),
 }
+
+
+@dataclass(frozen=True)
+class Area:
+    """One Area of the plan: its name and the project-relative globs it owns."""
+
+    name: str
+    paths: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -142,6 +166,7 @@ class Config:
     review_surfaces: dict[str, ReviewRule] = field(
         default_factory=lambda: dict(DEFAULT_SURFACE_RULES)
     )
+    areas: tuple[Area, ...] = ()  # [[areas]], in order; () = off
 
     @property
     def needs_ticket(self) -> bool:
@@ -361,6 +386,56 @@ def _review_rules(review: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _area_name(table: dict[str, Any], seen: set[str]) -> str:
+    name = table.get("name")
+    if (
+        not isinstance(name, str)
+        or not name.strip()
+        or name != name.strip()
+        or len(name) > AREA_NAME_MAX
+        or any(unicodedata.category(c)[0] == "C" or c in "\u2028\u2029" for c in name)
+    ):
+        raise AreasError(
+            f"{CONFIG_FILE}: [[areas]] name must be a one-line string of 1-{AREA_NAME_MAX} "
+            "characters, without surrounding spaces"
+        )
+    if name.casefold() == UNASSIGNED.casefold():
+        raise AreasError(f"{CONFIG_FILE}: [[areas]] name {name!r} is reserved")
+    if name.casefold() in seen:
+        raise AreasError(f"{CONFIG_FILE}: [[areas]] duplicate area name {name!r}")
+    seen.add(name.casefold())
+    return name
+
+
+def _area(table: object, seen: set[str]) -> Area:
+    if not isinstance(table, dict):
+        raise AreasError(f"{CONFIG_FILE}: [[areas]] must be an array of tables")
+    unknown = set(table) - AREA_KEYS
+    if unknown:
+        raise AreasError(f"{CONFIG_FILE}: [[areas]] unknown key(s) {sorted(unknown)}")
+    name = _area_name(table, seen)
+    raw = table.get("paths")
+    paths = [_risk_glob(g) for g in raw] if isinstance(raw, list) and raw else [None]
+    if None in paths:
+        raise AreasError(
+            f"{CONFIG_FILE}: [[areas]] {name}: paths must be a non-empty list of "
+            "project-relative globs (* ? ** only)"
+        )
+    return Area(name, tuple(p for p in paths if p is not None))
+
+
+def _areas(data: dict[str, Any]) -> tuple[Area, ...]:
+    if "areas" not in data:
+        return ()
+    tables = data["areas"]
+    if not isinstance(tables, list):
+        raise AreasError(f"{CONFIG_FILE}: [[areas]] must be an array of tables")
+    if not tables:
+        raise AreasError(f"{CONFIG_FILE}: [[areas]] must list at least one area")
+    seen: set[str] = set()
+    return tuple(_area(table, seen) for table in tables)
+
+
 def _section(data: dict[str, Any], name: str) -> dict[str, Any] | None:
     section = data.get(name)
     if section is None:
@@ -370,15 +445,49 @@ def _section(data: dict[str, Any], name: str) -> dict[str, Any] | None:
     return section
 
 
+def _data(root: Path) -> dict[str, Any] | None:
+    """The parsed file, or None when it is absent. Raises ConfigError."""
+    path = root / CONFIG_FILE
+    if not _is_file(path):
+        return None
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    # TOMLDecodeError, UnicodeDecodeError, int limits; deep nesting: RecursionError
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ConfigError(f"{CONFIG_FILE} is unreadable: {exc}") from exc
+
+
+def _is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError as exc:  # e.g. a link into a directory the caller cannot traverse
+        raise ConfigError(f"{CONFIG_FILE} cannot be checked: {exc}") from exc
+
+
+def _not_a_file(path: Path) -> bool:
+    """Something is there (a dangling link, a directory) but no regular file."""
+    try:
+        return (path.exists() or path.is_symlink()) and not path.is_file()
+    except OSError as exc:  # e.g. a link into a directory the caller cannot traverse
+        raise ConfigError(f"{CONFIG_FILE} cannot be checked: {exc}") from exc
+
+
+def load_areas(root: Path) -> tuple[Area, ...]:
+    """Only the [[areas]] of the project (() without them): a reader of the plan's
+    Areas does not fail on another section. Raises AreasError for invalid [[areas]],
+    ConfigError for a file that cannot be read (a dangling link or a directory there
+    is not an absent file: it fails closed)."""
+    if _not_a_file(root / CONFIG_FILE):
+        raise ConfigError(f"{CONFIG_FILE} is not a readable file")
+    data = _data(root)
+    return () if data is None else _areas(data)
+
+
 def load(root: Path) -> Config:
     """The project's config; defaults when the file is absent. Raises ConfigError."""
-    path = root / CONFIG_FILE
-    if not path.is_file():
+    data = _data(root)
+    if data is None:
         return Config()
-    try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
-        raise ConfigError(f"{CONFIG_FILE} is unreadable: {exc}") from exc
     scope = _section(data, "scope") or {}
     git = _section(data, "git")
     git_values: dict[str, Any] = {} if git is None else {**_git(git), **_pr(git)}
@@ -395,6 +504,7 @@ def load(root: Path) -> Config:
         gh=_gh(pr),
         **_codex(_section(data, "codex") or {}),
         **_sessions(_section(data, "sessions") or {}),
+        areas=_areas(data),
         **git_values,
     )
 
