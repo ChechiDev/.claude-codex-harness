@@ -340,6 +340,14 @@ The leader shows `make status` and waits. When a task's PR is merged, the next
 task starts from `main`. When a phase is done, the leader breaks down the next
 one (step 3).
 
+With [Areas](configuration.md#plan-areas-harnesstoml-areas) in `harness.toml`, each
+task line also names its Area, and two views help to follow the plan by Area:
+
+```bash
+make status STATUS_FLAGS=--by-area   # the tasks grouped by Area, Unassigned last
+make status STATUS_FLAGS=--json      # the plan as data: phases, tasks (area), subtasks, issues
+```
+
 ## 8b. Resume after an interruption
 
 After a crash, a closed session or a failed step, nothing has to be remembered:
