@@ -324,8 +324,8 @@ launcher; remove them when convenient. The launcher never creates the worktree.
 ## Plan Areas (`harness.toml` `[[areas]]`)
 
 Opt-in. Each Area is a name and the path globs it owns, in order (the order breaks
-ties). They label the plan's tasks in `make status` and, later, the Area field of the
-GitHub Project mirror:
+ties). They label the plan's tasks in `make status` and the Area field of the
+GitHub Project mirror (`make project-sync`, below):
 
 ```toml
 [[areas]]
@@ -373,6 +373,83 @@ dangling link included) is a config error: `--by-area` and `--json` exit 1 with
 `[[areas]]` error (a file that cannot be read prints as before). As
 every section, invalid `[[areas]]` make the gates that read `harness.toml` fail
 closed too.
+
+## GitHub Project mirror (`harness.toml` `[project]`)
+
+Opt-in. `make project-sync` mirrors the plan into a GitHub Project (Projects v2):
+one way (plan in git → Project; it never reads the Project to change the plan),
+deterministic, no model and 0 tokens.
+
+```toml
+[project]
+owner = "acme"     # the Project's owner: a user or organization login
+number = 7         # github.com/users/acme/projects/7 (or orgs/acme/projects/7)
+timeout = 30       # seconds per gh call (1-600, default 30)
+```
+
+The `gh` it runs is `[pr] gh`; it needs the `project` scope (`gh auth refresh -s
+project`). Without `[project]`, `make project-sync` says so and exits 0.
+
+**Items** are the plan's phases and tasks. Subtasks are not items: they are a
+`- [x]`/`- [ ]` checklist in their task's body and the `Subtasks` field (`3/5`).
+Issues of the issues lane are not mirrored (they already are GitHub issues).
+
+**Fields**, created when missing (never removed; the views are yours, set by hand in
+the web):
+
+| Field | Type | Value |
+|---|---|---|
+| Title | (item) | `1.2 <task title>` / `Phase 01 — <title>` |
+| Status | single select | Planned, In progress, In review, Done, Closed, Superseded |
+| Level | single select | Phase, Task |
+| Phase | text | the phase id |
+| Subtasks | text | complete/total |
+| Gate | text | the last gate round in `progress/review_history/` (`code 1.2.3: APPROVED`) |
+| PR | text | `#12`: the task branch's latest PR in this repo (`gh pr list`; forks ignored), or the merge commit's |
+| Started | date | first commit of the task branch, or its first close commit (git) |
+| Finished | date | merge commit of the branch on the base, else the task-close / phase-close commit (git) |
+| Rounds | number | review rounds recorded in `progress/review_history/` |
+| Plan ID | text | `01`, `1.2` |
+| Area | single select | the `[[areas]]` names + `Unassigned`; only with `[[areas]]` |
+
+**Status.** A task: *Planned* (no subtask started) · *In progress* · *In review*
+(every subtask complete; its task-close gate pending or its PR open) · *Done*
+(closed, not merged yet) · *Closed* (closed and merged, or no branch left to merge).
+A phase: the same with its phase-close gate; *Closed* once every task is Closed.
+*Superseded*: an item the plan no longer has.
+
+**Re-plans.** After a re-plan or a renumbering an item is paired with the plan by
+1) the task's branch or PR, 2) its title at the same level; an item left unpaired
+becomes *Superseded* (never deleted) and the unit gets a new item. The map item →
+plan unit lives in git, one file per item: `progress/project_items/<item>.json`
+(several machines never write the same file for different items; commit it with the
+rest of `progress/`).
+
+**Idempotent and safe.** A run with nothing to change makes no write call.
+`PROJECT_SYNC_FLAGS=--dry-run` prints what it would do and writes nothing;
+`--timeout N` overrides `timeout`; `-v` logs each call. A gh failure stops the run
+with exit 1; every item already created is in the map (atomic writes), and the next
+run resumes without duplicates: each item's body ends with a hidden marker
+(`<!-- project-sync: Task 1.2 -->`), so an item created on GitHub but missing from the
+map (an answer lost to a timeout, or a map not yet committed on another machine) is
+adopted instead of created again; two such items for one unit stop the sync until you
+delete the extra one. A partial read of the Project (GraphQL errors, a missing page)
+fails before any write. If `gh pr list` fails, the PR field and any Status that
+depends on an open PR are left as they are (WARN). Plan text is untrusted: titles
+become one line, `@mentions` are neutralized, checklist titles are escaped (no
+Markdown links or images), every value goes to gh as `--flag=value` (no shell), and
+the map directory must not be a symbolic link.
+
+**Fails closed.** `[project]` must have exactly `owner` (a login), `number` (an
+integer ≥ 1) and optionally `timeout`; anything else, a stale `feature_list.json`
+(run `make plan`), an invalid map file, a field of the wrong type, or a single
+select field missing an option (a new Project's `Status` has only Todo / In Progress
+/ Done: add Planned, In review, Closed and Superseded in the web first) stops the
+sync with `[FAIL]` and exit 1 before any write. An Area name with a comma or a `"`
+cannot be created by gh: create the option by hand or rename the Area.
+
+The gates do not call it yet: that comes with delivery 3 (a WARN with a timeout at
+the end of the plan, code, task-close and phase-close gates). Run it by hand.
 
 ## Environment variables
 

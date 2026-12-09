@@ -58,6 +58,13 @@
                                          list, a duplicate or reserved name fail closed.
                                          Without [[areas]] nothing changes (opt-in).
 
+  [project]                              GitHub Project mirror (`make project-sync`, opt-in):
+  owner = "acme"                         the Project's owner (user or org login)
+  number = 7                             the Project's number (github.com/.../projects/7)
+  timeout = 30                           seconds per gh call (1-600, default 30). Unknown
+                                         keys fail closed. Without [project] the sync is a
+                                         no-op. gh is the [pr] gh above.
+
 The gates ignore the old HARNESS_CODEX_* / HARNESS_GH / HARNESS_AUTO_PR environment
 overrides (issue #90): these values live here, where Claude cannot change them.
 
@@ -104,6 +111,11 @@ SURFACE_KEYS = RULE_KEYS | {"paths"}
 UNASSIGNED = "Unassigned"
 AREA_KEYS = frozenset({"name", "paths"})
 AREA_NAME_MAX = 50
+# GitHub Project mirror: a user or organization login, and the per-call gh timeout.
+RE_LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
+PROJECT_KEYS = frozenset({"owner", "number", "timeout"})
+DEFAULT_PROJECT_TIMEOUT = 30
+PROJECT_TIMEOUT_MAX = 600
 
 
 class ConfigError(Exception):
@@ -141,6 +153,16 @@ class Area:
 
     name: str
     paths: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ProjectConfig:
+    """[project]: the GitHub Project the plan is mirrored into (`make project-sync`)."""
+
+    owner: str
+    number: int
+    timeout: int = DEFAULT_PROJECT_TIMEOUT
+    gh: str = "gh"
 
 
 @dataclass(frozen=True)
@@ -481,6 +503,43 @@ def load_areas(root: Path) -> tuple[Area, ...]:
         raise ConfigError(f"{CONFIG_FILE} is not a readable file")
     data = _data(root)
     return () if data is None else _areas(data)
+
+
+def _positive(section: dict[str, Any], key: str, top: int, default: int | None) -> int:
+    value = section.get(key, default)
+    # bool is an int subclass: `number = true` is a mistake, not 1.
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= top:
+        raise ConfigError(f"{CONFIG_FILE}: [project] {key} must be an integer from 1 to {top}")
+    return value
+
+
+def _project(section: dict[str, Any], gh: str) -> ProjectConfig:
+    unknown = set(section) - PROJECT_KEYS
+    if unknown:
+        raise ConfigError(f"{CONFIG_FILE}: [project] unknown key(s) {sorted(unknown)}")
+    owner = section.get("owner")
+    if not isinstance(owner, str) or not RE_LOGIN.fullmatch(owner):
+        raise ConfigError(f"{CONFIG_FILE}: [project] owner must be a GitHub user or org login")
+    return ProjectConfig(
+        owner=owner,
+        number=_positive(section, "number", 10**9, None),
+        timeout=_positive(section, "timeout", PROJECT_TIMEOUT_MAX, DEFAULT_PROJECT_TIMEOUT),
+        gh=gh,
+    )
+
+
+def load_project(root: Path) -> ProjectConfig | None:
+    """Only [project] (and the [pr] gh it calls), or None without it: the mirror is
+    opt-in. Raises ConfigError for an invalid section or a file that cannot be read."""
+    if _not_a_file(root / CONFIG_FILE):
+        raise ConfigError(f"{CONFIG_FILE} is not a readable file")
+    data = _data(root)
+    if data is None or "project" not in data:
+        return None
+    section = data["project"]
+    if not isinstance(section, dict):
+        raise ConfigError(f"{CONFIG_FILE}: [project] must be a table")
+    return _project(section, _gh(_section(data, "pr") or {}))
 
 
 def load(root: Path) -> Config:

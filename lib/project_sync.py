@@ -1,0 +1,1223 @@
+#!/usr/bin/env python3
+"""`make project-sync`: mirror the plan into a GitHub Project (one way, deterministic).
+
+The plan in git is the source of truth; the Project is a view of it. Nothing here
+reads the Project to change the plan, and no model runs: 0 tokens.
+
+Opt-in: `[project]` in harness.toml (owner, number, timeout; gh is `[pr] gh`).
+Without it the sync says so and exits 0.
+
+Items are the plan's phases and tasks (subtasks are a checklist in their task's body
+and the `Subtasks` field, "3/5"). Fields (created when missing, never removed; views
+are the human's, set by hand in the web):
+
+  Status    Planned | In progress | In review | Done | Closed | Superseded
+  Level     Phase | Task          Phase     the phase id      Subtasks  done/total
+  Gate      the last gate round   PR        #n of the task    Rounds    review rounds
+  Started   first commit (git)    Finished  merge or close (git)
+  Plan ID   the plan id           Area      [[areas]] + Unassigned (only with [[areas]])
+
+Status of a task: Planned (nothing started) · In progress (started, not all done) ·
+In review (all done; task-close gate pending or its PR open) · Done (closed, not
+merged) · Closed (closed and merged, or no branch left to merge). A phase: the same
+with the phase-close gate, Closed once every task is Closed. Superseded: an item the
+plan no longer has (a re-plan); it is never deleted.
+
+Pairing after a re-plan or renumbering: by the task's branch or PR, then by title at
+the same level; an item left unpaired becomes Superseded and the plan unit gets a new
+item. The map item -> plan unit lives in git, one file per item under
+progress/project_items/<item>.json (no two machines write the same file for
+different items; a renumber rewrites only the files of the items it moves).
+
+Idempotent: a run with nothing to change makes no write call and touches no file.
+A gh failure stops the run; every item already created is in the map (atomic
+writes), so the next run resumes without duplicates.
+
+  project_sync.py [--dry-run] [--timeout SECONDS] [-v]
+
+Exit: 0 synced, up to date, or no [project]; 1 a failure (config, plan index, gh,
+Project schema); 2 usage.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unicodedata
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any
+
+import _config
+import _harness
+import _resume
+import plan_status
+from _status import say
+
+LOG = logging.getLogger("project_sync")
+Value = str | float | None
+Runner = Callable[[Sequence[str], float], "Result"]
+
+PLANNED, IN_PROGRESS, IN_REVIEW, DONE, CLOSED, SUPERSEDED = (
+    "Planned",
+    "In progress",
+    "In review",
+    "Done",
+    "Closed",
+    "Superseded",
+)
+STATUSES = (PLANNED, IN_PROGRESS, IN_REVIEW, DONE, CLOSED, SUPERSEDED)
+PHASE, TASK = "Phase", "Task"
+TEXT, SINGLE_SELECT, DATE, NUMBER = "TEXT", "SINGLE_SELECT", "DATE", "NUMBER"
+MAP_DIR = Path("progress/project_items")
+MAP_SCHEMA = 1
+RE_NODE_ID = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
+RE_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+RE_MENTION = re.compile(r"@(?=[A-Za-z0-9])")
+RE_MARKDOWN = re.compile(r"[\\`*_{}\[\]()<>#+!|~]")
+RE_SECRET = re.compile(r"\b(gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,})")
+RE_ROUND = re.compile(
+    r"^## Round \d+: (\S+) gate, (\S+) \((\d{4}-\d{2}-\d{2} \d{2}:\d{2})\)", re.MULTILINE
+)
+RE_PR_MERGE = re.compile(r"^Merge pull request #(\d+) from [^/\s]+/(\S+)$")
+RE_BRANCH_MERGE = re.compile(r"^Merge branch '([^']+)'")
+TITLE_MAX = 256
+DEFAULT_BASES = ("main", "master")
+ERR_MAX = 300
+MAX_PAGES = 100
+NOTICE = "Mirrored from the plan by `make project-sync`; edits here are overwritten."
+
+QUERY = """
+query($owner: String!, $number: Int!, $cursor: String) {
+  repositoryOwner(login: $owner) {
+    ... on ProjectV2Owner {
+      projectV2(number: $number) {
+        id
+        fields(first: 100) {
+          pageInfo { hasNextPage }
+          nodes {
+            ... on ProjectV2FieldCommon { id name dataType }
+            ... on ProjectV2SingleSelectField { options { id name } }
+          }
+        }
+        items(first: 100, after: $cursor) {
+          pageInfo { hasNextPage endCursor }
+          nodes {
+            id
+            isArchived
+            content { __typename ... on DraftIssue { id title body } }
+            fieldValues(first: 100) {
+              pageInfo { hasNextPage }
+              nodes {
+                __typename
+                ... on ProjectV2ItemFieldTextValue {
+                  text field { ... on ProjectV2FieldCommon { name } }
+                }
+                ... on ProjectV2ItemFieldNumberValue {
+                  number field { ... on ProjectV2FieldCommon { name } }
+                }
+                ... on ProjectV2ItemFieldDateValue {
+                  date field { ... on ProjectV2FieldCommon { name } }
+                }
+                ... on ProjectV2ItemFieldSingleSelectValue {
+                  name field { ... on ProjectV2FieldCommon { name } }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+
+class SyncError(Exception):
+    """The sync cannot go on: the message says why (and what the human does)."""
+
+
+# ── text ─────────────────────────────────────────────────────────────────────
+
+
+def one_line(text: str, limit: int = TITLE_MAX) -> str:
+    """Untrusted plan text as one line: control and separator characters become
+    spaces, @mentions are neutralized (no notification from a mirror), capped."""
+    chars = (" " if unicodedata.category(c)[0] in "CZ" else c for c in text)
+    flat = " ".join("".join(chars).split())
+    return RE_MENTION.sub("@⁠", flat)[:limit]
+
+
+def _same_text(a: str, b: str) -> bool:
+    def norm(s: str) -> str:
+        return "\n".join(line.rstrip() for line in s.replace("\r\n", "\n").split("\n")).strip()
+
+    return norm(a) == norm(b)
+
+
+# ── the plan as the Project should show it ───────────────────────────────────
+
+
+@dataclass(frozen=True)
+class FieldSpec:
+    name: str
+    kind: str
+    options: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Unit:
+    """One phase or task as its item should be. A field missing from `values` is
+    left as it is; a None value is cleared."""
+
+    level: str
+    plan_id: str
+    title: str  # the plan title (one line): the pairing key after a re-plan
+    item_title: str
+    body: str
+    branch: str = ""
+    pr: int | None = None
+    values: dict[str, Value] = field(default_factory=dict)
+
+
+def field_specs(areas: Sequence[_config.Area]) -> list[FieldSpec]:
+    specs = [
+        FieldSpec("Status", SINGLE_SELECT, STATUSES),
+        FieldSpec("Level", SINGLE_SELECT, (PHASE, TASK)),
+        FieldSpec("Phase", TEXT),
+        FieldSpec("Subtasks", TEXT),
+        FieldSpec("Gate", TEXT),
+        FieldSpec("PR", TEXT),
+        FieldSpec("Started", DATE),
+        FieldSpec("Finished", DATE),
+        FieldSpec("Rounds", NUMBER),
+        FieldSpec("Plan ID", TEXT),
+    ]
+    if areas:
+        names = (*(a.name for a in areas), _config.UNASSIGNED)
+        specs.append(FieldSpec("Area", SINGLE_SELECT, names))
+    return specs
+
+
+@dataclass(frozen=True)
+class PullRequest:
+    number: int
+    state: str  # OPEN | CLOSED | MERGED
+    base: str = ""  # the branch it targets ("" unknown)
+
+
+@dataclass(frozen=True)
+class Round:
+    stamp: str
+    gate: str
+    fid: str
+    verdict: str
+
+
+def history_rounds(names: Iterable[str]) -> list[Round]:
+    """The gate rounds recorded in progress/review_history/<name>.md, oldest first."""
+    rounds: list[Round] = []
+    for name in names:
+        text = _read(Path("progress/review_history") / f"{name}.md")
+        rounds += [Round(m[3], m[1], name, m[2]) for m in RE_ROUND.finditer(text)]
+    return sorted(rounds, key=lambda r: r.stamp)  # stable: file order breaks a tie
+
+
+def _read(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def _gate_values(rounds: list[Round]) -> dict[str, Value]:
+    last = rounds[-1] if rounds else None
+    gate = f"{last.gate} {last.fid}: {last.verdict}" if last else None
+    return {"Gate": gate, "Rounds": float(len(rounds)) if rounds else None}
+
+
+class GitFacts:
+    """What git says about the plan's work: close commits, branches and merges. Every
+    query fails soft (no git, no repository: no facts)."""
+
+    def __init__(self) -> None:
+        self.log = self._log()
+        self.refs = set(
+            self._lines("for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes")
+        )
+        self.base = self._base()
+        self.merges = self._merges()
+
+    @staticmethod
+    def _run(*args: str) -> str | None:
+        try:
+            res = subprocess.run(
+                ["git", *args],
+                text=True,
+                capture_output=True,
+                check=False,
+                stdin=subprocess.DEVNULL,
+            )
+        except OSError:
+            return None
+        return res.stdout if res.returncode == 0 else None
+
+    def _lines(self, *args: str) -> list[str]:
+        out = self._run(*args)
+        return [line for line in (out or "").splitlines() if line]
+
+    def _log(self) -> list[tuple[str, str]]:
+        """(date, subject) of every commit on a local or remote branch."""
+        return self._rows("log", "--branches", "--remotes", "--format=%cs%x00%s")
+
+    def _rows(self, *args: str) -> list[tuple[str, str]]:
+        rows = self._lines(*args)
+        return [(d, s) for d, _, s in (row.partition("\0") for row in rows) if RE_DATE.match(d)]
+
+    def _merges(self) -> list[tuple[str, str]]:
+        """(date, subject) of the merge commits on the base's own line, oldest first:
+        only a merge that reached the base counts (never one on another branch)."""
+        if self.base is None:
+            return []
+        args = ("--merges", "--first-parent", "--reverse", "--format=%cs%x00%s", self.base)
+        return self._rows("log", *args)
+
+    def _base(self) -> str | None:
+        head = (
+            self._run("symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD") or ""
+        ).strip()
+        if head:
+            return head
+        return next((b for b in DEFAULT_BASES if f"refs/heads/{b}" in self.refs), None)
+
+    def is_base(self, name: str) -> bool:
+        """A PR's target is the base this sync measures merges against."""
+        if self.base is None:  # git cannot tell: only the conventional default branches
+            return name in DEFAULT_BASES
+        return bool(name) and name == self.base.removeprefix("origin/")
+
+    def ref(self, branch: str) -> str | None:
+        for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}"):
+            if branch and ref in self.refs:
+                return ref
+        return None
+
+    def close_dates(self, sid: str) -> list[str]:
+        tag = f"[{sid}]"
+        return sorted(d for d, s in self.log if tag in s)
+
+    def merge(self, branch: str) -> tuple[str, int | None] | None:
+        """(date, PR number) of the merge of `branch` into the base, from the subject of
+        its merge commit (GitHub's or git's own)."""
+        for date, subject in self.merges:
+            pr = RE_PR_MERGE.match(subject)
+            if pr and pr[2] == branch:
+                return date, int(pr[1])
+            local = RE_BRANCH_MERGE.match(subject)
+            if local and local[1] == branch:
+                return date, None
+        return None
+
+    def first_commit(self, branch: str) -> str | None:
+        ref = self.ref(branch)
+        if ref is None or self.base is None:
+            return None
+        dates = self._lines("log", "--format=%cs", f"{self.base}..{ref}")
+        return min(dates) if dates else None
+
+    def merged(self, branch: str) -> bool | None:
+        """Did the branch reach the base? None when git cannot tell (no ref, no base)."""
+        ref = self.ref(branch)
+        if ref is None or self.base is None:
+            return None
+        return _harness.branch_merged(ref, self.base)
+
+    def last_touch(self, path: Path) -> str | None:
+        out = self._run("log", "-1", "--format=%cs", "--branches", "--remotes", "--", str(path))
+        date = (out or "").strip()
+        return date if RE_DATE.match(date) else None
+
+
+@dataclass(frozen=True)
+class TaskFacts:
+    status: str
+    started: str | None
+    finished: str | None
+    known: bool = True  # False: the status hangs on a PR gh could not list
+
+
+class PlanReader:
+    """The plan (feature_list.json, progress/, git) as Units. Runs from the project root."""
+
+    def __init__(
+        self,
+        data: dict[str, Any],
+        cfg: _config.Config,
+        git: GitFacts,
+        prs: dict[str, PullRequest] | None,
+    ) -> None:
+        self.data, self.cfg, self.git, self.prs = data, cfg, git, prs
+        self.areas = plan_status.plan_areas(data, cfg.areas)
+        self.facts: dict[str, TaskFacts] = {}
+
+    def units(self) -> list[Unit]:
+        out: list[Unit] = []
+        for phase in self.data.get("phases", []):
+            pid = str(phase["id"])
+            tasks = [t for t in self.data.get("features", []) if str(t["phase"]) == pid]
+            task_units = [self._task(t, pid) for t in tasks]
+            out.append(self._phase(phase, pid, tasks))
+            out += task_units
+        return out
+
+    # tasks
+    def _branch(self, tid: str) -> str:
+        try:
+            return _harness.task_branch(tid, self.cfg)
+        except ValueError:
+            return ""
+
+    def _pr(self, branch: str) -> tuple[bool, PullRequest | None]:
+        """(known, the PR): known is False when gh could not list the PRs and git has
+        no merge either, so the PR field is left as it is."""
+        merge = self.git.merge(branch) if branch else None
+        found = self.prs.get(branch) if self.prs is not None and branch else None
+        if found is None and merge and merge[1] is not None:
+            found = PullRequest(merge[1], "MERGED")
+        return (self.prs is not None or found is not None), found
+
+    def _task(self, task: dict[str, Any], pid: str) -> Unit:
+        tid = str(task["id"])
+        subs = [_leaf(s, pid) for s in task.get("subtasks") or []]
+        branch = self._branch(tid)
+        known, pr = self._pr(branch)
+        facts = self._task_facts(tid, pid, subs, branch, pr)
+        self.facts[tid] = facts
+        done = sum(_harness.complete(s) for s in subs)
+        values: dict[str, Value] = {
+            "Status": facts.status,  # dropped below when unknown: left as it is
+            "Level": TASK,
+            "Phase": pid,
+            "Subtasks": f"{done}/{len(subs)}" if subs else None,
+            **_gate_values(history_rounds([tid, *(str(s["id"]) for s in subs)])),
+            "Started": facts.started,
+            "Finished": facts.finished,
+            "Plan ID": tid,
+        }
+        if known:
+            values["PR"] = f"#{pr.number}" if pr else None
+        if not facts.known:
+            del values["Status"]
+        if self.cfg.areas:
+            values["Area"] = self.areas.get(tid, _config.UNASSIGNED)
+        title = one_line(str(task.get("title", "")))
+        lines = [_check(_harness.complete(s), s["id"], s["name"]) for s in subs]
+        body = _body(f"Task {tid} of phase {pid}.", lines, TASK, tid)
+        return Unit(
+            TASK,
+            tid,
+            title,
+            one_line(f"{tid} {title}"),
+            body,
+            branch,
+            pr.number if pr else None,
+            values,
+        )
+
+    def _task_facts(
+        self, tid: str, pid: str, subs: list[dict[str, Any]], branch: str, pr: PullRequest | None
+    ) -> TaskFacts:
+        closes = [d for s in subs for d in self.git.close_dates(str(s["id"]))]
+        first = self.git.first_commit(branch)
+        started = min([*closes, *([first] if first else [])], default=None)
+        proof = self._merge_proof(branch, pr)
+        merged = proof if proof is not None else pr is None or pr.state != "OPEN"
+        status = _task_status(subs, tid, pid, merged, pr)
+        if status not in (DONE, CLOSED):
+            return TaskFacts(status, started, None)
+        # Without the PR list, an open PR could still make it In review: only git's proof
+        # of the merge decides then.
+        known = self.prs is not None or proof is True
+        merge = self.git.merge(branch) if branch and status == CLOSED else None
+        finished = (
+            (merge[0] if merge else None)
+            or self.git.last_touch(_harness.task_close(tid))
+            or max(closes, default=None)
+        )
+        return TaskFacts(status, started, finished, known)
+
+    def _merge_proof(self, branch: str, pr: PullRequest | None) -> bool | None:
+        """Did the task's work reach the base? None when neither GitHub nor git can tell
+        (no branch left: deleted after its merge, or never pushed)."""
+        merged_pr = pr is not None and pr.state == "MERGED"
+        if merged_pr and pr is not None and self.git.is_base(pr.base):
+            return True
+        if branch and self.git.merge(branch):
+            return True
+        merged = self.git.merged(branch)
+        if merged is None and merged_pr:
+            return False  # merged into another branch (staging...), not the base
+        return merged
+
+    # phases
+    def _phase(self, phase: dict[str, Any], pid: str, tasks: list[dict[str, Any]]) -> Unit:
+        subs = [_leaf(s, pid) for t in tasks for s in t.get("subtasks") or []]
+        facts = [self.facts[str(t["id"])] for t in tasks if str(t["id"]) in self.facts]
+        status = _phase_status(pid, subs, [f.status for f in facts])
+        known = status not in (DONE, CLOSED) or all(f.known for f in facts)
+        started = min((f.started for f in facts if f.started), default=None)
+        finished = None
+        if status in (DONE, CLOSED):
+            finished = self.git.last_touch(_harness.phase_close(pid)) or max(
+                (f.finished for f in facts if f.finished), default=None
+            )
+        done = sum(_harness.complete(s) for s in subs)
+        rounds = [replace(r, fid=pid) for r in history_rounds([f"phase-{pid}", pid])]
+        values: dict[str, Value] = {
+            "Status": status,
+            "Level": PHASE,
+            "Phase": pid,
+            "Subtasks": f"{done}/{len(subs)}" if subs else None,
+            **_gate_values(rounds),
+            "PR": None,
+            "Started": started,
+            "Finished": finished,
+            "Plan ID": pid,
+        }
+        if not known:
+            del values["Status"]
+        if self.cfg.areas:
+            values["Area"] = None
+        title = one_line(str(phase.get("title", "")))
+        lines = [_check(_task_complete(t, pid), t["id"], t.get("title", "")) for t in tasks]
+        body = _body(f"Phase {pid}.", lines, PHASE, pid)
+        return Unit(PHASE, pid, title, one_line(f"Phase {pid} — {title}"), body, values=values)
+
+
+def _leaf(sub: dict[str, Any], pid: str) -> dict[str, Any]:
+    return {
+        "id": sub["id"],
+        "status": sub.get("status", "pending"),
+        "phase": pid,
+        "issue": "",
+        "name": str(sub.get("title", "")),
+    }
+
+
+def _check(done: bool, ident: object, title: object) -> str:
+    """A checklist line; the plan's title is literal text, never Markdown."""
+    label = RE_MARKDOWN.sub(r"\\\g<0>", one_line(str(title)))
+    return f"- [{'x' if done else ' '}] {one_line(str(ident), 40)} {label}"
+
+
+def _task_complete(task: dict[str, Any], pid: str) -> bool:
+    subs = [_leaf(s, pid) for s in task.get("subtasks") or []]
+    return bool(subs) and all(_harness.complete(s) for s in subs)
+
+
+def marker(level: str, plan_id: str) -> str:
+    """The unit's identity in its item's body (an HTML comment, not rendered): how an
+    item created on GitHub but missing from the map is found again."""
+    return f"<!-- project-sync: {level} {one_line(plan_id, 40)} -->"
+
+
+def _body(head: str, lines: list[str], level: str, plan_id: str) -> str:
+    parts = [head, "", *lines, ""] if lines else [head, ""]
+    return "\n".join([*parts, f"_{NOTICE}_", marker(level, plan_id)])
+
+
+def _progress(subs: list[dict[str, Any]]) -> str | None:
+    """Planned / In progress while not every subtask is complete, else None."""
+    if subs and all(_harness.complete(s) for s in subs):
+        return None
+    started = any(s["status"] in ("in_progress", "done") or _harness.complete(s) for s in subs)
+    return IN_PROGRESS if started else PLANNED
+
+
+def _task_status(
+    subs: list[dict[str, Any]], tid: str, pid: str, merged: bool, pr: PullRequest | None
+) -> str:
+    early = _progress(subs)
+    if early:
+        return early
+    if not _harness.task_closed(tid, pid) or (pr is not None and pr.state == "OPEN"):
+        return IN_REVIEW
+    return CLOSED if merged else DONE
+
+
+def _phase_status(pid: str, subs: list[dict[str, Any]], tasks: list[str]) -> str:
+    early = _progress(subs)
+    if early:
+        return early
+    if not _harness.phase_closed(pid):
+        return IN_REVIEW
+    return CLOSED if all(t == CLOSED for t in tasks) else DONE
+
+
+# ── the map item -> plan unit (in git) ───────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class Entry:
+    project: str
+    item: str
+    level: str
+    plan_id: str
+    title: str
+    branch: str = ""
+    pr: int | None = None
+    superseded: bool = False
+
+    def as_json(self) -> str:
+        data = {"schema": MAP_SCHEMA, **self.__dict__}
+        return json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+
+
+def _entry(path: Path) -> Entry:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SyncError(f"{path}: unreadable map entry ({exc}); fix or remove it") from exc
+    keys = {"schema", "project", "item", "level", "plan_id", "title", "branch", "pr", "superseded"}
+    ok = (
+        isinstance(data, dict)
+        and set(data) == keys
+        and data["schema"] == MAP_SCHEMA
+        and all(
+            isinstance(data[k], str)
+            for k in ("project", "item", "level", "plan_id", "title", "branch")
+        )
+        and (
+            data["pr"] is None or (isinstance(data["pr"], int) and not isinstance(data["pr"], bool))
+        )
+        and isinstance(data["superseded"], bool)
+        and data["item"] == path.stem
+        and data["level"] in (PHASE, TASK)
+    )
+    if not ok:
+        raise SyncError(f"{path}: invalid map entry; fix or remove it")
+    data.pop("schema")
+    return Entry(**data)
+
+
+def map_dir(root: Path) -> Path:
+    """progress/project_items/, never through a symbolic link: a link could send the
+    map's writes and deletions out of the checkout."""
+    for path in (root / "progress", root / MAP_DIR):
+        if path.is_symlink() or (path.exists() and not path.is_dir()):
+            raise SyncError(f"{path} is not a plain directory: the map must live in one")
+    return root / MAP_DIR
+
+
+def load_map(root: Path) -> list[Entry]:
+    folder = map_dir(root)
+    if not folder.is_dir():
+        return []
+    # iterdir, not glob: an unreadable directory raises instead of reading as empty
+    paths = sorted(p for p in folder.iterdir() if p.suffix == ".json")
+    links = [p.name for p in paths if p.is_symlink() or not p.is_file()]
+    if links:
+        raise SyncError(f"{folder}: {', '.join(links)} not a regular file; fix or remove it")
+    return [_entry(p) for p in paths]
+
+
+def write_entry(root: Path, entry: Entry) -> None:
+    """Atomic: a crash leaves the old file or the new one, never half of one. The
+    temporary file is created exclusively in the map directory (no link followed)."""
+    if not RE_NODE_ID.fullmatch(entry.item):
+        raise SyncError(f"refusing a map entry for item id {entry.item!r}")
+    folder = map_dir(root)
+    folder.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix=f".{entry.item}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(entry.as_json())
+        os.replace(tmp, folder / f"{entry.item}.json")
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def remove_entry(root: Path, entry: Entry) -> None:
+    (map_dir(root) / f"{entry.item}.json").unlink(missing_ok=True)
+
+
+Matcher = Callable[[Unit, Entry], bool]
+MATCHERS: tuple[Matcher, ...] = (
+    # 1) the task's work: its PR, then its branch (every unit tries one key before
+    # any unit tries the next, so a reused branch never beats an exact PR)
+    lambda u, e: u.level == TASK == e.level and u.pr is not None and e.pr == u.pr,
+    lambda u, e: u.level == TASK == e.level and bool(u.branch) and e.branch == u.branch,
+    # 2) the title at the same level
+    lambda u, e: u.level == e.level and u.title == e.title,
+)
+
+
+def pair(units: Sequence[Unit], entries: Sequence[Entry]) -> tuple[dict[int, Entry], list[Entry]]:
+    """Plan units (by index) -> their map entries, and the entries left unpaired.
+    Among several candidates the same plan id wins, then the same title, then the
+    lowest item id. Pure."""
+    free = sorted((e for e in entries if not e.superseded), key=lambda e: e.item)
+    paired: dict[int, Entry] = {}
+    for matches in MATCHERS:
+        for i, unit in enumerate(units):
+            found = [e for e in free if i not in paired and matches(unit, e)]
+            if found:
+                found.sort(key=lambda e: (e.plan_id != unit.plan_id, e.title != unit.title))
+                paired[i] = found[0]
+                free.remove(found[0])
+    return paired, free
+
+
+# ── GitHub (gh), behind an injected runner ───────────────────────────────────
+
+
+@dataclass(frozen=True)
+class Result:
+    returncode: int
+    stdout: str
+    stderr: str
+
+
+def subprocess_runner(argv: Sequence[str], timeout: float) -> Result:
+    """Runs gh: an argument list, no shell, no stdin. Raises OSError, TimeoutExpired."""
+    res = subprocess.run(
+        list(argv),
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=timeout,
+        stdin=subprocess.DEVNULL,
+    )
+    return Result(res.returncode, res.stdout, res.stderr)
+
+
+@dataclass(frozen=True)
+class Field:
+    id: str
+    name: str
+    kind: str
+    options: dict[str, str]  # casefolded option name -> option id
+
+
+@dataclass(frozen=True)
+class Item:
+    id: str
+    content_id: str | None  # the draft issue (None: not a draft, title/body left alone)
+    title: str
+    body: str
+    values: dict[str, Value]  # casefolded field name -> value
+
+
+@dataclass(frozen=True)
+class ProjectState:
+    id: str
+    fields: dict[str, Field]  # casefolded name -> field
+    items: dict[str, Item]
+
+
+def _dig(data: object, *keys: str) -> object:
+    for key in keys:
+        data = data.get(key) if isinstance(data, dict) else None
+    return data
+
+
+def _field(node: object) -> Field | None:
+    fid, name, kind = (_dig(node, k) for k in ("id", "name", "dataType"))
+    if not (isinstance(fid, str) and isinstance(name, str) and isinstance(kind, str)):
+        return None
+    raw = _dig(node, "options")
+    options = {
+        str(o["name"]).casefold(): str(o["id"])
+        for o in (raw if isinstance(raw, list) else [])
+        if isinstance(o, dict) and isinstance(o.get("name"), str) and isinstance(o.get("id"), str)
+    }
+    return Field(fid, name, kind, options)
+
+
+def _value(node: object) -> tuple[str, Value] | None:
+    name = _dig(node, "field", "name")
+    if not isinstance(name, str):
+        return None
+    for key in ("text", "date", "name"):
+        value = _dig(node, key)
+        if isinstance(value, str):
+            return name.casefold(), value
+    number = _dig(node, "number")
+    if isinstance(number, int | float) and not isinstance(number, bool):
+        return name.casefold(), float(number)
+    return None
+
+
+def _item(node: object) -> Item:
+    iid = _dig(node, "id")
+    values = _dig(node, "fieldValues", "nodes")
+    if not isinstance(iid, str) or not isinstance(values, list):
+        raise SyncError("unexpected answer (an item without id or field values)")
+    if _dig(node, "fieldValues", "pageInfo", "hasNextPage") is not False:
+        raise SyncError(f"item {one_line(iid, 100)}: its field values did not fit in one page")
+    draft = _dig(node, "content", "__typename") == "DraftIssue"
+    content_id = _dig(node, "content", "id")
+    pairs = [_value(v) for v in values]
+    return Item(
+        iid,
+        content_id if draft and isinstance(content_id, str) else None,
+        str(_dig(node, "content", "title") or ""),
+        str(_dig(node, "content", "body") or ""),
+        dict(p for p in pairs if p is not None),
+    )
+
+
+class GitHub:
+    """`gh` for one Project. Every call: a list of arguments, values as `--flag=value`
+    (a value can never be read as a flag), the configured timeout."""
+
+    def __init__(self, cfg: _config.ProjectConfig, runner: Runner, timeout: float) -> None:
+        self.cfg, self.runner, self.timeout = cfg, runner, timeout
+        self.key = f"{cfg.owner}/{cfg.number}"
+
+    def owns(self, entry: Entry) -> bool:
+        """The entry belongs to this Project (GitHub logins ignore case)."""
+        return entry.project.casefold() == self.key.casefold()
+
+    def _call(self, *args: str) -> str:
+        verb = " ".join(args[:2])
+        try:
+            res = self.runner([self.cfg.gh, *args], self.timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise SyncError(f"gh {verb} timed out after {self.timeout:g}s") from exc
+        except OSError as exc:
+            raise SyncError(f"gh cannot run ({self.cfg.gh}): {exc}") from exc
+        if res.returncode != 0:
+            raise SyncError(f"gh {verb} failed (exit {res.returncode}): {_clean(res.stderr)}")
+        LOG.info("event=gh_call verb=%s", verb.replace(" ", "_"))
+        return res.stdout
+
+    def _json(self, *args: str) -> object:
+        out = self._call(*args)
+        try:
+            return json.loads(out)
+        except ValueError as exc:
+            raise SyncError(f"gh {' '.join(args[:2])}: unexpected answer (not JSON)") from exc
+
+    # reads
+    def read(self) -> ProjectState:
+        """The whole Project, every page, or SyncError: a partial read never passes for
+        a complete one (it would forget items and create them again)."""
+        fields: dict[str, Field] = {}
+        items: dict[str, Item] = {}
+        cursor: str | None = None
+        seen: set[str] = set()
+        for _ in range(MAX_PAGES):
+            project = self._page(cursor)
+            for node in _nodes(project, "fields", f"Project {self.key}"):
+                if (found := _field(node)) is not None:
+                    fields[found.name.casefold()] = found
+            for node in _nodes(project, "items", f"Project {self.key}"):
+                got = _item(node)
+                items[got.id] = got
+            more = _dig(project, "items", "pageInfo", "hasNextPage")
+            if not isinstance(more, bool):
+                raise SyncError(f"Project {self.key}: unexpected answer (no page info)")
+            if not more:
+                return ProjectState(str(project["id"]), fields, items)
+            cursor = _cursor(project, seen, self.key)
+        raise SyncError(f"Project {self.key}: more than {MAX_PAGES * 100} items")
+
+    def _page(self, cursor: str | None) -> dict[str, Any]:
+        args = ["api", "graphql", "-f", f"query={QUERY}", "-f", f"owner={self.cfg.owner}"]
+        args += ["-F", f"number={self.cfg.number}"]
+        args += ["-f", f"cursor={cursor}"] if cursor else []
+        answer = self._json(*args)
+        errors = _dig(answer, "errors")
+        if errors:
+            first = _dig(errors[0], "message") if isinstance(errors, list) and errors else None
+            raise SyncError(f"Project {self.key}: GitHub answered with errors: {_clean(first)}")
+        project = _dig(answer, "data", "repositoryOwner", "projectV2")
+        if not isinstance(project, dict) or not isinstance(project.get("id"), str):
+            raise SyncError(
+                f"Project {self.key} not found or not readable: check [project] in "
+                f"{_config.CONFIG_FILE} and that gh has the project scope "
+                "(gh auth refresh -s project)"
+            )
+        if _dig(project, "fields", "pageInfo", "hasNextPage") is not False:
+            raise SyncError(f"Project {self.key}: unexpected answer (fields not in one page)")
+        return project
+
+    def pull_requests(self, branches: Sequence[str]) -> dict[str, PullRequest]:
+        """Branch -> its latest PR (any state) from this repository (a fork's PR with
+        the same branch name never counts). When the list is truncated, the branches it
+        missed are asked one by one."""
+        listed = self._prs("--limit=1000")
+        out = _latest(listed)
+        if len(listed) >= 1000:
+            for branch in (b for b in dict.fromkeys(branches) if b and b not in out):
+                out.update(_latest(self._prs("--limit=100", f"--head={branch}")))
+        return out
+
+    def _prs(self, *args: str) -> list[object]:
+        fields = "--json=number,headRefName,baseRefName,state,isCrossRepository"
+        found = self._json("pr", "list", "--state=all", *args, fields)
+        if not isinstance(found, list):
+            raise SyncError("gh pr list: unexpected answer (not a list)")
+        return found
+
+    # writes
+    def create_field(self, spec: FieldSpec) -> None:
+        args = ["project", "field-create", str(self.cfg.number), f"--owner={self.cfg.owner}"]
+        args += [f"--name={spec.name}", f"--data-type={spec.kind}"]
+        args += [f"--single-select-options={o}" for o in spec.options]
+        self._call(*args, "--format=json")
+
+    def create_item(self, title: str, body: str) -> str:
+        args = ["project", "item-create", str(self.cfg.number), f"--owner={self.cfg.owner}"]
+        out = self._call(*args, f"--title={title}", f"--body={body}", "--format=json", "--jq=.id")
+        item = out.strip()
+        if not RE_NODE_ID.fullmatch(item):
+            raise SyncError("gh project item-create: unexpected answer (no item id)")
+        return item
+
+    def edit_draft(self, content_id: str, title: str, body: str) -> None:
+        self._call(
+            "project", "item-edit", f"--id={content_id}", f"--title={title}", f"--body={body}"
+        )
+
+    def set_value(self, project_id: str, item: str, spec: Field, value: tuple[str, str]) -> None:
+        """value: (kind, text); kind "clear" removes the value."""
+        kind, text = value
+        args = ["project", "item-edit", f"--id={item}", f"--project-id={project_id}"]
+        args.append(f"--field-id={spec.id}")
+        flag = {
+            TEXT: "--text",
+            NUMBER: "--number",
+            DATE: "--date",
+            SINGLE_SELECT: "--single-select-option-id",
+        }
+        self._call(*args, "--clear" if kind == "clear" else f"{flag[kind]}={text}")
+
+
+def _nodes(project: dict[str, Any], key: str, where: str) -> list[object]:
+    nodes = _dig(project, key, "nodes")
+    if not isinstance(nodes, list):
+        raise SyncError(f"{where}: unexpected answer (no {key})")
+    return nodes
+
+
+def _cursor(project: dict[str, Any], seen: set[str], key: str) -> str:
+    cursor = _dig(project, "items", "pageInfo", "endCursor")
+    if not isinstance(cursor, str) or not cursor or cursor in seen:
+        raise SyncError(f"Project {key}: unexpected answer (bad page cursor)")
+    seen.add(cursor)
+    return cursor
+
+
+def _latest(prs: list[object]) -> dict[str, PullRequest]:
+    out: dict[str, PullRequest] = {}
+    for pr in prs:
+        head, number, state = (_dig(pr, k) for k in ("headRefName", "number", "state"))
+        base = _dig(pr, "baseRefName")
+        if _dig(pr, "isCrossRepository") is not False:
+            continue
+        if not (isinstance(head, str) and isinstance(number, int) and isinstance(state, str)):
+            continue
+        if head not in out or out[head].number < number:
+            out[head] = PullRequest(number, state.upper(), base if isinstance(base, str) else "")
+    return out
+
+
+def _clean(text: object) -> str:
+    """gh's own words, one line, short, with anything shaped like a token redacted."""
+    return one_line(RE_SECRET.sub("[redacted]", str(text or "")), ERR_MAX) or "no message"
+
+
+# ── the sync ─────────────────────────────────────────────────────────────────
+
+
+def _same_value(current: Value, wanted: Value, kind: str) -> bool:
+    if wanted is None or wanted == "":
+        return current is None or current == ""
+    if kind == NUMBER:
+        return isinstance(current, float) and isinstance(wanted, float) and current == wanted
+    if kind == SINGLE_SELECT:
+        return isinstance(current, str) and current.casefold() == str(wanted).casefold()
+    return current == wanted
+
+
+def _number(value: float) -> str:
+    return str(int(value)) if value.is_integer() else repr(value)
+
+
+@dataclass
+class Sync:
+    """One run: the schema first, then every item. `dry` prints instead of writing."""
+
+    gh: GitHub
+    root: Path
+    specs: list[FieldSpec]
+    dry: bool
+    say_line: Callable[[str], None]
+    state: ProjectState = field(init=False)
+    changes: int = 0
+
+    # schema
+    def schema(self, state: ProjectState) -> ProjectState:
+        missing = [s for s in self.specs if s.name.casefold() not in state.fields]
+        problems = [p for s in self.specs if (p := self._schema_problem(s, state))]
+        problems += [
+            f'field "{s.name}": cannot create its options with gh (a name with , or ")'
+            for s in missing
+            if any("," in o or '"' in o for o in s.options)
+        ]
+        if problems:
+            raise SyncError("the Project cannot hold the mirror yet: " + "; ".join(problems))
+        for spec in missing:
+            self._change(f"create field {spec.name} ({spec.kind})")
+            if not self.dry:
+                self.gh.create_field(spec)
+        if not missing or self.dry:
+            return state
+        fresh = self.gh.read()
+        still = [s.name for s in self.specs if s.name.casefold() not in fresh.fields]
+        still += [p for s in self.specs if (p := self._schema_problem(s, fresh))]
+        if still:
+            raise SyncError(
+                "the Project does not show the fields just created: " + "; ".join(still)
+            )
+        return fresh
+
+    @staticmethod
+    def _schema_problem(spec: FieldSpec, state: ProjectState) -> str | None:
+        found = state.fields.get(spec.name.casefold())
+        if found is None:
+            return None
+        if found.kind != spec.kind:
+            return f'field "{found.name}" is {found.kind}, the mirror needs {spec.kind}: rename it'
+        lacks = [o for o in spec.options if o.casefold() not in found.options]
+        if lacks:
+            return (
+                f'field "{found.name}" lacks the option(s) {", ".join(lacks)}: add them in the '
+                "Project (the field's settings in the web), then run again"
+            )
+        return None
+
+    def _change(self, line: str) -> None:
+        self.changes += 1
+        self.say_line(f"{'would ' if self.dry else ''}{line}")
+        LOG.info("event=change dry_run=%s what=%s", self.dry, json.dumps(line))
+
+    # items
+    def run(self, units: list[Unit], entries: list[Entry]) -> None:
+        mine = [e for e in entries if self.gh.owns(e)]
+        for gone in [e for e in mine if e.item not in self.state.items]:
+            self._change(f"forget item {gone.item} (no longer in the Project)")
+            if not self.dry:
+                remove_entry(self.root, gone)
+        alive = [e for e in mine if e.item in self.state.items]
+        paired, left = pair(units, alive)
+        adopted = self._adopt(units, paired, {e.item for e in alive})
+        for entry in [*left, *(e for e in alive if e.superseded)]:
+            self._supersede(entry)
+        for i, unit in enumerate(units):
+            self._unit(unit, paired.get(i) or adopted.get(i))
+
+    def _adopt(
+        self, units: list[Unit], paired: dict[int, Entry], mapped: set[str]
+    ) -> dict[int, Entry]:
+        """Unpaired units whose item already exists but is in no map entry (a create
+        whose answer was lost, or a map not committed on another machine): the item's
+        body carries the unit's marker. Two such items for one unit: the human picks."""
+        status = "status"
+        free = [
+            i
+            for i in self.state.items.values()
+            if i.id not in mapped and str(i.values.get(status, "")).casefold() != "superseded"
+        ]
+        adopted: dict[int, Entry] = {}
+        for index, unit in enumerate(units):
+            if index in paired:
+                continue
+            found = [i for i in free if marker(unit.level, unit.plan_id) in i.body]
+            if len(found) > 1:
+                ids = ", ".join(sorted(i.id for i in found))
+                raise SyncError(
+                    f"{unit.level} {unit.plan_id} has several unmapped items ({ids}): delete "
+                    "the extra ones in the Project, then run again"
+                )
+            if found:
+                entry = Entry(self.gh.key, found[0].id, unit.level, unit.plan_id, unit.title)
+                self._change(f"adopt item {entry.item} for {unit.plan_id}")
+                if not self.dry:
+                    write_entry(self.root, entry)
+                adopted[index] = entry
+                free.remove(found[0])
+        return adopted
+
+    def _supersede(self, entry: Entry) -> None:
+        if not entry.superseded:
+            self._change(f"supersede item {entry.item} (was {entry.level} {entry.plan_id})")
+            if not self.dry:
+                write_entry(self.root, replace(entry, superseded=True))
+        self._values(entry.item, f"{entry.plan_id} (superseded)", {"Status": SUPERSEDED})
+
+    def _unit(self, unit: Unit, entry: Entry | None) -> None:
+        if entry is None:
+            entry = self._create(unit)
+        else:
+            self._draft(unit, self.state.items.get(entry.item))
+            self._repair(entry, unit)
+        self._values(entry.item if entry else None, unit.plan_id, unit.values)
+
+    def _create(self, unit: Unit) -> Entry | None:
+        self._change(f"create item {unit.plan_id} ({unit.level}): {unit.item_title}")
+        if self.dry:
+            return None
+        item = self.gh.create_item(unit.item_title, unit.body)
+        entry = Entry(self.gh.key, item, unit.level, unit.plan_id, unit.title, unit.branch, unit.pr)
+        write_entry(self.root, entry)  # before anything else can fail
+        return entry
+
+    def _repair(self, entry: Entry, unit: Unit) -> None:
+        """The map follows the plan: a renumbered or renamed unit keeps its item."""
+        fresh = replace(entry, plan_id=unit.plan_id, title=unit.title, branch=unit.branch)
+        # The PR is a pairing key: kept from the entry only when gh could not list them.
+        fresh = replace(fresh, pr=unit.pr if "PR" in unit.values else entry.pr)
+        if fresh == entry:
+            return
+        if entry.plan_id != unit.plan_id:
+            self._change(f"pair item {entry.item}: {entry.plan_id} -> {unit.plan_id}")
+        if not self.dry:
+            write_entry(self.root, fresh)
+
+    def _draft(self, unit: Unit, item: Item | None) -> None:
+        if item is None or item.content_id is None:
+            return
+        if item.title == unit.item_title and _same_text(item.body, unit.body):
+            return
+        self._change(f"edit item {unit.plan_id}: title/body")
+        if not self.dry:
+            self.gh.edit_draft(item.content_id, unit.item_title, unit.body)
+
+    def _values(self, item_id: str | None, label: str, values: dict[str, Value]) -> None:
+        current = self.state.items[item_id].values if item_id in self.state.items else {}
+        kinds = {s.name: s.kind for s in self.specs}
+        for name, wanted in values.items():
+            got = current.get(name.casefold())
+            if _same_value(got, wanted, kinds[name]):
+                continue
+            self._change(f"set {label} {name}: {got!r} -> {wanted!r}")
+            if not self.dry and item_id is not None:
+                self._set(item_id, name, wanted, kinds[name])
+
+    def _set(self, item_id: str, name: str, wanted: Value, kind: str) -> None:
+        spec = self.state.fields[name.casefold()]
+        if wanted is None or wanted == "":
+            kind, value = "clear", ""
+        elif kind == SINGLE_SELECT:
+            value = spec.options[str(wanted).casefold()]
+        elif kind == NUMBER and isinstance(wanted, float):
+            value = _number(wanted)
+        else:
+            value = str(wanted)
+        self.gh.set_value(self.state.id, item_id, spec, (kind, value))
+
+
+# ── entry point ──────────────────────────────────────────────────────────────
+
+
+def _args(argv: list[str]) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(prog="project_sync.py", description="make project-sync")
+    ap.add_argument("--dry-run", action="store_true", help="print the changes, write nothing")
+    ap.add_argument("--timeout", type=int, help="seconds per gh call (default: [project] timeout)")
+    ap.add_argument("-v", "--verbose", action="store_true", help="log every gh call and change")
+    return ap.parse_args(argv)
+
+
+def _logging(verbose: bool) -> None:
+    if LOG.handlers:
+        LOG.setLevel(logging.INFO if verbose else logging.WARNING)
+        return
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(logging.Formatter("project-sync level=%(levelname)s %(message)s"))
+    LOG.addHandler(handler)
+    LOG.setLevel(logging.INFO if verbose else logging.WARNING)
+    LOG.propagate = False
+
+
+def _plan(root: Path) -> dict[str, Any]:
+    if not (root / _harness.FEATURES_FILE).is_file():
+        raise SyncError("no feature_list.json: run make plan first")
+    if _resume.index_stale():
+        raise SyncError("feature_list.json is stale vs docs/plan/: run make plan first")
+    data = _harness.plan_data()
+    data.setdefault("phases", [])
+    data.setdefault("features", [])
+    return data
+
+
+def _branches(data: dict[str, Any], cfg: _config.Config) -> list[str]:
+    out = []
+    for task in data.get("features", []):
+        try:
+            out.append(_harness.task_branch(str(task["id"]), cfg))
+        except ValueError:
+            continue
+    return out
+
+
+def _pulls(gh: GitHub, branches: list[str]) -> dict[str, PullRequest] | None:
+    try:
+        return gh.pull_requests(branches)
+    except SyncError as exc:
+        say("WARN", f"project-sync: {exc}; the PR field is left as it is", sys.stderr)
+        return None
+
+
+def sync(root: Path, pcfg: _config.ProjectConfig, runner: Runner, dry: bool, timeout: float) -> int:
+    cfg = _config.load(root)
+    data = _plan(root)
+    entries = load_map(root)
+    gh = GitHub(pcfg, runner, timeout)
+    run = Sync(gh, root, field_specs(cfg.areas), dry, print)
+    run.state = run.schema(gh.read())
+    units = PlanReader(data, cfg, GitFacts(), _pulls(gh, _branches(data, cfg))).units()
+    run.run(units, entries)
+    if dry:
+        print(f"project-sync: dry run, nothing written ({run.changes} change(s) to {gh.key})")
+    elif run.changes:
+        print(f"project-sync: {run.changes} change(s) written to Project {gh.key}")
+    else:
+        print(f"project-sync: Project {gh.key} is up to date")
+    return 0
+
+
+def _guarded(root: Path, args: argparse.Namespace, runner: Runner) -> int:
+    try:
+        pcfg = _config.load_project(root)
+        if pcfg is None:
+            print(f"project-sync: no [project] in {_config.CONFIG_FILE}: nothing to do (opt-in)")
+            return 0
+        timeout = float(args.timeout or pcfg.timeout)
+        return sync(root, pcfg, runner, args.dry_run, timeout)
+    except (_config.ConfigError, SyncError, OSError) as exc:
+        say("FAIL", f"project-sync: {exc}", sys.stderr)
+        return 1
+
+
+def main(argv: list[str], runner: Runner | None = None) -> int:
+    args = _args(argv)
+    if args.timeout is not None and not 1 <= args.timeout <= _config.PROJECT_TIMEOUT_MAX:
+        say("FAIL", f"--timeout must be 1-{_config.PROJECT_TIMEOUT_MAX} seconds", sys.stderr)
+        return 2
+    _logging(args.verbose)
+    return _guarded(Path.cwd(), args, runner or subprocess_runner)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
