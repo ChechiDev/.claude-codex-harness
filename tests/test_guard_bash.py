@@ -140,6 +140,15 @@ ACC = f"tests/acceptance/test_{LEAF_ID}.py"
         "echo '**Verdict:** PHASE_APPROVED' > progress/phase_review_01.md",
         "sha256sum docs/plan/PLAN.md > progress/plan_roadmap.sha256",
         "echo 'int x;' > include/pkg/user.h",
+        "echo '{}' > progress/project_items/PVTI_001.json",
+        "rm progress/project_items/*.json",
+        "rm -rf progress/project_items",
+        "mv /tmp/prepared progress/project_items",
+        "cp -r /tmp/prepared progress/project_items",
+        "node -e \"require('fs').writeFileSync('progress/project_items/PVTI_001.json', '{}')\"",
+        # an opaque interpreter naming the directory itself, no trailing slash
+        "python3 -c \"import shutil; shutil.rmtree('progress/project_items')\"",
+        "node -e \"require('fs').rmSync('progress/project_items', {recursive: true})\"",
     ],
 )
 def test_blocks_bash_writes_to_protected_paths(project: Project, cmd: str) -> None:

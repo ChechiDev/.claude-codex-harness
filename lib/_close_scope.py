@@ -54,6 +54,13 @@ Allowed for subtask X (N.M.K or ISS-n.k), owner O (task N.M or issue ISS-n):
                while it is not in HEAD (creation only: a change to it blocks).
   legacy spec  a leaf without `spec` gets the one on disk by convention:
                docs/plan/phase-NN-<slug>/<id>-<slug>.md (or the issue's folder).
+  project map  (GitHub Project mirror, opt-in) progress/project_items/<item>.json, the
+               map the gates' project-sync writes, so it reaches git with the next
+               close: only with [project] in harness.toml, only a regular file in a
+               plain directory that is a valid entry of THAT Project (project_sync.
+               read_entry), or the deletion of one whose HEAD blob was such an entry.
+               This rule alone decides the whole progress/project_items/ namespace
+               (a `files:` entry there admits nothing); anything else is foreign.
 
 Paths are relative to the project (cwd), which may be a subdirectory of the
 repository: a change outside it is reported as `:/<repo path>` and always blocks.
@@ -62,6 +69,8 @@ Usage (cwd = project root):
   python3 _close_scope.py check <id>   exit 0 in scope, 1 blocked (reasons on stderr)
   python3 _close_scope.py files <id>   same, and when in scope prints the allowed
                                        paths NUL-terminated on stdout (for `git add`)
+  python3 _close_scope.py staged <id>  after `git add`: the staged Project map is what
+                                       the manifest admitted (exit 1 otherwise)
   exit 2: unknown id / git failure.
 """
 
@@ -78,13 +87,17 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+import _config
 import _harness
 import _plan_seal
+import project_sync
 
 RE_LEAF_ID = re.compile(r"^(?:\d+\.\d+\.\d+|ISS-\d+\.\d+)$")
 # A `migrates:` entry (sync_plan.RE_ACCEPTANCE_PATH) and an owner manifest of one.
 RE_MIGRATED = re.compile(r"tests/acceptance/test_[^/]+")
 RE_OWNER_SEAL = re.compile(r"progress/acceptance_[^/]+\.sha256")
+MAP_PREFIX = "progress/project_items/"
+RE_MAP_ENTRY = re.compile(r"progress/project_items/[A-Za-z0-9_-]{1,100}\.json")
 DRAFT_HISTORY = "progress/review_history/issue-draft.md"
 DRAFT_RECEIPT = "progress/verdict_issue_draft_review.md.sha256"
 DRAFT_VERDICT = "progress/issue_draft_review.md"
@@ -450,6 +463,115 @@ def _sealed(root: Path | None, seal: str, folder: Path | None) -> set[str]:
     return {rel for rel in paths if _safe(rel) == rel and spec.fullmatch(rel)}
 
 
+def _project_key(root: Path | None) -> str | None:
+    """The configured Project (owner/number, case-folded), or None: no root, no
+    [project], or a config that does not load (fail closed: the map stays foreign)."""
+    if root is None:
+        return None
+    try:
+        pcfg = _config.load_project(root)
+    except (_config.ConfigError, OSError):
+        return None
+    return f"{pcfg.owner}/{pcfg.number}".casefold() if pcfg else None
+
+
+def _map_entry_ok(root: Path, rel: str, key: str) -> bool:
+    """A changed map path the close may carry: a regular file in a plain map directory
+    holding a valid entry of the configured Project, or the deletion of one (its HEAD
+    blob, a regular file, was such an entry)."""
+    target = root / rel
+    stem = PurePosixPath(rel).stem
+    try:
+        project_sync.map_dir(root)
+        if not os.path.lexists(target):
+            text = _head_regular_blob(root, rel)
+            entry = project_sync.parse_entry(text, stem, rel) if text is not None else None
+        elif target.is_symlink() or not target.is_file():
+            entry = None
+        else:
+            entry = project_sync.read_entry(target)
+    except (project_sync.SyncError, OSError):
+        return False
+    return entry is not None and entry.project.casefold() == key
+
+
+def _head_regular_blob(root: Path, rel: str) -> str | None:
+    """The text of <rel> in HEAD when it is a regular file there (mode 100644), else
+    None (absent, a link, an executable, not text)."""
+    res = subprocess.run(
+        ["git", "ls-tree", "-z", "HEAD", "--", f"./{rel}"],
+        cwd=root,
+        capture_output=True,
+        check=False,
+    )
+    meta = res.stdout.split(b"\t", 1)[0].split()
+    if res.returncode != 0 or len(meta) != 3 or meta[0] != b"100644" or meta[1] != b"blob":  # noqa: PLR2004
+        return None
+    blob = subprocess.run(
+        ["git", "cat-file", "blob", meta[2].decode("ascii")],
+        cwd=root,
+        capture_output=True,
+        check=False,
+    )
+    if blob.returncode != 0:
+        return None
+    return _utf8(blob.stdout)
+
+
+def _utf8(data: bytes) -> str | None:
+    """Strict: project-sync never writes a map entry that is not valid UTF-8."""
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def staged_map_problems(root: Path) -> list[str]:
+    """After `git add`, before the commit: what the index holds under the map must be
+    what the manifest admitted (a clean filter, a mode or a late write could differ).
+    Each staged path: a deletion of an admitted entry, or a regular blob (100644) that
+    is a valid entry of the configured Project."""
+    key = _project_key(root)
+    res = subprocess.run(
+        # --relative: project-relative names (the project may be a repo subdirectory)
+        ["git", "diff", "--cached", "--relative", "--no-renames", "--name-only", "-z", "HEAD"],
+        cwd=root,
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        return ["cannot list the staged paths"]
+    staged = [p for p in res.stdout.decode("utf-8", "surrogateescape").split("\0") if p]
+    mapped = [p for p in staged if p == MAP_PREFIX[:-1] or p.startswith(MAP_PREFIX)]
+    return [p for p in mapped if key is None or not _staged_ok(root, p, key)]
+
+
+def _staged_ok(root: Path, rel: str, key: str) -> bool:
+    if not RE_MAP_ENTRY.fullmatch(rel):
+        return False
+    res = subprocess.run(
+        ["git", "ls-files", "-s", "-z", "--", rel], cwd=root, capture_output=True, check=False
+    )
+    meta = res.stdout.split(b"\t", 1)[0].split()
+    if res.returncode != 0:
+        return False
+    if not meta:  # staged deletion: HEAD held an admitted entry
+        return _map_entry_ok(root, rel, key) and not os.path.lexists(root / rel)
+    if meta[0] != b"100644":
+        return False
+    blob = subprocess.run(
+        ["git", "cat-file", "blob", meta[1].decode("ascii")],
+        cwd=root,
+        capture_output=True,
+        check=False,
+    )
+    try:
+        entry = project_sync.parse_entry(blob.stdout.decode("utf-8"), PurePosixPath(rel).stem, rel)
+    except (project_sync.SyncError, UnicodeDecodeError):
+        return False
+    return blob.returncode == 0 and entry.project.casefold() == key
+
+
 def glob_escape(text: str) -> str:
     return re.sub(r"([*?\[])", r"[\1]", text)
 
@@ -467,9 +589,20 @@ class Manifest:
         self.exact = (exact - {None}) | FIXED | _chain(sid, kind, owner, leaf, root)
         self.exact |= _migrated(sid, kind, owner, leaf, root) | _draft_leftovers(root)
         self.pattern = _patterns(sid, owner, kind)
+        self.root, self.project = root, _project_key(root)
 
     def allows(self, path: str) -> bool:
+        if path == MAP_PREFIX[:-1] or path.startswith(MAP_PREFIX):  # only the map rule
+            return self._map(path)
         return path in self.exact or self.pattern.fullmatch(path) is not None
+
+    def _map(self, path: str) -> bool:
+        return (
+            self.root is not None
+            and self.project is not None
+            and RE_MAP_ENTRY.fullmatch(path) is not None
+            and _map_entry_ok(self.root, path, self.project)
+        )
 
 
 def _status(root: Path) -> bytes:
@@ -552,9 +685,26 @@ def stageable(root: Path, paths: Iterable[str]) -> list[str]:
     return [p for p in wanted if p in indexed or os.path.lexists(root / p)]
 
 
+def _staged_main() -> int:
+    bad = staged_map_problems(Path.cwd())
+    for path in bad:
+        print(
+            f"[FAIL] {path!r} is staged in a shape the close manifest did not admit "
+            "(the Project map): unstage it",
+            file=sys.stderr,
+        )
+    return 1 if bad else 0
+
+
 def main(argv: list[str]) -> int:
+    if len(argv) == 2 and argv[0] == "staged":
+        return _staged_main()
+    return _scope_main(argv)
+
+
+def _scope_main(argv: list[str]) -> int:
     if len(argv) != 2 or argv[0] not in ("check", "files"):
-        print("usage: _close_scope.py check|files <N.M.K|ISS-n.k>", file=sys.stderr)
+        print("usage: _close_scope.py check|files|staged <N.M.K|ISS-n.k>", file=sys.stderr)
         return 2
     sid = argv[1]
     leaf = _harness._leaf(sid) if RE_LEAF_ID.match(sid) else None

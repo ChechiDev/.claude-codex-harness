@@ -99,6 +99,8 @@ RE_CODEX_OWNED = re.compile(
     r"|progress/legacy_inventory\.json"
     r"|progress/review_history/[^/]+\.md|progress/pr_[^/]+\.md"
     r"|progress/(?:issue|task)_migrations_[^/]+\.json|progress/oracle_migrations/[^/]+\.json"
+    # The GitHub Project mirror's map: only project-sync writes it (the close commits it).
+    r"|progress/project_items(?:/[^/]+\.json)?"
     r"|progress/[^/]+\.sha256|progress/close_[^/]+\.msg|\.git/harness-[^/]+(/.*)?"
     # The project's .git entry itself (a file in a linked worktree): it says where the
     # git dir, and so every .git/harness-* record, lives (issue #130).
@@ -1023,7 +1025,8 @@ RE_MENTIONS_STATE = (
     r"|acceptance_|plan_"
     r"|pr_|legacy_inventory|issue_review|issue_draft_review|verdict_|review_history/"
     r"|task_review|task_close|phase_close|task_flow_legacy"
-    r"|issue_migrations_|task_migrations_|oracle_migrations/|close_|[^/\s'\"]*\.sha256)|\.harness\b"
+    r"|issue_migrations_|task_migrations_|oracle_migrations/|project_items\b|close_"
+    r"|[^/\s'\"]*\.sha256)|\.harness\b"
     r"|\.git/harness-"
 )
 RE_WRITE_CALL = re.compile(
@@ -1068,6 +1071,7 @@ PROTECTED_TEMPLATES = (
     "progress/issue_migrations_*.json",
     "progress/task_migrations_*.json",
     "progress/oracle_migrations/*.json",
+    "progress/project_items/*.json",
     "progress/*.sha256",
     "progress/close_*.msg",
     ".git/harness-*/**",
