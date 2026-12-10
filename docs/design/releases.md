@@ -124,6 +124,20 @@ state of the release plan. Once the roadmap is approved, while that line says
 the discovery to the user and continues if they postpone it; it is never the
 `NEXT STEP`. No execution gate depends on it.
 
+**Milestones.** One row of `## Planned releases` is one big milestone (the MVP, a
+big release) that groups one or more roadmap phases. The release plan comes from the
+project's own plan, never from a template: before asking, the leader reads
+`docs/plan/PLAN.md`, the phase files and the tasks already broken down (the approved
+roadmap is enough), then asks the user, one question at a time and each with a
+reasoned recommendation, what the MVP is and how many big releases they want. The
+claude-planner **proposes** the table and the reason of each milestone from the plan
+and those answers; codex-planner **debates** it in the releases gate (rounds of
+`CHANGES_REQUESTED` until `RELEASES_APPROVED`); **the user decides** on the table
+shown with its reasons (a change is a new round and a new seal). The discovery
+stays optional (`applies: no: <why>` ends it with only that decision, or it is
+postponed) and keeps its place in the flow:
+stack → roadmap → release discovery.
+
 `docs/releases.md`:
 
 ```
@@ -138,12 +152,47 @@ the discovery to the user and continues if they postpone it; it is never the
 |---------|--------|------|
 | 0.1.0   | 01, 02 | <what the user gets> |
 
+## Why these releases
+- 0.1.0 (MVP): <why these phases go together, from the plan>
+
 ## Compatibility
 <SemVer policy; in 0.x an incompatible change bumps MINOR>
 
 ## Patches and early releases
 <when a patch or an early release is cut>
 ```
+
+**Table format** (stable: `project-sync` will read it to create one GitHub milestone
+per row, titled `<release> — <goal>`, so it must parse without judgement):
+- Under `## Planned releases`: the header row `| release | phases | goal |`, then a
+  separator row of three cells of dashes only (`|---|---|---|`, no `:` alignment;
+  the number of dashes and the padding do not matter), then one row per release in release order, up to the
+  first blank line. Every row starts and ends with `|` and has exactly three cells;
+  cells are read trimmed, so padding spaces are free.
+- `release`: the version in the plan's scheme (`0.1.0`): not empty, no whitespace,
+  no `|`, unique.
+- `phases`: the roadmap phase ids `NN`, ascending, separated by `, ` (`01, 02, 03`):
+  no ranges (`01-03` is not accepted), no names, no empty cell. A row groups one or
+  more phases (usually several: a milestone is the MVP or a big release). Every
+  roadmap phase (baseline included) is in exactly one release; baseline phases,
+  already built, go in the first release and its reason says so.
+- `goal`: one line, not empty, no `|`, at most 60 characters (with the release it
+  forms the milestone title), verifiable (what the user can do once it ships),
+  distinct from the other goals.
+- The reason of each milestone goes in `## Why these releases`, never in the table:
+  one bullet per release, in the table's order,
+  `- <release>[ (MVP)]: <why these phases, from the plan>`. It is read by people
+  (the user, Codex), not parsed.
+- Patches and early releases (`## Patches and early releases`) are cut outside the
+  table and never change which release a phase belongs to.
+- An unplanned incompatible change (the `make check` warning below) is resolved by
+  naming its fragment id under `## Compatibility` with its version decision (with
+  `applies: no`, that section holds only those ids).
+
+Plans sealed before this format (no `## Why these releases`, other cell spellings)
+are never invalidated: `_releases.py` validates only the header fields and the
+three sections above, and its states do not change. The new rules are applied by
+the prompts (claude-planner, the releases gate) when such a plan is next revised.
 
 `applies: no: <why>` needs no other field. Gate:
 `review_with_codex.sh releases` (codex-planner) → `RELEASES_APPROVED` → seal →
