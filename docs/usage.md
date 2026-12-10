@@ -602,6 +602,14 @@ step, with a test Project first:
    `progress/`, so the team and your other machines reuse the same items).
 5. Run it again: `Project ... is up to date` (no write). Arrange the views (board by
    Status, group by Area or Phase…) by hand in the web; the sync never touches them.
+6. Releases (optional): once the release plan is approved and sealed
+   (`docs/releases.md`, `applies: yes`), the next `make project-sync` adds the
+   `Release` field (the release of each phase and task), one milestone per release
+   (`<release> — <goal>`), gives each task's PR without a milestone the one of its
+   phase, and closes a milestone once all its phases are *Closed*. Look first with
+   `--dry-run`. With the changelog activated, the `Changelog` field says whether each
+   task has its fragment. Details in
+   [configuration](configuration.md#github-project-mirror-harnesstoml-project).
 
 A project already under way works the same: the first run rebuilds every item from
 the plan, `progress/` (verdicts, review rounds) and git (close commits, branches,
