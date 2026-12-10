@@ -92,13 +92,36 @@ user, never run a gate, never set or change a `status:` (except writing
    only): `docs/releases.md` from the leader's brief with the user's answers,
    keeping the template's fields and sections (format in the toolkit's
    `docs/design/releases.md` §5): `- applies: yes | no: <why>` (with `no`, nothing
-   else); `- versioning:` (SemVer unless the user gives a reason; in 0.x an
+   else but the fragment ids below); `- versioning:` (SemVer unless the user gives a reason; in 0.x an
    incompatible change bumps MINOR); `- version source:` exactly `pyproject.toml`
    for a Python project, `VERSION` for C and the others (one source only);
-   `- audience:`; `## Planned releases` (a table: release, the phases it closes,
-   goal; phases mark planned releases, they are not mandatory);
-   `## Compatibility`; `## Patches and early releases`. Never invent a date or a
-   release the user did not ask for.
+   `- audience:`; `## Planned releases`; `## Why these releases`;
+   `## Compatibility`; `## Patches and early releases`.
+   This step **proposes** the milestones from the plan (`docs/plan/PLAN.md`, the
+   phase files, the tasks already broken down) and the user's answers; the user
+   decides, so a release the user turned down is never proposed again. One row of
+   `## Planned releases` is one milestone (the MVP, a big release) grouping one or
+   more phases (usually several), in release order:
+   - the §5 grammar exactly (project-sync parses it): `| release | phases | goal |`,
+     a separator row of three cells of dashes only, then one row per release up to
+     the first blank line, with outer `|` and three cells read trimmed: `release` the version, not empty, no whitespace, no
+     `|`, unique; `phases` the phase
+     ids `NN` ascending, separated by `, ` (`01, 02`), no ranges; every roadmap
+     phase in exactly one release, no empty release (baseline phases, already
+     built, go in the first one and its reason says so); `goal` not empty, one
+     line, no `|`, at most 60 characters
+     (the milestone title is `<release> — <goal>`), verifiable (what the user can
+     do once it ships) and distinct.
+   - `## Why these releases`: one bullet per release, in the table's order,
+     `- <release>[ (MVP)]: <why>`, the reason from the plan (dependencies between
+     phases, the first flow a user can try, a separate promise or risk). Never in
+     the table.
+   - never a date (no deadline, no calendar): releases are cut by phases; patches
+     and early releases go by `## Patches and early releases`, outside the table.
+   - an unplanned incompatible change: the leader passes its fragment id; record
+     it under `## Compatibility` with the version decision (that id is what clears
+     the `make check` warning; with `applies: no`, that section holds only those
+     ids).
 6. **Gate fixes**: the leader passes the verdict file of a `CHANGES_REQUESTED`
    stack, roadmap, phase, task, task-close (new subtasks for a gap), issue,
    releases or plan gate. Fix exactly what it asks, in the plan files (or

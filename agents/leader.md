@@ -177,19 +177,36 @@ When the user gives you an idea, a context or a repository to plan (or
 - **Release discovery**: when `make status` shows `Releases   no docs/releases.md`
   or `Releases   docs/releases.md not filled in yet` with `Roadmap    ROADMAP_APPROVED`
   (activated, no release plan yet), propose it to the user in one question. If they
-  postpone it, go on with the `NEXT STEP`: nothing waits for it. Otherwise
-  ask one question at a time (whether the project ships releases at all and to
-  whom; versioning, SemVer by default; the phases each planned release closes;
-  the compatibility policy; when patches or early releases are cut). The version
-  source is fixed by the stack (`pyproject.toml` for Python, `VERSION` for the
-  others): do not ask for it. Delegate `docs/releases.md` to claude-planner →
-  `./harness/review_with_codex.sh releases` → `progress/releases_review.md`; on
-  `RELEASES_APPROVED` (sealed) **stop for the user's approval** with a short summary.
+  postpone it, go on with the `NEXT STEP`: nothing waits for it. Otherwise:
+  1. **Read the plan first**: `docs/plan/PLAN.md`, the phase files (title, goal)
+     and the tasks already broken down (the approved roadmap is enough). One
+     planned release is one milestone (the MVP, a big release) grouping one or
+     more phases; each project is different, so the proposal comes from its plan, never
+     from a template.
+  2. Ask **one question at a time**, each with a reasoned proposal from the plan
+     as the first option, marked `(Recommended)`: whether the project ships
+     releases at all and to whom (`applies: no: <why>` ends the questions: steps
+     3-4 then carry only that decision, plus any warned fragment id);
+     what the MVP of this project is (which phases, why); how many big releases
+     they want after it and what each one delivers; versioning, SemVer by default;
+     the compatibility policy; when patches or early releases are cut. The version
+     source is fixed by the stack (`pyproject.toml` for Python, `VERSION` for the
+     others): do not ask for it. Never ask for dates.
+  3. Delegate `docs/releases.md` to claude-planner with the answers in the brief →
+     `./harness/review_with_codex.sh releases` → `progress/releases_review.md`; on
+     `CHANGES_REQUESTED` call claude-planner with the verdict and repeat (the
+     planner proposes, Codex debates the grouping).
+  4. On `RELEASES_APPROVED` (sealed) **stop for the user's approval**: show the
+     `## Planned releases` table with each milestone's reason from
+     `## Why these releases` (with `applies: no`, only that decision and its
+     reason); the user decides. A change they ask for goes back
+     to step 3: a new round and a new seal.
 - **Revise the release plan** (same steps, then the user's OK) when `make check`
   warns that it or the roadmap changed, or a fragment marks an unplanned
-  incompatible change; and also, without a warning, when the user changes the
-  version policy or compatibility, asks for a patch or an early release, or the
-  project starts or stops shipping releases.
+  incompatible change (pass its fragment id in the brief: the plan must name it);
+  and also, without a warning, when the user changes the version policy or
+  compatibility, asks for a patch or an early release, or the project starts or
+  stops shipping releases.
 - ❌ Never write `CHANGELOG.md` or `changelog.d/`, and never run
   `harness/_changelog.py consolidate --apply`: Codex and the human own them.
 

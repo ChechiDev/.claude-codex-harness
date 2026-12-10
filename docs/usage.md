@@ -558,10 +558,16 @@ later.
   nothing.
 - **Release plan**: after the roadmap, while the `Releases` line of `make status`
   says `no docs/releases.md` (or `not filled in yet`), the leader proposes the
-  release discovery, which blocks nothing. `docs/releases.md` goes through
-  `./harness/review_with_codex.sh releases` (`RELEASES_APPROVED`, sealed) and your
-  OK. A later change, a roadmap change or an unplanned incompatible change only
-  warns in `make check`.
+  release discovery, which blocks nothing. Each planned release is one milestone
+  (the MVP, a big release) grouping one or more phases. The leader reads your plan and
+  asks you, one question at a time and with a recommended answer, what the MVP is
+  and how many big releases you want; claude-planner proposes the table
+  `| release | phases | goal |` (`phases` like `01, 02`, every phase in exactly one
+  release) and a `## Why these releases` section; Codex debates it
+  (`./harness/review_with_codex.sh releases`, `RELEASES_APPROVED`, sealed); the user
+  decides: you see the table with each reason and approve it or ask for a change (a
+  new round). A later change, a roadmap change or an unplanned incompatible change
+  only warns in `make check`.
 
 ## 12. GitHub Project mirror (`make project-sync`)
 

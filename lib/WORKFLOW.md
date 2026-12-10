@@ -268,10 +268,13 @@ release plan; version bumps and publishing come later).
   close without it, so it rides in the PR.
 - **Release plan**: after the roadmap, while `make status` shows `Releases   no
   docs/releases.md` (or `not filled in yet`), the leader proposes the release
-  discovery; it blocks nothing. claude-planner writes `docs/releases.md` →
-  `./harness/review_with_codex.sh releases` → `RELEASES_APPROVED` (sealed) → the
-  user's OK. Any later change, a roadmap change or an unplanned incompatible change
-  only warns: revise it then.
+  discovery; it blocks nothing. One planned release is one milestone (the MVP, a
+  big release) grouping one or more phases: the leader reads the plan and asks the user
+  (MVP, how many big releases) with a recommendation, claude-planner proposes
+  `docs/releases.md` from the plan (table + `## Why these releases`),
+  `./harness/review_with_codex.sh releases` debates it until `RELEASES_APPROVED`
+  (sealed), and the user decides. Any later change, a roadmap change or an
+  unplanned incompatible change only warns: revise it then.
 - ❌ Claude never writes `.harness/changelog.json`, the releases verdict or seal,
   nor (activated) `CHANGELOG.md` and `changelog.d/`, and never runs the activation
   or `consolidate --apply` (the guard blocks them). Not activated, the project's own
