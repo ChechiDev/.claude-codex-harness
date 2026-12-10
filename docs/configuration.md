@@ -432,6 +432,8 @@ the web):
 | Rounds | number | review rounds recorded in `progress/review_history/` |
 | Plan ID | text | `01`, `1.2` |
 | Area | single select | the `[[areas]]` names + `General`; only with `[[areas]]` (a Project mirrored when it was `Unassigned`: rename that option to `General` in the field's settings; the sync stops and names it until then) |
+| Release | text | the release of the item's phase in `docs/releases.md`; only with an approved, sealed release plan (`applies: yes`) |
+| Changelog | single select | `yes` / `no` on a task: its fragment `changelog.d/<N.M>.md` exists (or is already consolidated into `CHANGELOG.md`); only in a project with the changelog activated |
 
 **Status.** A task: *Planned* (no subtask started) · *In progress* · *In review*
 (every subtask complete; its task-close gate pending or its PR open) · *Done*
@@ -446,8 +448,44 @@ plan unit lives in git, one file per item: `progress/project_items/<item>.json`
 (several machines never write the same file for different items; commit it with the
 rest of `progress/`).
 
+**Releases and milestones.** Only from the release plan the user approved:
+`docs/releases.md` with `applies: yes`, `RELEASES_APPROVED` and sealed
+(`progress/releases.sha256` matching). Without `docs/releases.md` nothing changes;
+with `applies: no` or a plan not approved and sealed yet, a line says so and there is
+no Release field nor milestone; a plan changed after its seal warns and leaves the
+Release values and the milestones as they are until the releases gate approves it
+again. With an approved plan, from the `## Planned releases` table
+([its format](design/releases.md#5-release-discovery-and-its-gate)):
+
+- one GitHub milestone per row, in the repository of the current directory, titled
+  `<release> — <goal>`. The only milestone titled `<release> — …` is adopted (also a
+  closed one), and renamed when the goal changed; with none it is created. Two or
+  more with that prefix (even one with the exact title): WARN, that release is left
+  to you (no close, no PR assignment) until you rename the extra ones out of that
+  prefix (closing them is not enough: closed milestones count too).
+- closed once every phase of its row is *Closed*. Never reopened, never deleted: a
+  release removed from the table leaves its milestone as it is, with a WARN.
+- given to each task's latest open or merged PR (from this repository) by the task's
+  phase, only when the PR has no milestone: one set by hand (or another) stays.
+  GitHub drops a milestone silently without push access: the sync checks the answer
+  and fails if it was dropped. Issues of the issues lane get none, and the Project
+  items are drafts (no milestone).
+- a row off the grammar (an old table: `01-03`, a goal over 60 characters…) is a WARN
+  and is skipped; so are a phase in no release, in two (it gets none) or not in the
+  roadmap. Never a failure.
+
+The repository is the one of the current directory, as `gh pr list` resolves it
+(`gh repo view --json=nameWithOwner,url`; with several remotes, `gh repo set-default`
+first), pinned once: every milestone call is `gh api --method=… --hostname=<its host>
+repos/<owner>/<name>/…`. Reads `GET …/milestones` (every page); writes `POST
+…/milestones`, `PATCH …/milestones/<n>` (title, `state=closed`) and `PATCH
+…/issues/<pr>` (`milestone`). The repository and its milestones are read before any
+write (a failure there: exit 1, nothing written); a failed write stops the run with
+exit 1 and the next run converges.
+
 **Idempotent and safe.** A run with nothing to change makes no write call.
-`PROJECT_SYNC_FLAGS=--dry-run` prints what it would do and writes nothing;
+`PROJECT_SYNC_FLAGS=--dry-run` prints what it would do (fields, items, milestones and
+PR assignments) and writes nothing;
 `--timeout N` overrides `timeout`; `-v` logs each call. A gh failure stops the run
 with exit 1; every item already created is in the map (atomic writes), and the next
 run resumes without duplicates: each item's body ends with a hidden marker

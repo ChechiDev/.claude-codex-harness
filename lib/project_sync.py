@@ -16,6 +16,13 @@ are the human's, set by hand in the web):
   Gate      the last gate round   PR        #n of the task    Rounds    review rounds
   Started   first commit (git)    Finished  merge or close (git)
   Plan ID   the plan id           Area      [[areas]] + General (only with [[areas]])
+  Release   the phase's release (only with an approved, sealed docs/releases.md)
+  Changelog yes | no: the task's changelog fragment exists (only once activated)
+
+Milestones (with that release plan only): one per release, `<release> — <goal>`,
+adopted by title or renamed by its `<release> — ` prefix, else created; closed once
+every phase of the release is Closed (never reopened nor deleted); given to the PR of
+each task that has none. A row off the table's grammar only warns.
 
 Status of a task: Planned (nothing started) · In progress (started, not all done) ·
 In review (all done; task-close gate pending or its PR open) · Done (closed, not
@@ -54,9 +61,13 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
+import _changelog
 import _config
 import _harness
+import _release_table
+import _releases
 import _resume
 import plan_status
 from _status import say
@@ -75,6 +86,11 @@ PLANNED, IN_PROGRESS, IN_REVIEW, DONE, CLOSED, SUPERSEDED = (
 )
 STATUSES = (PLANNED, IN_PROGRESS, IN_REVIEW, DONE, CLOSED, SUPERSEDED)
 PHASE, TASK = "Phase", "Task"
+RELEASE, CHANGELOG, YES, NO = "Release", "Changelog", "yes", "no"
+RE_SLUG = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
+RE_HOST = re.compile(r"^[A-Za-z0-9.-]{1,253}(:\d{1,5})?$")
+PAGE = 100
+ELIGIBLE = ("OPEN", "MERGED")  # the PR states that get a release milestone
 TEXT, SINGLE_SELECT, DATE, NUMBER = "TEXT", "SINGLE_SELECT", "DATE", "NUMBER"
 MAP_DIR = Path("progress/project_items")
 MAP_SCHEMA = 1
@@ -187,7 +203,9 @@ class Unit:
     values: dict[str, Value] = field(default_factory=dict)
 
 
-def field_specs(areas: Sequence[_config.Area]) -> list[FieldSpec]:
+def field_specs(
+    areas: Sequence[_config.Area], release: bool = False, changelog: bool = False
+) -> list[FieldSpec]:
     specs = [
         FieldSpec("Status", SINGLE_SELECT, STATUSES),
         FieldSpec("Level", SINGLE_SELECT, (PHASE, TASK)),
@@ -203,6 +221,10 @@ def field_specs(areas: Sequence[_config.Area]) -> list[FieldSpec]:
     if areas:
         names = (*(a.name for a in areas), _config.GENERAL)
         specs.append(FieldSpec("Area", SINGLE_SELECT, names))
+    if release:  # text: gh cannot add an option to a field, and releases come and go
+        specs.append(FieldSpec(RELEASE, TEXT))
+    if changelog:
+        specs.append(FieldSpec(CHANGELOG, SINGLE_SELECT, (YES, NO)))
     return specs
 
 
@@ -211,6 +233,17 @@ class PullRequest:
     number: int
     state: str  # OPEN | CLOSED | MERGED
     base: str = ""  # the branch it targets ("" unknown)
+    milestone: str | None = None  # the title of its milestone (None: it has none)
+
+
+@dataclass(frozen=True)
+class Pulls:
+    """Branch -> its latest PR (the PR field, the Status), and -> its latest open or
+    merged one (the one that gets the release milestone)."""
+
+    latest: dict[str, PullRequest]
+    eligible: dict[str, PullRequest] | None  # None: unknown, no PR gets a milestone
+    truncated: bool = False  # gh listed its maximum: some branches were asked apart
 
 
 @dataclass(frozen=True)
@@ -353,6 +386,16 @@ class TaskFacts:
     known: bool = True  # False: the status hangs on a PR gh could not list
 
 
+@dataclass(frozen=True)
+class Extra:
+    """The optional fields. releases: {phase: its release} (None: no approved release
+    plan, no Release field); changelog: the tasks with a changelog fragment (None: the
+    changelog is not activated, no Changelog field)."""
+
+    releases: dict[str, str] | None = None
+    changelog: set[str] | None = None
+
+
 class PlanReader:
     """The plan (feature_list.json, progress/, git) as Units. Runs from the project root."""
 
@@ -362,8 +405,11 @@ class PlanReader:
         cfg: _config.Config,
         git: GitFacts,
         prs: dict[str, PullRequest] | None,
+        extra: Extra | None = None,
     ) -> None:
         self.data, self.cfg, self.git, self.prs = data, cfg, git, prs
+        self.releases = extra.releases if extra else None
+        self.changelog = extra.changelog if extra else None
         self.areas = plan_status.plan_areas(data, cfg.areas)
         self.facts: dict[str, TaskFacts] = {}
 
@@ -417,6 +463,7 @@ class PlanReader:
             del values["Status"]
         if self.cfg.areas:
             values["Area"] = self.areas.get(tid, _config.GENERAL)
+        self._extra(values, pid, tid)
         title = one_line(str(task.get("title", "")))
         lines = [_check(_harness.complete(s), s["id"], s["name"]) for s in subs]
         body = _body(f"Task {tid} of phase {pid}.", lines, TASK, tid)
@@ -466,6 +513,14 @@ class PlanReader:
             return False  # merged into another branch (staging...), not the base
         return merged
 
+    def _extra(self, values: dict[str, Value], pid: str, tid: str | None) -> None:
+        """Release (the phase's, from the approved release plan) and Changelog (a task
+        whose fragment exists in changelog.d/ or was consolidated into CHANGELOG.md)."""
+        if self.releases is not None:
+            values[RELEASE] = self.releases.get(pid)
+        if self.changelog is not None:
+            values[CHANGELOG] = None if tid is None else YES if tid in self.changelog else NO
+
     # phases
     def _phase(self, phase: dict[str, Any], pid: str, tasks: list[dict[str, Any]]) -> Unit:
         subs = [_leaf(s, pid) for t in tasks for s in t.get("subtasks") or []]
@@ -495,6 +550,7 @@ class PlanReader:
             del values["Status"]
         if self.cfg.areas:
             values["Area"] = None
+        self._extra(values, pid, None)
         title = one_line(str(phase.get("title", "")))
         lines = [_check(_task_complete(t, pid), t["id"], t.get("title", "")) for t in tasks]
         body = _body(f"Phase {pid}.", lines, PHASE, pid)
@@ -559,6 +615,77 @@ def _phase_status(pid: str, subs: list[dict[str, Any]], tasks: list[str]) -> str
     if not _harness.phase_closed(pid):
         return IN_REVIEW
     return CLOSED if all(t == CLOSED for t in tasks) else DONE
+
+
+# ── the release plan and the changelog ───────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class ReleasePlan:
+    """The approved, sealed release plan: its releases and {phase: its release}."""
+
+    releases: tuple[_release_table.Release, ...]
+    phases: dict[str, str]
+
+
+def release_plan(root: Path, phases: Sequence[str]) -> ReleasePlan | None:
+    """The release plan when it is approved and sealed with `applies: yes`; else None,
+    with a line saying why (none at all without docs/releases.md). Its rows off the
+    grammar and its phases in no release only warn."""
+    doc = _releases.DOC
+    text = _approved_text(root)
+    if text is None:
+        return None
+    applies = _release_table.applies(text)
+    if applies is False:
+        say("SKIP", f"project-sync: releases do not apply ({doc}): no Release field, no milestones")
+        return None
+    if applies is None:
+        say("WARN", f"project-sync: {doc} has no `- applies:` yes|no: no milestones", sys.stderr)
+        return None
+    table = _release_table.parse(text)
+    owners, coverage = _release_table.phase_releases(table, phases)
+    for warning in [*table.warnings, *coverage]:
+        say("WARN", f"project-sync: {doc}: {one_line(warning, ERR_MAX)}", sys.stderr)
+    return ReleasePlan(table.releases, owners)
+
+
+def _approved_text(root: Path) -> str | None:
+    """docs/releases.md when it is approved and sealed (the very text the seal was
+    checked against), else None with a line saying why (none without the file)."""
+    doc = _releases.DOC
+    before = _read(root / doc)
+    state = _releases.state(root)
+    if state == _releases.MISSING:
+        return None
+    if state == _releases.CHANGED:
+        say(
+            "WARN",
+            f"project-sync: {doc} changed since it was approved: the Release field and the "
+            "milestones are left as they are until the releases gate approves it again",
+            sys.stderr,
+        )
+        return None
+    if state != _releases.OK_STATE:
+        say(
+            "SKIP",
+            f"project-sync: the release plan ({doc}) is not approved and sealed "
+            f"({_releases.LABELS[state]}): no Release field nor milestones yet",
+        )
+        return None
+    text = _read(root / doc)
+    if text != before:
+        say("WARN", f"project-sync: {doc} changed while it was read: run again", sys.stderr)
+        return None
+    return text
+
+
+def changelog_tasks(root: Path) -> set[str] | None:
+    """The tasks whose changelog fragment exists (changelog.d/<N.M>.md, or already
+    consolidated into CHANGELOG.md); None when the changelog is not activated."""
+    if not _changelog.activated(root):
+        return None
+    return {p.stem for p in _changelog.fragment_paths(root)} | _changelog.consolidated(root)
 
 
 # ── the map item -> plan unit (in git) ───────────────────────────────────────
@@ -717,6 +844,13 @@ class Item:
 
 
 @dataclass(frozen=True)
+class Milestone:
+    number: int
+    title: str
+    state: str  # open | closed
+
+
+@dataclass(frozen=True)
 class ProjectState:
     id: str
     fields: dict[str, Field]  # casefolded name -> field
@@ -782,6 +916,24 @@ class GitHub:
     def __init__(self, cfg: _config.ProjectConfig, runner: Runner, timeout: float) -> None:
         self.cfg, self.runner, self.timeout = cfg, runner, timeout
         self.key = f"{cfg.owner}/{cfg.number}"
+        self.host, self.repo = "", ""  # resolve_repository(): the milestones' repository
+
+    def resolve_repository(self) -> None:
+        """The repository of the current directory, as `gh pr list` resolves it, pinned
+        once (host and owner/name) for every milestone call: `gh api` alone would take
+        gh's default host, maybe another one."""
+        answer = self._json("repo", "view", "--json=nameWithOwner,url")
+        slug, url = _dig(answer, "nameWithOwner"), _dig(answer, "url")
+        host = urlsplit(url).netloc if isinstance(url, str) else ""
+        if not (isinstance(slug, str) and RE_SLUG.fullmatch(slug) and RE_HOST.fullmatch(host)):
+            raise SyncError("gh repo view: unexpected answer (no repository and host)")
+        self.host, self.repo = host, slug
+
+    def _rest(self, method: str, path: str, *fields: str) -> object:
+        if not self.repo:
+            raise SyncError("the milestones' repository is not resolved")
+        endpoint = f"repos/{self.repo}/{path}"
+        return self._json("api", f"--method={method}", f"--hostname={self.host}", endpoint, *fields)
 
     def owns(self, entry: Entry) -> bool:
         """The entry belongs to this Project (GitHub logins ignore case)."""
@@ -851,23 +1003,50 @@ class GitHub:
             raise SyncError(f"Project {self.key}: unexpected answer (fields not in one page)")
         return project
 
-    def pull_requests(self, branches: Sequence[str]) -> dict[str, PullRequest]:
-        """Branch -> its latest PR (any state) from this repository (a fork's PR with
-        the same branch name never counts). When the list is truncated, the branches it
-        missed are asked one by one."""
-        listed = self._prs("--limit=1000")
-        out = _latest(listed)
-        if len(listed) >= 1000:
-            for branch in (b for b in dict.fromkeys(branches) if b and b not in out):
-                out.update(_latest(self._prs("--limit=100", f"--head={branch}")))
-        return out
+    def pull_requests(self, branches: Sequence[str]) -> Pulls:
+        """The PRs of each branch from this repository (a fork's PR with the same
+        branch name never counts). When the list is truncated, the branches it missed
+        are asked one by one."""
+        listed = self._prs("--state=all", "--limit=1000")
+        truncated = len(listed) >= 1000
+        if truncated:
+            seen = _latest(listed)
+            for branch in (b for b in dict.fromkeys(branches) if b and b not in seen):
+                listed += self._prs("--state=all", "--limit=100", f"--head={branch}")
+        return Pulls(_latest(listed), _latest(listed, ELIGIBLE), truncated)
 
-    def _prs(self, *args: str) -> list[object]:
-        fields = "--json=number,headRefName,baseRefName,state,isCrossRepository"
-        found = self._json("pr", "list", "--state=all", *args, fields)
+    def eligible_prs(self, branches: Sequence[str], pulls: Pulls) -> Pulls:
+        """After a truncated list: the open and merged PRs of the branches with none
+        found yet, asked apart, so a pile of closed PRs never hides them (milestones)."""
+        found = dict(pulls.eligible or {})
+        for branch in (b for b in dict.fromkeys(branches) if b and b not in found):
+            head = f"--head={branch}"
+            for state in ("--state=open", "--state=merged"):
+                for name, pr in _latest(self._prs(state, "--limit=100", head), ELIGIBLE).items():
+                    if name not in found or found[name].number < pr.number:
+                        found[name] = pr
+        return replace(pulls, eligible=found)
+
+    def _prs(self, state: str, *args: str) -> list[object]:
+        fields = "--json=number,headRefName,baseRefName,state,isCrossRepository,milestone"
+        found = self._json("pr", "list", state, *args, fields)
         if not isinstance(found, list):
             raise SyncError("gh pr list: unexpected answer (not a list)")
         return found
+
+    def milestones(self) -> list[Milestone]:
+        """Every milestone of the repository (open and closed), every page, or
+        SyncError: a partial list would create a milestone twice."""
+        found: list[Milestone] = []
+        for page in range(1, MAX_PAGES + 1):
+            query = f"state=all&per_page={PAGE}&page={page}"
+            answer = self._rest("GET", f"milestones?{query}")
+            if not isinstance(answer, list):
+                raise SyncError("gh api milestones: unexpected answer (not a list)")
+            found += [_milestone(node) for node in answer]
+            if len(answer) < PAGE:
+                return found
+        raise SyncError(f"gh api milestones: more than {MAX_PAGES * PAGE} milestones")
 
     # writes
     def create_field(self, spec: FieldSpec) -> None:
@@ -889,6 +1068,25 @@ class GitHub:
             "project", "item-edit", f"--id={content_id}", f"--title={title}", f"--body={body}"
         )
 
+    def create_milestone(self, title: str) -> Milestone:
+        return _milestone(self._rest("POST", "milestones", f"--raw-field=title={title}"))
+
+    def rename_milestone(self, number: int, title: str) -> None:
+        self._rest("PATCH", f"milestones/{number}", f"--raw-field=title={title}")
+
+    def close_milestone(self, number: int) -> None:
+        self._rest("PATCH", f"milestones/{number}", "--raw-field=state=closed")
+
+    def assign_milestone(self, pr: int, number: int) -> None:
+        """A PR is an issue for the REST API: its milestone, by number. GitHub answers
+        200 and drops the milestone without push access: the answer is checked."""
+        answer = self._rest("PATCH", f"issues/{pr}", f"--field=milestone={number}")
+        if _dig(answer, "milestone", "number") != number:
+            raise SyncError(
+                f"PR #{pr}: GitHub did not set its milestone (does gh have push access to "
+                "the repository?)"
+            )
+
     def set_value(self, project_id: str, item: str, spec: Field, value: tuple[str, str]) -> None:
         """value: (kind, text); kind "clear" removes the value."""
         kind, text = value
@@ -901,6 +1099,18 @@ class GitHub:
             SINGLE_SELECT: "--single-select-option-id",
         }
         self._call(*args, "--clear" if kind == "clear" else f"{flag[kind]}={text}")
+
+
+def _milestone(node: object) -> Milestone:
+    number, title, state = (_dig(node, k) for k in ("number", "title", "state"))
+    if (
+        not isinstance(number, int)
+        or isinstance(number, bool)
+        or not isinstance(title, str)
+        or state not in ("open", "closed")
+    ):
+        raise SyncError("gh api milestones: unexpected answer (a milestone without number)")
+    return Milestone(number, title, str(state))
 
 
 def _nodes(project: dict[str, Any], key: str, where: str) -> list[object]:
@@ -918,7 +1128,8 @@ def _cursor(project: dict[str, Any], seen: set[str], key: str) -> str:
     return cursor
 
 
-def _latest(prs: list[object]) -> dict[str, PullRequest]:
+def _latest(prs: list[object], states: tuple[str, ...] = ()) -> dict[str, PullRequest]:
+    """Branch -> its PR with the highest number (among `states`, when given)."""
     out: dict[str, PullRequest] = {}
     for pr in prs:
         head, number, state = (_dig(pr, k) for k in ("headRefName", "number", "state"))
@@ -927,9 +1138,23 @@ def _latest(prs: list[object]) -> dict[str, PullRequest]:
             continue
         if not (isinstance(head, str) and isinstance(number, int) and isinstance(state, str)):
             continue
+        if states and state.upper() not in states:
+            continue
         if head not in out or out[head].number < number:
-            out[head] = PullRequest(number, state.upper(), base if isinstance(base, str) else "")
+            base = base if isinstance(base, str) else ""
+            out[head] = PullRequest(number, state.upper(), base, _pr_milestone(pr))
     return out
+
+
+def _pr_milestone(pr: object) -> str | None:
+    """Its milestone's title; one gh shows oddly counts as set (never overwritten)."""
+    milestone = _dig(pr, "milestone")
+    if milestone is None:
+        return None
+    title = _dig(milestone, "title")
+    if title == "":  # an empty object: no milestone
+        return None
+    return title if isinstance(title, str) else "?"
 
 
 def _clean(text: object) -> str:
@@ -1127,6 +1352,103 @@ class Sync:
             value = str(wanted)
         self.gh.set_value(self.state.id, item_id, spec, (kind, value))
 
+    # milestones: one per release of the approved release plan
+    def milestones(
+        self,
+        plan: ReleasePlan,
+        units: list[Unit],
+        existing: list[Milestone],
+        prs: dict[str, PullRequest] | None,
+    ) -> None:
+        """Adopt (same title, even closed), rename (same `<release> — ` prefix) or create
+        each release's milestone; close it once all its phases are Closed (never
+        reopen, never delete); give it to its tasks' PRs that have none."""
+        claimed: dict[str, Milestone] = {}
+        for release in plan.releases:
+            found = self._milestone(release, existing)
+            if found is not None:
+                claimed[release.name] = found
+        self._strays(existing, {r.name for r in plan.releases})
+        phase_status = {u.plan_id: u.values.get("Status") for u in units if u.level == PHASE}
+        for release in plan.releases:
+            found = claimed.get(release.name)
+            done = all(phase_status.get(p) == CLOSED for p in release.phases)
+            if found is not None and found.state == "open" and done:
+                self._change(f"close milestone {one_line(found.title)} (every phase Closed)")
+                if not self.dry:
+                    self.gh.close_milestone(found.number)
+        if prs is not None:
+            self._assign(plan, units, prs, claimed)
+
+    def _milestone(
+        self, release: _release_table.Release, existing: list[Milestone]
+    ) -> Milestone | None:
+        """Its milestone: the only one titled `<release> — …` (adopted as it is, or
+        renamed to the current goal), else a new one. Several: the human picks."""
+        prefix = f"{release.name}{_release_table.SEPARATOR}"
+        found = [m for m in existing if m.title.startswith(prefix)]
+        if len(found) > 1:
+            numbers = ", ".join(f"#{m.number}" for m in found)
+            say(
+                "WARN",
+                f"project-sync: milestones {numbers} all start with {one_line(prefix)!r}: "
+                f"release {release.name} left alone (rename the extra ones out of that prefix)",
+                sys.stderr,
+            )
+            return None
+        if found and found[0].title == release.title:
+            return found[0]
+        if found:
+            old = found[0]
+            self._change(
+                f"rename milestone #{old.number}: {one_line(old.title)} -> {release.title}"
+            )
+            if not self.dry:
+                self.gh.rename_milestone(old.number, release.title)
+            return replace(old, title=release.title)
+        self._change(f"create milestone {release.title}")
+        if self.dry:
+            return Milestone(0, release.title, "open")
+        return self.gh.create_milestone(release.title)
+
+    @staticmethod
+    def _strays(existing: list[Milestone], names: set[str]) -> None:
+        """A milestone shaped `<release> — <goal>` that no release claims: its release
+        left the table. Never closed nor deleted here: the human decides."""
+        for found in existing:
+            name = found.title.partition(_release_table.SEPARATOR)
+            if not name[1]:
+                continue
+            if name[0] and " " not in name[0] and name[0] not in names:
+                say(
+                    "WARN",
+                    f"project-sync: milestone #{found.number} {one_line(found.title)!r} "
+                    f"({found.state}) matches no release of {_releases.DOC} (removed from "
+                    "the table?): left as it is",
+                    sys.stderr,
+                )
+
+    def _assign(
+        self,
+        plan: ReleasePlan,
+        units: list[Unit],
+        prs: dict[str, PullRequest],
+        claimed: dict[str, Milestone],
+    ) -> None:
+        """Each task's PR (open or merged, from this repository) without a milestone
+        gets its phase's release milestone. A milestone already set stays."""
+        for unit in units:
+            pr = prs.get(unit.branch) if unit.level == TASK and unit.branch else None
+            if pr is None or pr.milestone is not None:
+                continue
+            release = plan.phases.get(str(unit.values.get("Phase")))
+            found = claimed.get(release) if release else None
+            if found is None:
+                continue
+            self._change(f"assign PR #{pr.number} to milestone {one_line(found.title)}")
+            if not self.dry:
+                self.gh.assign_milestone(pr.number, found.number)
+
 
 # ── entry point ──────────────────────────────────────────────────────────────
 
@@ -1161,9 +1483,14 @@ def _plan(root: Path) -> dict[str, Any]:
     return data
 
 
-def _branches(data: dict[str, Any], cfg: _config.Config) -> list[str]:
+def _branches(
+    data: dict[str, Any], cfg: _config.Config, phases: dict[str, str] | None = None
+) -> list[str]:
+    """The task branches (only of the tasks in `phases`, when given)."""
     out = []
     for task in data.get("features", []):
+        if phases is not None and str(task.get("phase")) not in phases:
+            continue
         try:
             out.append(_harness.task_branch(str(task["id"]), cfg))
         except ValueError:
@@ -1171,7 +1498,17 @@ def _branches(data: dict[str, Any], cfg: _config.Config) -> list[str]:
     return out
 
 
-def _pulls(gh: GitHub, branches: list[str]) -> dict[str, PullRequest] | None:
+def _eligible(gh: GitHub, branches: list[str], pulls: Pulls) -> Pulls:
+    """The PRs that can get a milestone after a truncated list; a failure only warns
+    (no PR gets a milestone this run), the rest of the sync goes on."""
+    try:
+        return gh.eligible_prs(branches, pulls)
+    except SyncError as exc:
+        say("WARN", f"project-sync: {exc}; no PR gets a milestone this run", sys.stderr)
+        return replace(pulls, eligible=None)
+
+
+def _pulls(gh: GitHub, branches: list[str]) -> Pulls | None:
     try:
         return gh.pull_requests(branches)
     except SyncError as exc:
@@ -1183,11 +1520,25 @@ def sync(root: Path, pcfg: _config.ProjectConfig, runner: Runner, dry: bool, tim
     cfg = _config.load(root)
     data = _plan(root)
     entries = load_map(root)
+    plan = release_plan(root, [str(p["id"]) for p in data["phases"]])
+    fragments = changelog_tasks(root)
     gh = GitHub(pcfg, runner, timeout)
-    run = Sync(gh, root, field_specs(cfg.areas), dry, print)
-    run.state = run.schema(gh.read())
-    units = PlanReader(data, cfg, GitFacts(), _pulls(gh, _branches(data, cfg))).units()
+    specs = field_specs(cfg.areas, plan is not None, fragments is not None)
+    run = Sync(gh, root, specs, dry, print)
+    project = gh.read()
+    if plan is not None:
+        gh.resolve_repository()
+    existing = gh.milestones() if plan is not None else []  # every read before any write
+    run.state = run.schema(project)
+    branches = _branches(data, cfg)
+    pulls = _pulls(gh, branches)
+    if plan is not None and pulls is not None and pulls.truncated:
+        pulls = _eligible(gh, _branches(data, cfg, plan.phases), pulls)
+    extra = Extra(plan.phases if plan is not None else None, fragments)
+    units = PlanReader(data, cfg, GitFacts(), pulls.latest if pulls else None, extra).units()
     run.run(units, entries)
+    if plan is not None:
+        run.milestones(plan, units, existing, pulls.eligible if pulls else None)
     if dry:
         print(f"project-sync: dry run, nothing written ({run.changes} change(s) to {gh.key})")
     elif run.changes:
