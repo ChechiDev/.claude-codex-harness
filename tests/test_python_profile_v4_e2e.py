@@ -399,12 +399,19 @@ GOOD = '"""User entity."""\n\n\nclass User:\n    """A user."""\n'
 
 
 @pytest.fixture
-def hooked(project: Project, tmp_path: Path) -> Project:
-    """The conftest project with the Python profile and its pre-commit hook installed."""
+def hooked(project: Project, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Project:
+    """The conftest project with the Python profile and its pre-commit hook installed.
+
+    Its uv (the sync here, then the hook inside the close commit) picks the interpreter
+    as in isolated_env, where the cache was warmed: no inherited UV_*, no real HOME."""
     root = project.root
     env = isolated_env(tmp_path)
     env["PRE_COMMIT_HOME"] = str(tmp_path / "pre-commit-home")
-    project.env.update({k: env[k] for k in ("UV_OFFLINE", "UV_CACHE_DIR", "PRE_COMMIT_HOME")})
+    # Removed from os.environ: project.env can only override, never unset.
+    for var in [k for k in os.environ if k.startswith(("UV_", "VIRTUAL_ENV"))]:
+        monkeypatch.delenv(var)
+    keys = ("HOME", "UV_OFFLINE", "UV_CACHE_DIR", "PRE_COMMIT_HOME")
+    project.env.update({k: env[k] for k in keys})
     res = subprocess.run(
         ["bash", str(TOOLKIT / "lib/scaffold_python.sh"), str(root), "pkg"],
         capture_output=True, text=True, check=False,
@@ -450,6 +457,21 @@ def test_the_close_commit_passes_the_installed_hook(hooked: Project) -> None:
     assert res.returncode == 0, _out(res)
     assert _head(hooked).endswith(SUBJECT + "\n")
     assert not (hooked.root / MSG).exists()
+
+
+@pytest.fixture
+def ci_uv_python(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The runner's own UV_PYTHON (setup-uv exports it), here one that cannot exist."""
+    monkeypatch.setenv("UV_PYTHON", "3.99")
+
+
+@pytest.mark.usefixtures("ci_uv_python")
+def test_the_hooked_project_ignores_the_runners_uv_variables(hooked: Project) -> None:
+    """The cache is warmed with no UV_* variable (tests/tools/warm_uv_cache.py): a sync
+    that inherits one may want wheels of another interpreter, absent offline."""
+    _ready(hooked, GOOD + "\n\nUSERS: list[User] = []\n")
+    res = _close(hooked)
+    assert res.returncode == 0, _out(res)
 
 
 def test_a_hook_failure_keeps_the_close_message_and_the_retry_commits(hooked: Project) -> None:
