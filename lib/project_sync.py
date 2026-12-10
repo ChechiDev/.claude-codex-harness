@@ -38,28 +38,44 @@ different items; a renumber rewrites only the files of the items it moves).
 
 Idempotent: a run with nothing to change makes no write call and touches no file.
 A gh failure stops the run; every item already created is in the map (atomic
-writes), so the next run resumes without duplicates.
+writes), so the next run resumes without duplicates. One run at a time per checkout
+(a lock in the git dir); a run sweeps the temporary map files a killed run left.
 
-  project_sync.py [--dry-run] [--timeout SECONDS] [-v]
+The gates run it themselves (review_with_codex.sh, after a final verdict) with
+`--gate --budget 120`: silent without [project], and any failure is a WARN naming
+`make project-sync` (exit 3), since the gate's verdict and exit code are not its
+business. The budget is cooperative (each gh call gets what is left) with a SIGALRM
+watchdog behind it. No map write while a close repair snapshot is pending or another
+gate run of the project is alive; the close and the PR refuse while a sync runs.
+
+  project_sync.py [--dry-run] [--timeout SECONDS] [--budget SECONDS] [--gate] [-v]
+  project_sync.py --busy   exit 0 while a sync runs in this checkout (the close waits)
+  project_sync.py --configured   exit 1 only when harness.toml has no [project]
 
 Exit: 0 synced, up to date, or no [project]; 1 a failure (config, plan index, gh,
-Project schema); 2 usage.
+Project schema, the budget used up, another run in progress, a pending close
+repair); 2 usage; 3 (--gate only) a failure, already reported as a WARN.
 """
 
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import logging
 import os
 import re
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import unicodedata
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from time import monotonic
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -70,6 +86,7 @@ import _release_table
 import _releases
 import _resume
 import plan_status
+from _gate_run import live_run
 from _status import say
 
 LOG = logging.getLogger("project_sync")
@@ -95,6 +112,16 @@ TEXT, SINGLE_SELECT, DATE, NUMBER = "TEXT", "SINGLE_SELECT", "DATE", "NUMBER"
 MAP_DIR = Path("progress/project_items")
 MAP_SCHEMA = 1
 RE_NODE_ID = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
+# write_entry's temporary files (their own namespace): what a run killed mid-write
+# leaves; the next run sweeps the untracked ones.
+# The first releases wrote `.<item>.<random>.tmp`: swept too (same protections).
+TMP_PREFIX = ".project-sync-"
+RE_MAP_TMP = re.compile(r"^\.(?:project-sync-)?[A-Za-z0-9_-]{1,100}\.[A-Za-z0-9_]{1,64}\.tmp$")
+LOCK_NAME = "harness-project-sync.lock"
+REPAIR_GLOB = "harness-doc-repair-*.json"  # review_with_codex.sh doc_repair_snap
+GATE_ADVICE = "the gate's verdict stands; run make project-sync"
+GATE_WARNED = 3  # --gate: the run failed and said so (one WARN line)
+WATCHDOG_GRACE = 2  # seconds past --budget before the watchdog stops a stalled run
 RE_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 RE_MENTION = re.compile(r"@(?=[A-Za-z0-9])")
 RE_MARKDOWN = re.compile(r"[\\`*_{}\[\]()<>#+!|~]")
@@ -158,6 +185,14 @@ query($owner: String!, $number: Int!, $cursor: String) {
 
 class SyncError(Exception):
     """The sync cannot go on: the message says why (and what the human does)."""
+
+
+class BudgetError(SyncError):
+    """--budget used up: the run stops (never swallowed as an optional lookup)."""
+
+
+class StoppedError(BudgetError):
+    """A signal (the gate forwards INT/TERM/HUP): the run stops like a used-up budget."""
 
 
 # ── text ─────────────────────────────────────────────────────────────────────
@@ -280,7 +315,8 @@ class GitFacts:
     """What git says about the plan's work: close commits, branches and merges. Every
     query fails soft (no git, no repository: no facts)."""
 
-    def __init__(self) -> None:
+    def __init__(self, deadline: float | None = None) -> None:
+        self.deadline = deadline  # --budget: every git query gets what is left
         self.log = self._log()
         self.refs = set(
             self._lines("for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes")
@@ -288,8 +324,10 @@ class GitFacts:
         self.base = self._base()
         self.merges = self._merges()
 
-    @staticmethod
-    def _run(*args: str) -> str | None:
+    def _run(self, *args: str) -> str | None:
+        limit = None if self.deadline is None else self.deadline - monotonic()
+        if limit is not None and limit <= 0:
+            raise BudgetError(f"time budget used up before git {args[0]}")
         try:
             res = subprocess.run(
                 ["git", *args],
@@ -297,7 +335,10 @@ class GitFacts:
                 capture_output=True,
                 check=False,
                 stdin=subprocess.DEVNULL,
+                timeout=limit,
             )
+        except subprocess.TimeoutExpired as exc:
+            raise BudgetError(f"time budget used up during git {args[0]}") from exc
         except OSError:
             return None
         return res.stdout if res.returncode == 0 else None
@@ -707,11 +748,23 @@ class Entry:
         return json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
 
 
-def _entry(path: Path) -> Entry:
+def read_entry(path: Path) -> Entry:
+    """One map file as an Entry, or SyncError (also the close manifest's test of a map
+    file, _close_scope)."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
     except (OSError, ValueError) as exc:
         raise SyncError(f"{path}: unreadable map entry ({exc}); fix or remove it") from exc
+    return parse_entry(text, path.stem, str(path))
+
+
+def parse_entry(text: str, stem: str, where: str) -> Entry:
+    """A map entry's text as an Entry, or SyncError: the shape the sync writes, exactly,
+    for the file named <stem>.json."""
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise SyncError(f"{where}: unreadable map entry ({exc}); fix or remove it") from exc
     keys = {"schema", "project", "item", "level", "plan_id", "title", "branch", "pr", "superseded"}
     ok = (
         isinstance(data, dict)
@@ -725,11 +778,11 @@ def _entry(path: Path) -> Entry:
             data["pr"] is None or (isinstance(data["pr"], int) and not isinstance(data["pr"], bool))
         )
         and isinstance(data["superseded"], bool)
-        and data["item"] == path.stem
+        and data["item"] == stem
         and data["level"] in (PHASE, TASK)
     )
     if not ok:
-        raise SyncError(f"{path}: invalid map entry; fix or remove it")
+        raise SyncError(f"{where}: invalid map entry; fix or remove it")
     data.pop("schema")
     return Entry(**data)
 
@@ -752,7 +805,7 @@ def load_map(root: Path) -> list[Entry]:
     links = [p.name for p in paths if p.is_symlink() or not p.is_file()]
     if links:
         raise SyncError(f"{folder}: {', '.join(links)} not a regular file; fix or remove it")
-    return [_entry(p) for p in paths]
+    return [read_entry(p) for p in paths]
 
 
 def write_entry(root: Path, entry: Entry) -> None:
@@ -762,7 +815,7 @@ def write_entry(root: Path, entry: Entry) -> None:
         raise SyncError(f"refusing a map entry for item id {entry.item!r}")
     folder = map_dir(root)
     folder.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=folder, prefix=f".{entry.item}.", suffix=".tmp")
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix=f"{TMP_PREFIX}{entry.item}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(entry.as_json())
@@ -774,6 +827,46 @@ def write_entry(root: Path, entry: Entry) -> None:
 
 def remove_entry(root: Path, entry: Entry) -> None:
     (map_dir(root) / f"{entry.item}.json").unlink(missing_ok=True)
+
+
+def sweep_temporary(root: Path) -> None:
+    """Remove the temporary map files of a killed run (their exact mkstemp shape,
+    untracked regular files only): left there, the close would see them as foreign."""
+    folder = map_dir(root)
+    tracked = _tracked_names(root)
+    if not folder.is_dir() or tracked is None:
+        return
+    for path in folder.iterdir():
+        if path.name in tracked or not RE_MAP_TMP.fullmatch(path.name):
+            continue
+        if path.is_file() and not path.is_symlink():
+            LOG.info("event=sweep path=%s", path.name)
+            path.unlink(missing_ok=True)
+
+
+def _tracked_names(root: Path) -> set[str] | None:
+    """Names under the map in the index or in HEAD; empty outside a git repository;
+    None when git cannot tell (then nothing is swept)."""
+    if _git_path(root, LOCK_NAME) is None:
+        return set()
+    names: set[str] = set()
+    for args in (
+        ("ls-files", "-z", "--", MAP_DIR.as_posix()),
+        ("ls-tree", "-r", "-z", "--name-only", "HEAD", "--", MAP_DIR.as_posix()),
+    ):
+        res = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, check=False)
+        unborn = args[0] == "ls-tree" and not _has_head(root)
+        if res.returncode != 0 and not unborn:
+            return None
+        names |= {Path(p).name for p in res.stdout.split("\0") if p}
+    return names
+
+
+def _has_head(root: Path) -> bool:
+    res = subprocess.run(
+        ["git", "rev-parse", "--verify", "-q", "HEAD"], cwd=root, capture_output=True, check=False
+    )
+    return res.returncode == 0
 
 
 Matcher = Callable[[Unit, Entry], bool]
@@ -913,8 +1006,15 @@ class GitHub:
     """`gh` for one Project. Every call: a list of arguments, values as `--flag=value`
     (a value can never be read as a flag), the configured timeout."""
 
-    def __init__(self, cfg: _config.ProjectConfig, runner: Runner, timeout: float) -> None:
+    def __init__(
+        self,
+        cfg: _config.ProjectConfig,
+        runner: Runner,
+        timeout: float,
+        deadline: float | None = None,
+    ) -> None:
         self.cfg, self.runner, self.timeout = cfg, runner, timeout
+        self.deadline = deadline  # monotonic() time the whole run must end by (--budget)
         self.key = f"{cfg.owner}/{cfg.number}"
         self.host, self.repo = "", ""  # resolve_repository(): the milestones' repository
 
@@ -939,12 +1039,32 @@ class GitHub:
         """The entry belongs to this Project (GitHub logins ignore case)."""
         return entry.project.casefold() == self.key.casefold()
 
+    def _limit(self, verb: str) -> float:
+        """This call's timeout: the configured one, cut to what is left of the budget."""
+        if self.deadline is None:
+            return self.timeout
+        left = self.deadline - monotonic()
+        if left <= 0:
+            raise BudgetError(
+                f"time budget used up before gh {verb}: the next run finishes it "
+                "(it resumes without duplicates)"
+            )
+        return min(self.timeout, left)
+
+    def check_budget(self, what: str) -> None:
+        """BudgetError once the deadline passed: no more local changes either."""
+        if self.deadline is not None and self.deadline - monotonic() <= 0:
+            raise BudgetError(f"time budget used up before {what}")
+
     def _call(self, *args: str) -> str:
         verb = " ".join(args[:2])
+        limit = self._limit(verb)
         try:
-            res = self.runner([self.cfg.gh, *args], self.timeout)
+            res = self.runner([self.cfg.gh, *args], limit)
         except subprocess.TimeoutExpired as exc:
-            raise SyncError(f"gh {verb} timed out after {self.timeout:g}s") from exc
+            if limit < self.timeout:  # cut by the budget: the budget is what ran out
+                raise BudgetError(f"time budget used up during gh {verb}") from exc
+            raise SyncError(f"gh {verb} timed out after {limit:g}s") from exc
         except OSError as exc:
             raise SyncError(f"gh cannot run ({self.cfg.gh}): {exc}") from exc
         if res.returncode != 0:
@@ -1243,6 +1363,7 @@ class Sync:
         for gone in [e for e in mine if e.item not in self.state.items]:
             self._change(f"forget item {gone.item} (no longer in the Project)")
             if not self.dry:
+                self.gh.check_budget("a map change")
                 remove_entry(self.root, gone)
         alive = [e for e in mine if e.item in self.state.items]
         paired, left = pair(units, alive)
@@ -1279,6 +1400,7 @@ class Sync:
                 entry = Entry(self.gh.key, found[0].id, unit.level, unit.plan_id, unit.title)
                 self._change(f"adopt item {entry.item} for {unit.plan_id}")
                 if not self.dry:
+                    self.gh.check_budget("a map change")
                     write_entry(self.root, entry)
                 adopted[index] = entry
                 free.remove(found[0])
@@ -1288,6 +1410,7 @@ class Sync:
         if not entry.superseded:
             self._change(f"supersede item {entry.item} (was {entry.level} {entry.plan_id})")
             if not self.dry:
+                self.gh.check_budget("a map change")
                 write_entry(self.root, replace(entry, superseded=True))
         self._values(entry.item, f"{entry.plan_id} (superseded)", {"Status": SUPERSEDED})
 
@@ -1305,7 +1428,7 @@ class Sync:
             return None
         item = self.gh.create_item(unit.item_title, unit.body)
         entry = Entry(self.gh.key, item, unit.level, unit.plan_id, unit.title, unit.branch, unit.pr)
-        write_entry(self.root, entry)  # before anything else can fail
+        write_entry(self.root, entry)  # before anything else can fail (even the budget)
         return entry
 
     def _repair(self, entry: Entry, unit: Unit) -> None:
@@ -1318,6 +1441,7 @@ class Sync:
         if entry.plan_id != unit.plan_id:
             self._change(f"pair item {entry.item}: {entry.plan_id} -> {unit.plan_id}")
         if not self.dry:
+            self.gh.check_budget("a map change")
             write_entry(self.root, fresh)
 
     def _draft(self, unit: Unit, item: Item | None) -> None:
@@ -1457,7 +1581,19 @@ def _args(argv: list[str]) -> argparse.Namespace:
     ap = argparse.ArgumentParser(prog="project_sync.py", description="make project-sync")
     ap.add_argument("--dry-run", action="store_true", help="print the changes, write nothing")
     ap.add_argument("--timeout", type=int, help="seconds per gh call (default: [project] timeout)")
+    ap.add_argument("--budget", type=int, help="seconds for the whole run (a gate passes 120)")
+    ap.add_argument(
+        "--gate",
+        action="store_true",
+        help="run by a gate: silent without [project], WARN on failure",
+    )
     ap.add_argument("-v", "--verbose", action="store_true", help="log every gh call and change")
+    ap.add_argument(
+        "--busy", action="store_true", help="exit 0 when a project-sync runs in this checkout"
+    )
+    ap.add_argument(
+        "--configured", action="store_true", help="exit 1 only when harness.toml has no [project]"
+    )
     return ap.parse_args(argv)
 
 
@@ -1503,6 +1639,8 @@ def _eligible(gh: GitHub, branches: list[str], pulls: Pulls) -> Pulls:
     (no PR gets a milestone this run), the rest of the sync goes on."""
     try:
         return gh.eligible_prs(branches, pulls)
+    except BudgetError:
+        raise
     except SyncError as exc:
         say("WARN", f"project-sync: {exc}; no PR gets a milestone this run", sys.stderr)
         return replace(pulls, eligible=None)
@@ -1511,18 +1649,33 @@ def _eligible(gh: GitHub, branches: list[str], pulls: Pulls) -> Pulls:
 def _pulls(gh: GitHub, branches: list[str]) -> Pulls | None:
     try:
         return gh.pull_requests(branches)
+    except BudgetError:
+        raise
     except SyncError as exc:
         say("WARN", f"project-sync: {exc}; the PR field is left as it is", sys.stderr)
         return None
 
 
-def sync(root: Path, pcfg: _config.ProjectConfig, runner: Runner, dry: bool, timeout: float) -> int:
+def sync(  # noqa: PLR0913
+    root: Path,
+    pcfg: _config.ProjectConfig,
+    runner: Runner,
+    dry: bool,
+    timeout: float,
+    *,
+    deadline: float | None = None,
+    gate_pid: int | None = None,
+) -> int:
     cfg = _config.load(root)
     data = _plan(root)
+    if not dry:
+        _no_gate_running(root, gate_pid)
+        _no_pending_repair(root)
+        sweep_temporary(root)
     entries = load_map(root)
     plan = release_plan(root, [str(p["id"]) for p in data["phases"]])
     fragments = changelog_tasks(root)
-    gh = GitHub(pcfg, runner, timeout)
+    gh = GitHub(pcfg, runner, timeout, deadline)
     specs = field_specs(cfg.areas, plan is not None, fragments is not None)
     run = Sync(gh, root, specs, dry, print)
     project = gh.read()
@@ -1535,7 +1688,8 @@ def sync(root: Path, pcfg: _config.ProjectConfig, runner: Runner, dry: bool, tim
     if plan is not None and pulls is not None and pulls.truncated:
         pulls = _eligible(gh, _branches(data, cfg, plan.phases), pulls)
     extra = Extra(plan.phases if plan is not None else None, fragments)
-    units = PlanReader(data, cfg, GitFacts(), pulls.latest if pulls else None, extra).units()
+    facts = GitFacts(deadline)
+    units = PlanReader(data, cfg, facts, pulls.latest if pulls else None, extra).units()
     run.run(units, entries)
     if plan is not None:
         run.milestones(plan, units, existing, pulls.eligible if pulls else None)
@@ -1548,26 +1702,187 @@ def sync(root: Path, pcfg: _config.ProjectConfig, runner: Runner, dry: bool, tim
     return 0
 
 
+def _git_path(root: Path, name: str) -> Path | None:
+    """<name> in the checkout's git dir (a linked worktree has its own); None outside a
+    git repository. Any other git failure is a SyncError (fail closed)."""
+    res = subprocess.run(
+        ["git", "rev-parse", "--git-path", name],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    rel = res.stdout.strip()
+    if res.returncode == 0 and rel:
+        return root / rel
+    if "not a git repository" in res.stderr:
+        return None
+    raise SyncError(f"cannot find the git dir: {_clean(res.stderr)}")
+
+
+def _no_gate_running(root: Path, own: int | None) -> None:
+    """No map write while another gate run of this project is alive (its close, PR or
+    repair would see the map change under it). <own>: the gate that launched us."""
+    runs = _git_path(root, "harness-gate-runs")
+    marks = sorted(runs.glob("run_*")) if runs is not None and runs.is_dir() else []
+    for mark in marks:
+        pid = mark.name.removeprefix("run_")
+        if pid != str(own) and live_run(pid):
+            raise SyncError(
+                f"a gate of this project is running (pid {pid}): run make project-sync after it"
+            )
+
+
+def _no_pending_repair(root: Path) -> None:
+    """A close repair snapshots the tree (review_with_codex.sh doc_repair_tree) and
+    refuses the close if anything else changes: no map write until that close."""
+    lock = _git_path(root, LOCK_NAME)
+    pending = sorted(lock.parent.glob(REPAIR_GLOB)) if lock is not None else []
+    if pending:
+        raise SyncError(
+            f"a close repair is pending ({pending[0].name}): the map waits until that close "
+            "commits; run make project-sync after it"
+        )
+
+
+def _terminated(signum: int, frame: object) -> None:
+    raise StoppedError("stopped by a signal (the running gh call was stopped too)")
+
+
+@contextmanager
+def terminable() -> Iterator[None]:
+    """SIGTERM ends the run like any failure: the gh call in flight is killed and reaped
+    (subprocess.run does it on an exception) before the lock is released."""
+    previous = signal.signal(signal.SIGTERM, _terminated)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def _expired(signum: int, frame: object) -> None:
+    raise BudgetError("the run passed its time budget (stopped by the watchdog)")
+
+
+@contextmanager
+def watchdog(budget: int | None) -> Iterator[None]:
+    """A portable outer bound (SIGALRM, main thread only): a stall the cooperative
+    budget cannot see (git, the disk) still ends the run soon after --budget."""
+    usable = budget is not None and hasattr(signal, "SIGALRM")
+    if not usable or budget is None:
+        yield
+        return
+    previous = signal.signal(signal.SIGALRM, _expired)
+    signal.alarm(budget + WATCHDOG_GRACE)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+@contextmanager
+def one_run(root: Path) -> Iterator[None]:
+    """One sync at a time per checkout: a second one (a gate's and the human's) would
+    create the same items twice. Never waits: the later run stops and says why."""
+    path = _git_path(root, LOCK_NAME)
+    if path is None:
+        yield
+        return
+    with os.fdopen(_open_lock(path), "a", encoding="utf-8") as handle:
+        if not _flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB):
+            raise SyncError("another project-sync is running in this checkout")
+        yield
+
+
+def _open_lock(path: Path) -> int:
+    """The lock file, opened without following a link; a regular file or SyncError."""
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise SyncError(f"{path} is not a regular file: remove it")
+    return fd
+
+
+def _flock(fd: int, how: int) -> bool:
+    """flock(); False only when another process holds it (other errors raise)."""
+    try:
+        fcntl.flock(fd, how)
+    except BlockingIOError:
+        return False
+    return True
+
+
+def busy(root: Path) -> bool:
+    """A project-sync is running in this checkout (the close and the PR wait for it)."""
+    path = _git_path(root, LOCK_NAME)
+    if path is None or not path.is_file() or path.is_symlink():
+        return False
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "r", encoding="utf-8"):
+        return not _flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+
+
 def _guarded(root: Path, args: argparse.Namespace, runner: Runner) -> int:
+    deadline = monotonic() + args.budget if args.budget else None
+    with watchdog(args.budget), terminable():
+        return _bounded(root, args, runner, deadline)
+
+
+def _bounded(root: Path, args: argparse.Namespace, runner: Runner, deadline: float | None) -> int:
     try:
         pcfg = _config.load_project(root)
         if pcfg is None:
-            print(f"project-sync: no [project] in {_config.CONFIG_FILE}: nothing to do (opt-in)")
+            if not args.gate:  # a gate says nothing: the mirror is opt-in
+                print(
+                    f"project-sync: no [project] in {_config.CONFIG_FILE}: nothing to do (opt-in)"
+                )
             return 0
         timeout = float(args.timeout or pcfg.timeout)
-        return sync(root, pcfg, runner, args.dry_run, timeout)
+        with one_run(root):
+            gate_pid = os.getppid() if args.gate else None
+            return sync(
+                root, pcfg, runner, args.dry_run, timeout, deadline=deadline, gate_pid=gate_pid
+            )
     except (_config.ConfigError, SyncError, OSError) as exc:
+        if args.gate:
+            say("WARN", f"project-sync: {exc} — {GATE_ADVICE}", sys.stderr)
+            return GATE_WARNED
         say("FAIL", f"project-sync: {exc}", sys.stderr)
         return 1
 
 
 def main(argv: list[str], runner: Runner | None = None) -> int:
     args = _args(argv)
-    if args.timeout is not None and not 1 <= args.timeout <= _config.PROJECT_TIMEOUT_MAX:
-        say("FAIL", f"--timeout must be 1-{_config.PROJECT_TIMEOUT_MAX} seconds", sys.stderr)
-        return 2
+    top = _config.PROJECT_TIMEOUT_MAX
+    for flag, value in (("--timeout", args.timeout), ("--budget", args.budget)):
+        if value is not None and not 1 <= value <= top:
+            say("FAIL", f"{flag} must be 1-{top} seconds", sys.stderr)
+            return 2
     _logging(args.verbose)
+    if args.busy:
+        return _busy_exit(Path.cwd())
+    if args.configured:
+        return _configured_exit(Path.cwd())
     return _guarded(Path.cwd(), args, runner or subprocess_runner)
+
+
+def _configured_exit(root: Path) -> int:
+    """--configured: 1 without [project]; 0 with it, also an invalid one (the gate's
+    sync then warns about it)."""
+    try:
+        return 0 if _config.load_project(root) is not None else 1
+    except (_config.ConfigError, OSError):
+        return 0
+
+
+def _busy_exit(root: Path) -> int:
+    """--busy: 0 a sync holds the lock, 1 none, 2 cannot tell (the caller decides)."""
+    try:
+        return 0 if busy(root) else 1
+    except (SyncError, OSError):
+        return 2
 
 
 if __name__ == "__main__":

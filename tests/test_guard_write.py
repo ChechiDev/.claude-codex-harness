@@ -69,6 +69,8 @@ def test_blocks_acceptance_tests(project: Project) -> None:
         "progress/phase_review_01.md",
         "progress/plan_roadmap.sha256",
         "progress/plan_phase_01.sha256",
+        # The Project mirror's map (written by project-sync only; the close commits it).
+        "progress/project_items/PVTI_001.json",
     ],
 )
 def test_blocks_codex_owned_verdict_files(project: Project, rel: str) -> None:

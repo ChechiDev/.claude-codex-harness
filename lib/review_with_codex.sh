@@ -537,6 +537,12 @@ doc_repair_loop() {
 close_commit() {
   local id="$1" msg="progress/close_$1.msg" log text bak rc
   close_msg_recover "$id" || true
+  if project_sync_busy; then
+    CLOSE_WHY="a project-sync is running"
+    fail "a project-sync is running in this checkout: nothing committed. Retry when it" \
+      "ends: ./harness/review_with_codex.sh close $id" >&2
+    return 1
+  fi
   if ! doc_repair_tree "$id" check; then
     CLOSE_WHY="$R_SCOPE"
     fail "$R_SCOPE of $id: nothing committed. The human checks the paths above and" \
@@ -613,6 +619,13 @@ close_commit() {
     return 1
   fi
   rm -f "$scope"
+  # What git add staged under the Project map must be what the manifest admitted.
+  if ! python3 "$scope_py" staged "$id"; then
+    close_msg_recover "$id" 2>/dev/null; trap - INT TERM HUP
+    CLOSE_WHY="the staged Project map is not what the manifest admitted"
+    fail "the close of $id staged Project map files it did not admit: nothing committed" >&2
+    return 1
+  fi
   if ! printf '%s\n' "$text" | git commit -q -F -; then
     close_msg_recover "$id" 2>/dev/null; trap - INT TERM HUP
     CLOSE_WHY="git commit failed"
@@ -650,6 +663,11 @@ open_pr() {
   base="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null)"
   base="${base#origin/}"; : "${base:=main}"
   retry="retry with: ./harness/review_with_codex.sh pr $tid"
+  if project_sync_busy; then
+    PR_WHY="a project-sync is running"
+    warn "a project-sync is running in this checkout: the PR for task $tid waits; $retry" >&2
+    return 0
+  fi
   # PR barrier (issue #55): never push or open a PR for a state without a green
   # full check. The Stop hook only warns; this is where the check is enforced.
   # git push sends only HEAD: uncommitted changes (untracked included) would let a
@@ -766,6 +784,62 @@ open_pr_if_due() {
   open_pr_attempt "$tid" || true
 }
 
+# GitHub Project mirror (docs/configuration.md [project], opt-in): once a gate's verdict
+# is final, recorded and sealed, the harness runs project-sync itself, never a model.
+# Which: an approved plan (roadmap, phase, task, subtask plan), every code verdict and
+# every task-close / phase-close verdict; never the issues lane (not mirrored). The
+# whole run has PROJECT_SYNC_BUDGET seconds (each gh call its [project] timeout) and
+# is a WARN at most: it never changes the verdict, the seal or this script's exit
+# code. Without [project] it prints nothing. Its map writes (progress/project_items/)
+# reach git with the next close (_close_scope admits them); a run cut short resumes
+# with `make project-sync`. It runs here, outside Claude's sandbox (this script is an
+# excluded command) with the user's gh, like the PR step.
+PROJECT_SYNC_BUDGET=120
+# $1 = gate, $2 = id, $3 = the final verdict token, $4 = the approval token.
+project_sync_due() {
+  case "$2" in ISS-*|draft|"") return 1 ;; esac
+  case "$1" in
+    code|task-close|phase-close) return 0 ;;
+    roadmap|phase|task|plan) [ -n "$4" ] && [ "$3" = "$4" ] ;;
+    *) return 1 ;;
+  esac
+}
+# Exit 0 when harness.toml configures [project], as the TOML parser reads it (also an
+# invalid section: the sync then warns). No `project` in the file: nothing launched.
+project_sync_configured() {
+  [ -f harness.toml ] && grep -q project harness.toml &&
+    python3 -B "$HARNESS_DIR/project_sync.py" --configured </dev/null 2>/dev/null
+}
+# Exit 0 while a project-sync holds this checkout's lock: the close, the PR and a doc
+# repair snapshot wait (its map writes would land between their checks and commits).
+project_sync_busy() {
+  project_sync_configured || return 1
+  python3 -B "$HARNESS_DIR/project_sync.py" --busy </dev/null 2>/dev/null
+}
+project_sync_after() {
+  local rc pid
+  project_sync_configured || return 0
+  # The verdict is final: a signal now only stops the mirror (forwarded to it), never
+  # the gate's exit code. The child runs in the background so the gate can forward.
+  python3 -B "$HARNESS_DIR/project_sync.py" --gate --budget "$PROJECT_SYNC_BUDGET" \
+    </dev/null &
+  pid=$!
+  trap 'kill -TERM "$pid" 2>/dev/null' INT TERM HUP
+  if wait "$pid"; then rc=0; else rc=$?; fi
+  # wait returns early (>128) when a trapped signal arrives: reap the real status.
+  while kill -0 "$pid" 2>/dev/null; do
+    if wait "$pid"; then rc=0; else rc=$?; fi
+  done
+  trap - INT TERM HUP
+  # 0 synced; 3 it failed and already said why (one WARN). Anything else (a crash, a
+  # signal) gets its own WARN.
+  case "$rc" in
+    0|3) ;;
+    *) warn "project-sync stopped (exit $rc): the gate's verdict stands; run make project-sync" >&2 ;;
+  esac
+  return 0
+}
+
 case "$PHASE" in
   seal)    exec python3 "$HARNESS_DIR/_guard.py" seal "$@" ;;
   close)   [ -n "${1:-}" ] || usage; attempt_begin close "$1" || exit 1
@@ -825,7 +899,12 @@ case "$PHASE" in
   task-close)  python3 "$HARNESS_PY" task-close-ready "$ID" || exit 1 ;;
   phase-close) python3 "$HARNESS_PY" phase-close-ready "$ID" || exit 1 ;;
   issue)   python3 "$HARNESS_PY" issue-ready "$ID" || exit 1 ;;
-  doc)     close_msg_recover "$ID" || true
+  doc)     if project_sync_busy; then
+             fail "a project-sync is running in this checkout: retry when it ends:" \
+               "./harness/review_with_codex.sh doc $ID" >&2
+             exit 1
+           fi
+           close_msg_recover "$ID" || true
            # Repair mode (issue #133): a pending close, red because of its doc.
            if [ -e "progress/close_$ID.msg" ] && leaf_done "$ID"; then
              doc_repair_ready "$ID" || exit 1
@@ -1430,4 +1509,5 @@ if [ -n "$SEAL_ON" ] && [ "$TOKEN" = "$SEAL_ON" ]; then
   fi
 fi
 attempt_end "$STEP" "$ID" ok "$TOKEN"
+if project_sync_due "$PHASE" "$ID" "$TOKEN" "$SEAL_ON"; then project_sync_after; fi
 exit 0

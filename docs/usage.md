@@ -599,7 +599,8 @@ step, with a test Project first:
    (it lists the fields and items it would create, and writes nothing).
 4. `make project-sync`: it creates the fields and one item per phase and task, and
    writes `progress/project_items/*.json` (commit them with the rest of
-   `progress/`, so the team and your other machines reuse the same items).
+   `progress/`, so the team and your other machines reuse the same items; from then
+   on the subtask closes commit them for you).
 5. Run it again: `Project ... is up to date` (no write). Arrange the views (board by
    Status, group by Area or Phase…) by hand in the web; the sync never touches them.
 6. Releases (optional): once the release plan is approved and sealed
@@ -616,8 +617,13 @@ the plan, `progress/` (verdicts, review rounds) and git (close commits, branches
 merges). After a re-plan, run it again: renumbered tasks keep their items (paired by
 branch/PR, then by title) and what the plan dropped turns *Superseded*.
 
-For now you run it by hand; delivery 3 makes the gates call it (a WARN with a
-timeout, never blocking a gate).
+From then on the gates run it themselves after each final verdict (an approved plan,
+every code verdict, every task-close and phase-close), within 120 s and as a WARN at
+most: a failure never changes a gate. If a gate prints `[WARN] project-sync: … run
+make project-sync` (no network, gh logged out, a first sync too large for 120 s), run
+`make project-sync` when you can: it resumes without duplicates. The map files it
+writes go into the next subtask close commit. Details in
+[configuration](configuration.md#github-project-mirror-harnesstoml-project).
 
 ## Checking that Codex really ran
 

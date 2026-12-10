@@ -169,6 +169,9 @@ def test_task_cycle_end_to_end(tmp_path: Path, kind: str) -> None:
     )
     assert f"--head {branch}" in create and "--base main" in create
     assert "Greeting task." in (tmp_path / "gh.log.body").read_text()
+    # No [project] in harness.toml: the gates never run the Project mirror's gh calls.
+    gh_calls = (tmp_path / "gh.log").read_text().splitlines()
+    assert not [ln for ln in gh_calls if ln.startswith(("api ", "project ", "repo "))], gh_calls
 
     # 6. The project stays healthy and the gates ran in order.
     _ok(project.make("check"), "final make check")

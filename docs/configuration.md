@@ -445,8 +445,11 @@ A phase: the same with its phase-close gate; *Closed* once every task is Closed.
 1) the task's branch or PR, 2) its title at the same level; an item left unpaired
 becomes *Superseded* (never deleted) and the unit gets a new item. The map item →
 plan unit lives in git, one file per item: `progress/project_items/<item>.json`
-(several machines never write the same file for different items; commit it with the
-rest of `progress/`).
+(several machines never write the same file for different items). Only project-sync
+writes it: the guard keeps Claude's tools off its files and the directory itself (like
+the verdicts). The close of a subtask commits it
+(see below); after a manual run outside a subtask, commit it with the rest of
+`progress/`.
 
 **Releases and milestones.** Only from the release plan the user approved:
 `docs/releases.md` with `applies: yes`, `RELEASES_APPROVED` and sealed
@@ -486,7 +489,10 @@ exit 1 and the next run converges.
 **Idempotent and safe.** A run with nothing to change makes no write call.
 `PROJECT_SYNC_FLAGS=--dry-run` prints what it would do (fields, items, milestones and
 PR assignments) and writes nothing;
-`--timeout N` overrides `timeout`; `-v` logs each call. A gh failure stops the run
+`--timeout N` overrides `timeout`; `--budget N` bounds the whole run (the next gh call
+gets what is left; once used up the run stops with exit 1); `-v` logs each call. One
+run at a time per checkout (a lock in the git dir: a second run stops at once and says
+so); a run first removes the temporary map files a killed run left. A gh failure stops the run
 with exit 1; every item already created is in the map (atomic writes), and the next
 run resumes without duplicates: each item's body ends with a hidden marker
 (`<!-- project-sync: Task 1.2 -->`), so an item created on GitHub but missing from the
@@ -507,8 +513,44 @@ select field missing an option (a new Project's `Status` has only Todo / In Prog
 sync with `[FAIL]` and exit 1 before any write. An Area name with a comma or a `"`
 cannot be created by gh: create the option by hand or rename the Area.
 
-The gates do not call it yet: that comes with delivery 3 (a WARN with a timeout at
-the end of the plan, code, task-close and phase-close gates). Run it by hand.
+**Run by the gates.** With `[project]`, `review_with_codex.sh` runs it itself (the
+script, never a model) once a gate's verdict is final, recorded and sealed: after an
+approved roadmap, phase, task or subtask plan gate, after every code verdict
+(`APPROVED` or `CHANGES_REQUESTED`: the Gate and Rounds fields follow) and after every
+task-close and phase-close verdict. Never for the issues lane (its issues are not
+mirrored), the stack and releases gates, a rejected planning gate, the close (its PR
+step needs a clean tree) nor manual mode (no verdict is final in that run: run `make
+project-sync` after recording it). It runs as `project_sync.py --gate --budget 120`:
+
+- a WARN at most: a failure, a timeout or another run in progress prints
+  `[WARN] project-sync: <reason> — the gate's verdict stands; run make project-sync`;
+  the verdict, its seal and the gate's exit code never change.
+- bounded: 120 s for the whole run; each gh call gets its `timeout` and each git query
+  no more than what is left, and a watchdog 2 s later stops any other stall. A
+  first sync of a large plan (hundreds of writes) may be cut: `make project-sync`
+  finishes it, without duplicates (the map and the hidden markers above).
+- never while a close repair is pending (`.git/harness-doc-repair-<id>.json`: a map
+  write would break its snapshot) nor while another gate run of the project is alive
+  (`make project-sync` by hand during a gate, too): it warns and writes nothing. The
+  other way round, a close, a PR step or a `doc` gate that finds a project-sync running
+  in the same checkout stops and says to retry (`close <id>`, `pr <N.M>`, `doc <id>`).
+- without `[project]`: nothing runs and nothing is printed (the gates behave and print
+  exactly as before; with no `project` text in `harness.toml` not even Python is
+  launched). A signal during the sync (Ctrl-C, a hangup, a TERM to the gate) stops only
+  the sync and the gh call it was running.
+- where: in the gate script, outside Claude's sandbox (the gates are excluded
+  commands) and outside Codex's, with your `gh` and its credentials, like the PR step.
+  No agent gets a new permission.
+
+The map files it writes reach git with the next subtask close: the close manifest
+admits `progress/project_items/<item>.json` only with `[project]`, only a regular file
+(no link, in a plain directory) holding a valid entry of that Project, or the deletion
+of one whose HEAD version was such an entry; anything else there (a `files:` entry
+included) stays a foreign path that blocks the close. After `git add`, the close checks
+the index again (mode and content of each staged map file) before it commits. So the code
+gate's writes ride in that subtask's close commit, and the writes of a task-close or
+phase-close (after the PR) wait, like their verdicts, for the next task's first
+close. `make project-sync` by hand keeps working as before.
 
 ## Environment variables
 
