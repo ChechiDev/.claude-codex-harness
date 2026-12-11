@@ -19,6 +19,13 @@ are the human's, set by hand in the web):
   Release   the phase's release (only with an approved, sealed docs/releases.md)
   Changelog yes | no: the task's changelog fragment exists (only once activated)
 
+Assignees (GitHub's own field, tasks' drafts only): the author of the task's PR; with
+no PR yet and the task In progress or In review, the login gh runs as. Set only on a
+draft with no assignee (never changed nor cleared: by hand or an earlier run, it
+stays), checked in GitHub's answer; a bot or unreadable login leaves it empty, and a
+failed assignment only warns. The draft is read again right before the write: one
+set meanwhile stays (GitHub has no assign-if-empty: only that very instant can lose).
+
 Milestones (with that release plan only): one per release, `<release> — <goal>`,
 adopted by title or renamed by its `<release> — ` prefix, else created; closed once
 every phase of the release is Closed (never reopened nor deleted); given to the PR of
@@ -112,6 +119,8 @@ TEXT, SINGLE_SELECT, DATE, NUMBER = "TEXT", "SINGLE_SELECT", "DATE", "NUMBER"
 MAP_DIR = Path("progress/project_items")
 MAP_SCHEMA = 1
 RE_NODE_ID = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
+# A person's login (an Enterprise Managed User adds `_<shortcode>`); a bot never fits.
+RE_PERSON = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}(?:_[A-Za-z0-9]{1,20})?$")
 # write_entry's temporary files (their own namespace): what a run killed mid-write
 # leaves; the next run sweeps the untracked ones.
 # The first releases wrote `.<item>.<random>.tmp`: swept too (same protections).
@@ -139,6 +148,7 @@ NOTICE = "Mirrored from the plan by `make project-sync`; edits here are overwrit
 
 QUERY = """
 query($owner: String!, $number: Int!, $cursor: String) {
+  viewer { login }
   repositoryOwner(login: $owner) {
     ... on ProjectV2Owner {
       projectV2(number: $number) {
@@ -155,7 +165,10 @@ query($owner: String!, $number: Int!, $cursor: String) {
           nodes {
             id
             isArchived
-            content { __typename ... on DraftIssue { id title body } }
+            content {
+              __typename
+              ... on DraftIssue { id title body assignees(first: 1) { totalCount } }
+            }
             fieldValues(first: 100) {
               pageInfo { hasNextPage }
               nodes {
@@ -181,6 +194,24 @@ query($owner: String!, $number: Int!, $cursor: String) {
   }
 }
 """
+TARGET_QUERY = """
+query($login: String!, $item: ID!) {
+  user(login: $login) { id }
+  node(id: $item) {
+    ... on ProjectV2Item {
+      content { __typename ... on DraftIssue { id assignees(first: 1) { totalCount } } }
+    }
+  }
+}
+"""
+ASSIGN_MUTATION = """
+mutation($draft: ID!, $assignee: ID!) {
+  updateProjectV2DraftIssue(input: {draftIssueId: $draft, assigneeIds: [$assignee]}) {
+    draftIssue { id assignees(first: 10) { nodes { login } } }
+  }
+}
+"""
+ASSIGNABLE = (IN_PROGRESS, IN_REVIEW)  # a task under way: with no PR, the runner's
 
 
 class SyncError(Exception):
@@ -236,6 +267,7 @@ class Unit:
     branch: str = ""
     pr: int | None = None
     values: dict[str, Value] = field(default_factory=dict)
+    assignee: str | None = None  # the login its draft gets when it has none (tasks)
 
 
 def field_specs(
@@ -269,6 +301,7 @@ class PullRequest:
     state: str  # OPEN | CLOSED | MERGED
     base: str = ""  # the branch it targets ("" unknown)
     milestone: str | None = None  # the title of its milestone (None: it has none)
+    author: str | None = None  # its author's login (None: a bot, unreadable or unknown)
 
 
 @dataclass(frozen=True)
@@ -435,6 +468,7 @@ class Extra:
 
     releases: dict[str, str] | None = None
     changelog: set[str] | None = None
+    viewer: str | None = None  # the login gh runs as (None: unknown, or a bot)
 
 
 class PlanReader:
@@ -451,6 +485,7 @@ class PlanReader:
         self.data, self.cfg, self.git, self.prs = data, cfg, git, prs
         self.releases = extra.releases if extra else None
         self.changelog = extra.changelog if extra else None
+        self.viewer = extra.viewer if extra else None
         self.areas = plan_status.plan_areas(data, cfg.areas)
         self.facts: dict[str, TaskFacts] = {}
 
@@ -517,7 +552,17 @@ class PlanReader:
             branch,
             pr.number if pr else None,
             values,
+            self._assignee(facts.status, pr),
         )
+
+    def _assignee(self, status: str, pr: PullRequest | None) -> str | None:
+        """Its PR's author; with no PR (and the PRs listed: one could hide otherwise)
+        and the task under way, the login gh runs as; else nobody."""
+        if pr is not None:
+            return pr.author
+        if self.prs is None or status not in ASSIGNABLE:
+            return None
+        return self.viewer
 
     def _task_facts(
         self, tid: str, pid: str, subs: list[dict[str, Any]], branch: str, pr: PullRequest | None
@@ -934,6 +979,7 @@ class Item:
     title: str
     body: str
     values: dict[str, Value]  # casefolded field name -> value
+    assignees: int | None = None  # the draft's assignees (None: not a draft, or unknown)
 
 
 @dataclass(frozen=True)
@@ -948,6 +994,7 @@ class ProjectState:
     id: str
     fields: dict[str, Field]  # casefolded name -> field
     items: dict[str, Item]
+    viewer: str | None = None  # the login gh runs as (None: unknown, or a bot)
 
 
 def _dig(data: object, *keys: str) -> object:
@@ -993,13 +1040,23 @@ def _item(node: object) -> Item:
     draft = _dig(node, "content", "__typename") == "DraftIssue"
     content_id = _dig(node, "content", "id")
     pairs = [_value(v) for v in values]
+    count = _dig(node, "content", "assignees", "totalCount")
+    known = draft and isinstance(count, int) and not isinstance(count, bool) and count >= 0
     return Item(
         iid,
         content_id if draft and isinstance(content_id, str) else None,
         str(_dig(node, "content", "title") or ""),
         str(_dig(node, "content", "body") or ""),
         dict(p for p in pairs if p is not None),
+        count if known and isinstance(count, int) else None,
     )
+
+
+def person(login: object) -> str | None:
+    """An untrusted login as a person's login, or None (a bot, or not a login)."""
+    if isinstance(login, str) and RE_PERSON.fullmatch(login):
+        return login
+    return None
 
 
 class GitHub:
@@ -1087,8 +1144,9 @@ class GitHub:
         items: dict[str, Item] = {}
         cursor: str | None = None
         seen: set[str] = set()
+        viewer: str | None = None
         for _ in range(MAX_PAGES):
-            project = self._page(cursor)
+            project, viewer = self._page(cursor)
             for node in _nodes(project, "fields", f"Project {self.key}"):
                 if (found := _field(node)) is not None:
                     fields[found.name.casefold()] = found
@@ -1099,11 +1157,11 @@ class GitHub:
             if not isinstance(more, bool):
                 raise SyncError(f"Project {self.key}: unexpected answer (no page info)")
             if not more:
-                return ProjectState(str(project["id"]), fields, items)
+                return ProjectState(str(project["id"]), fields, items, viewer)
             cursor = _cursor(project, seen, self.key)
         raise SyncError(f"Project {self.key}: more than {MAX_PAGES * 100} items")
 
-    def _page(self, cursor: str | None) -> dict[str, Any]:
+    def _page(self, cursor: str | None) -> tuple[dict[str, Any], str | None]:
         args = ["api", "graphql", "-f", f"query={QUERY}", "-f", f"owner={self.cfg.owner}"]
         args += ["-F", f"number={self.cfg.number}"]
         args += ["-f", f"cursor={cursor}"] if cursor else []
@@ -1121,7 +1179,7 @@ class GitHub:
             )
         if _dig(project, "fields", "pageInfo", "hasNextPage") is not False:
             raise SyncError(f"Project {self.key}: unexpected answer (fields not in one page)")
-        return project
+        return project, person(_dig(answer, "data", "viewer", "login"))
 
     def pull_requests(self, branches: Sequence[str]) -> Pulls:
         """The PRs of each branch from this repository (a fork's PR with the same
@@ -1148,7 +1206,7 @@ class GitHub:
         return replace(pulls, eligible=found)
 
     def _prs(self, state: str, *args: str) -> list[object]:
-        fields = "--json=number,headRefName,baseRefName,state,isCrossRepository,milestone"
+        fields = "--json=number,headRefName,baseRefName,state,isCrossRepository,milestone,author"
         found = self._json("pr", "list", state, *args, fields)
         if not isinstance(found, list):
             raise SyncError("gh pr list: unexpected answer (not a list)")
@@ -1207,6 +1265,45 @@ class GitHub:
                 "the repository?)"
             )
 
+    def assign_draft(self, item: str, login: str) -> bool:
+        """The item's draft gets [login] as its assignees, only while it has none: read
+        again right before the write (with the user's id, one call), so an assignee set
+        since the Project was read stays (False). GitHub may answer without assigning
+        (no access to the Project): checked."""
+        answer = self._graphql(TARGET_QUERY, f"login={login}", f"item={item}")
+        uid = _dig(answer, "data", "user", "id")
+        if not isinstance(uid, str) or not RE_NODE_ID.fullmatch(uid):
+            raise SyncError(f"no GitHub user {login}")
+        content = _dig(answer, "data", "node", "content")
+        draft, count = _dig(content, "id"), _dig(content, "assignees", "totalCount")
+        if _dig(content, "__typename") != "DraftIssue":
+            return False  # not a draft (any more): never touched
+        if not isinstance(draft, str) or not RE_NODE_ID.fullmatch(draft):
+            raise SyncError(f"item {item}: unexpected answer (a draft without id)")
+        if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+            raise SyncError(f"item {item}: unexpected answer (no assignee count)")
+        if count:
+            return False  # assigned since the Project was read: it stays
+        answer = self._graphql(ASSIGN_MUTATION, f"draft={draft}", f"assignee={uid}")
+        nodes = _dig(answer, "data", "updateProjectV2DraftIssue", "draftIssue", "assignees")
+        found = _dig(nodes, "nodes")
+        logins = [_dig(n, "login") for n in found] if isinstance(found, list) else []
+        if login.casefold() not in {str(n).casefold() for n in logins}:
+            raise SyncError(f"GitHub did not assign {login} (has {login} access to the Project?)")
+        return True
+
+    def _graphql(self, query: str, *variables: str) -> object:
+        """One GraphQL call: variables as `-f name=value` (never part of the query)."""
+        args = ["api", "graphql", "-f", f"query={query}"]
+        for variable in variables:
+            args += ["-f", variable]
+        answer = self._json(*args)
+        errors = _dig(answer, "errors")
+        if errors:
+            first = _dig(errors[0], "message") if isinstance(errors, list) and errors else None
+            raise SyncError(f"GitHub answered with errors: {_clean(first)}")
+        return answer
+
     def set_value(self, project_id: str, item: str, spec: Field, value: tuple[str, str]) -> None:
         """value: (kind, text); kind "clear" removes the value."""
         kind, text = value
@@ -1262,8 +1359,16 @@ def _latest(prs: list[object], states: tuple[str, ...] = ()) -> dict[str, PullRe
             continue
         if head not in out or out[head].number < number:
             base = base if isinstance(base, str) else ""
-            out[head] = PullRequest(number, state.upper(), base, _pr_milestone(pr))
+            author = _pr_author(pr)
+            out[head] = PullRequest(number, state.upper(), base, _pr_milestone(pr), author)
     return out
+
+
+def _pr_author(pr: object) -> str | None:
+    """Its author's login when gh shows a person (never a bot)."""
+    if _dig(pr, "author", "is_bot") is not False:
+        return None
+    return person(_dig(pr, "author", "login"))
 
 
 def _pr_milestone(pr: object) -> str | None:
@@ -1415,12 +1520,36 @@ class Sync:
         self._values(entry.item, f"{entry.plan_id} (superseded)", {"Status": SUPERSEDED})
 
     def _unit(self, unit: Unit, entry: Entry | None) -> None:
+        new = entry is None
         if entry is None:
             entry = self._create(unit)
         else:
             self._draft(unit, self.state.items.get(entry.item))
             self._repair(entry, unit)
         self._values(entry.item if entry else None, unit.plan_id, unit.values)
+        self._assignee(unit, entry, new)
+
+    def _assignee(self, unit: Unit, entry: Entry | None, new: bool) -> None:
+        """Assignees: only a draft with none (one just created, or read so), never a
+        value already there."""
+        login = unit.assignee
+        item = self.state.items.get(entry.item) if entry else None
+        empty = item is not None and item.content_id is not None and item.assignees == 0
+        if login is None or not (new or empty):
+            return
+        line = f"assign {unit.plan_id} to {login}"
+        if self.dry or (entry is not None and self._assigned(entry.item, login, unit.plan_id)):
+            self._change(line)
+
+    def _assigned(self, item: str, login: str, plan_id: str) -> bool:
+        """A failure (no access, no such user, gh) only warns: the sync goes on."""
+        try:
+            return self.gh.assign_draft(item, login)
+        except BudgetError:
+            raise
+        except SyncError as exc:
+            say("WARN", f"project-sync: {plan_id} not assigned to {login}: {exc}", sys.stderr)
+            return False
 
     def _create(self, unit: Unit) -> Entry | None:
         self._change(f"create item {unit.plan_id} ({unit.level}): {unit.item_title}")
@@ -1687,7 +1816,7 @@ def sync(  # noqa: PLR0913
     pulls = _pulls(gh, branches)
     if plan is not None and pulls is not None and pulls.truncated:
         pulls = _eligible(gh, _branches(data, cfg, plan.phases), pulls)
-    extra = Extra(plan.phases if plan is not None else None, fragments)
+    extra = Extra(plan.phases if plan is not None else None, fragments, run.state.viewer)
     facts = GitFacts(deadline)
     units = PlanReader(data, cfg, facts, pulls.latest if pulls else None, extra).units()
     run.run(units, entries)
