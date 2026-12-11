@@ -597,13 +597,13 @@ step, with a test Project first:
      add the rest), then resume with `--number`.
 3. `make plan`, then look first: `make project-sync PROJECT_SYNC_FLAGS=--dry-run`
    (it lists the fields and items it would create, and writes nothing).
-4. `make project-sync`: it creates the fields and one item per phase and task, and
-   writes `progress/project_items/*.json` (commit them with the rest of
-   `progress/`, so the team and your other machines reuse the same items; from then
-   on the subtask closes commit them for you).
+4. `make project-sync`: it creates the fields and one item per phase and task. It
+   also keeps a local map in `progress/project_items/` (this clone's memory, never
+   committed: the directory ignores itself in git); every clone finds the same items
+   in the Project by itself.
    Each task's draft gets in *Assignees* the author of its PR or, with no PR yet and
-   the task under way, you (the login gh runs as); an assignee already there is never
-   changed, and phases get none.
+   the task under way on your branch, you (the login gh runs as); an assignee already
+   there is never changed, and phases get none.
 5. Run it again: `Project ... is up to date` (no write). Arrange the views (board by
    Status, group by Area or Phase…) by hand in the web; the sync never touches them.
 6. Releases (optional): once the release plan is approved and sealed
@@ -618,14 +618,35 @@ step, with a test Project first:
 A project already under way works the same: the first run rebuilds every item from
 the plan, `progress/` (verdicts, review rounds) and git (close commits, branches,
 merges). After a re-plan, run it again: renumbered tasks keep their items (paired by
-branch/PR, then by title) and what the plan dropped turns *Superseded*.
+PR, title, then branch) and what the plan dropped turns *Superseded* (in a team,
+only under the conditions below).
+
+**A team** (two or more people, each in their own clone and on their own task
+branch, one Project): every clone's gates sync, and none moves another person's work
+back.
+
+- Your sync rewrites only the task of the branch you are on, and the tasks your
+  checkout has as *Closed* whose close is already in the base. Another person's card
+  it only creates if it is missing and fills where a field is empty.
+- Phases never go back: only a sync that sees the phase further along updates it.
+- A task worked on a branch with another name (not its `[git] branch`, see `make
+  branch`) is nobody's own: its card waits for the merge.
+- A re-plan on your branch renumbers or renames only your own task's card; new tasks
+  get their cards at once. A card turns *Superseded* only if it is your own task's,
+  or once the base's plan dropped it and nobody started it.
+- Two cards for one task (two clones created it at the same instant: GitHub has no
+  lock): a `[WARN]` names them and both are left alone. Delete the extra one in the
+  Project.
+- A project that committed `progress/project_items/` with an earlier release keeps
+  working. To make the map local, run `git rm -r --cached progress/project_items`
+  once and commit.
 
 From then on the gates run it themselves after each final verdict (an approved plan,
 every code verdict, every task-close and phase-close), within 120 s and as a WARN at
 most: a failure never changes a gate. If a gate prints `[WARN] project-sync: … run
 make project-sync` (no network, gh logged out, a first sync too large for 120 s), run
-`make project-sync` when you can: it resumes without duplicates. The map files it
-writes go into the next subtask close commit. Details in
+`make project-sync` when you can: it resumes without duplicates. The map is local and
+never reaches a commit. Details in
 [configuration](configuration.md#github-project-mirror-harnesstoml-project).
 
 ## Checking that Codex really ran

@@ -812,6 +812,8 @@ def test_gh_failure_midway_keeps_the_map_and_the_next_run_resumes(
     err = capsys.readouterr().err
     assert "item-" in err and "HTTP 502" in err if how == "error" else "timed out" in err
     for path in (project / MAP_DIR).glob("*"):
+        if path.name == ".gitignore":  # the map ignores itself in git
+            continue
         assert path.suffix == ".json"
         json.loads(path.read_text())
     mapped = {e["item"] for e in _map(project)}
@@ -1038,7 +1040,7 @@ def test_map_missing_on_another_machine_adopts_existing_items(project: Path) -> 
     assert len(_map(project)) == 4
 
 
-def test_two_unmapped_items_for_one_unit_stop_the_sync(
+def test_two_unmapped_items_for_one_unit_warn_and_are_left_alone(
     project: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     gh = FakeGitHub()
@@ -1048,9 +1050,11 @@ def test_two_unmapped_items_for_one_unit_stop_the_sync(
     for path in (project / MAP_DIR).glob("*.json"):
         path.unlink()
     gh.calls.clear()
-    assert _run(gh) == 1
+    capsys.readouterr()
+    assert _run(gh) == 0  # a WARN, never a FAIL: the human deletes the extra card
     assert gh.writes == []
-    assert "PVTI_999" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "[WARN]" in err and "PVTI_999" in err
 
 
 def test_graphql_errors_fail_and_keep_the_map(
@@ -1085,14 +1089,6 @@ def test_incomplete_project_read_fails(project: Path, items: object) -> None:
         return project_sync.Result(0, json.dumps(answer), "")
 
     assert project_sync.main([], runner=runner) == 1
-
-
-def test_pairing_prefers_the_exact_pr_over_a_reused_branch() -> None:
-    unit = project_sync.Unit("Task", "1.2", "Actual", "1.2 Actual", "", "reused", 42)
-    by_branch = project_sync.Entry("acme/7", "A", "Task", "1.2", "Other", "reused", 21)
-    by_pr = project_sync.Entry("acme/7", "B", "Task", "1.1", "Actual", "old", 42)
-    paired, left = project_sync.pair([unit], [by_branch, by_pr])
-    assert paired[0].item == "B" and [e.item for e in left] == ["A"]
 
 
 def test_fork_pr_with_the_same_branch_is_ignored(project: Path) -> None:

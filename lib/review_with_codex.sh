@@ -790,9 +790,11 @@ open_pr_if_due() {
 # every task-close / phase-close verdict; never the issues lane (not mirrored). The
 # whole run has PROJECT_SYNC_BUDGET seconds (each gh call its [project] timeout) and
 # is a WARN at most: it never changes the verdict, the seal or this script's exit
-# code. Without [project] it prints nothing. Its map writes (progress/project_items/)
-# reach git with the next close (_close_scope admits them); a run cut short resumes
-# with `make project-sync`. It runs here, outside Claude's sandbox (this script is an
+# code. Without [project] it prints nothing. Its map (progress/project_items/) is the
+# clone's own memory and ignores itself in git (an entry committed by the first
+# releases still reaches git with the next close, _close_scope admits it); a run cut
+# short resumes with `make project-sync`. In a team it rewrites only the task of the
+# branch it runs on and what its checkout has as Closed (project_sync.py). It runs here, outside Claude's sandbox (this script is an
 # excluded command) with the user's gh, like the PR step.
 PROJECT_SYNC_BUDGET=120
 # $1 = gate, $2 = id, $3 = the final verdict token, $4 = the approval token.

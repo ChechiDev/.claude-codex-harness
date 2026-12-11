@@ -434,7 +434,7 @@ the web):
 | Area | single select | the `[[areas]]` names + `General`; only with `[[areas]]` (a Project mirrored when it was `Unassigned`: rename that option to `General` in the field's settings; the sync stops and names it until then) |
 | Release | text | the release of the item's phase in `docs/releases.md`; only with an approved, sealed release plan (`applies: yes`) |
 | Changelog | single select | `yes` / `no` on a task: its fragment `changelog.d/<N.M>.md` exists (or is already consolidated into `CHANGELOG.md`); only in a project with the changelog activated |
-| Assignees | (GitHub's own) | on a task only: the author of its PR; with no PR yet and the task *In progress* or *In review*, the login gh runs as (see below) |
+| Assignees | (GitHub's own) | on a task only: the author of its PR; with no PR yet and the task *In progress* or *In review* on the run's own branch, the login gh runs as (see below) |
 
 **Status.** A task: *Planned* (no subtask started) · *In progress* · *In review*
 (every subtask complete; its task-close gate pending or its PR open) · *Done*
@@ -445,8 +445,8 @@ A phase: the same with its phase-close gate; *Closed* once every task is Closed.
 **Assignees.** GitHub's built-in field, on the tasks' drafts only (phases and
 items that are not drafts are never touched). A task gets the author of its latest
 PR in this repository (`gh pr list --json=…,author`); with no PR yet and the task *In
-progress* or *In review*, the login gh runs as (the GraphQL `viewer`: on each machine,
-whoever runs the sync or the gate). *Planned* or finished without a PR, a PR by a bot
+progress* or *In review* on the branch the run is on (its own task), the login gh runs
+as (the GraphQL `viewer`: on each machine, whoever runs the sync or the gate). *Planned* or finished without a PR, a PR by a bot
 or with an unreadable author, or a PR list gh could not read: nobody. It is written
 only on a draft with no assignee: one already there (set by hand, or by an earlier
 run) is never changed nor removed, and a draft created by the run gets it in the same
@@ -459,15 +459,69 @@ A failure (no such user, no access to the Project, gh) is a WARN naming the task
 the login, and the sync goes on (the next run tries again); a used-up `--budget`
 stops the run as usual.
 
-**Re-plans.** After a re-plan or a renumbering an item is paired with the plan by
-1) the task's branch or PR, 2) its title at the same level; an item left unpaired
-becomes *Superseded* (never deleted) and the unit gets a new item. The map item →
-plan unit lives in git, one file per item: `progress/project_items/<item>.json`
-(several machines never write the same file for different items). Only project-sync
-writes it: the guard keeps Claude's tools off its files and the directory itself (like
-the verdicts). The close of a subtask commits it
-(see below); after a manual run outside a subtask, commit it with the rest of
-`progress/`.
+**Identity (from the Project).** Each card is recognized from the Project itself:
+the hidden marker at the end of its body (`<!-- project-sync: Task 1.2
+branch=feat/1.2-graph -->`; a phase's has no branch), or, when the body cannot be read
+(a draft turned into an issue), its *Level* and *Plan ID* fields. An item with
+neither is not the mirror's and is never touched. A plan unit pairs with a card by
+1) the task's PR, 2) its title at the same level, 3) the task's branch (a task renamed
+on a stable `feat/{ticket}` branch), 4) for a card whose title the Project does not
+show, its Plan ID. Each key is tried over the whole plan at once, closest first (a
+live card before a *Superseded* one, then the same Plan ID). A Plan ID alone with
+another title never pairs, and a card whose title is another unit's exact title goes
+to that unit only. A unit with two equally close cards, a card two units claim
+equally, or a card whose body carries several different markers (pasted by hand: its
+own WARN too): `[WARN] project-sync: Task 1.2 matches several cards (…)`, those units
+and cards are left alone (never a failure), and you delete or fix the extra card. A
+branch template without `{slug}` nor `{ticket}` (`feat/{task}`) reuses branch names
+when tasks are renumbered: a PR found by such a branch can belong to the task that
+had the number before.
+
+**Teams: who updates what.** Several clones (each person on their own task branch)
+sync into the same Project; the rule is "owner by branch, forward only":
+
+| Card | A sync on branch `B` |
+|------|----------------------|
+| the task whose `[git] branch` is `B` | rewrites it (title, body, every field); if the card carries another branch (a renumbering), only when `B` holds that branch's work |
+| a task *Closed* in this checkout whose close record (`progress/task_close_<N.M>.md`, unchanged since its last commit, that commit in the base's history) | rewrites it |
+| any other task | creates it if missing; otherwise fills only its empty fields |
+| a phase | rewrites it only if it sees it further along (Status, then done subtasks; *Closed* too); else fills its empty fields: it never goes back |
+| a *Superseded* card | left as it is (only its owner's plan revives a task's) |
+
+A task worked on a branch with another name (not its `[git] branch`) is nobody's
+own: its card waits for the merge. A detached HEAD owns no task. Outside a git
+repository (one person, no branches) every unit is the run's own. The runner
+(`Assignees`) is given only to tasks of its own branch. Two clones syncing at the same
+instant can still race (GitHub has no lock): a card created by both is then a WARN
+until you delete one; a field filled from an older view in that instant is set right
+by the owner's next sync. A rewrite writes *Subtasks* and then *Status* last, so a run
+cut short is finished by the next one.
+
+**Re-plans.** A card no plan unit takes becomes *Superseded* (never deleted; the unit,
+if any, gets a new card) only when this clone had it in its map and either it is the
+run's own task (the branch in the card's marker is the run's), or the base's plan
+(`git show <base>:feature_list.json`, read whole) has no unit of that level with its
+title (a task the base replaced under the same Plan ID counts as dropped), the base's history had a unit of that level and title once (`git log -S`, then
+those plans parsed: dropped there, not never added), and nobody started it (no
+Started, PR or done subtask on the card, no PR nor branch of its own on GitHub or in
+git, also one pushed to `origin` and not fetched yet (`git ls-remote`), Status empty
+or *Planned*; a PR list gh could not read, or an `origin` that does not answer, counts
+as started). A *Closed* task's licence holds only while the card is still that task
+(same Plan ID and branch): a card renumbered elsewhere is never taken back. Plan IDs
+read from the Project are plain text only (`[A-Za-z0-9._-]`); anything else is not
+the mirror's card. So a re-plan on one branch never supersedes another person's card, and a
+new card of another branch's re-plan is never touched. Outside a git repository, a card
+of this clone's map that no unit takes is superseded.
+
+**The map is local.** `progress/project_items/<item>.json` (one file per item) is
+each clone's own memory of what it paired, used only for the supersede rule above: the
+directory ignores itself in git (project-sync writes `progress/project_items/.gitignore`
+with `*` on every run that writes, and replaces it atomically when it holds anything
+else; a directory there stops the sync), so you never edit your `.gitignore` and the close never sees it. Only
+project-sync writes it: the guard keeps Claude's tools off its files and the directory
+itself (like the verdicts). A project that committed it with an earlier release keeps
+working: git keeps tracking those files, and the close still admits their changes (see
+below); `git rm -r --cached progress/project_items` and a commit make them local too.
 
 **Releases and milestones.** Only from the release plan the user approved:
 `docs/releases.md` with `applies: yes`, `RELEASES_APPROVED` and sealed
@@ -511,12 +565,8 @@ PR assignments and `would assign <task> to <login>`) and writes nothing;
 gets what is left; once used up the run stops with exit 1); `-v` logs each call. One
 run at a time per checkout (a lock in the git dir: a second run stops at once and says
 so); a run first removes the temporary map files a killed run left. A gh failure stops the run
-with exit 1; every item already created is in the map (atomic writes), and the next
-run resumes without duplicates: each item's body ends with a hidden marker
-(`<!-- project-sync: Task 1.2 -->`), so an item created on GitHub but missing from the
-map (an answer lost to a timeout, or a map not yet committed on another machine) is
-adopted instead of created again; two such items for one unit stop the sync until you
-delete the extra one. A partial read of the Project (GraphQL errors, a missing page)
+with exit 1, and the next run resumes without duplicates: an item created on GitHub
+whose answer was lost (a timeout) is found again by its hidden marker. A partial read of the Project (GraphQL errors, a missing page)
 fails before any write. If `gh pr list` fails, the PR field and any Status that
 depends on an open PR are left as they are (WARN). Plan text is untrusted: titles
 become one line, `@mentions` are neutralized, checklist titles are escaped (no
@@ -525,7 +575,8 @@ the map directory must not be a symbolic link.
 
 **Fails closed.** `[project]` must have exactly `owner` (a login), `number` (an
 integer ≥ 1) and optionally `timeout`; anything else, a stale `feature_list.json`
-(run `make plan`), an invalid map file, a field of the wrong type, or a single
+(run `make plan`), an invalid map file (a corrupt file in your local map: remove it),
+a field of the wrong type, or a single
 select field missing an option (a new Project's `Status` has only Todo / In Progress
 / Done: add Planned, In review, Closed and Superseded in the web first) stops the
 sync with `[FAIL]` and exit 1 before any write. An Area name with a comma or a `"`
@@ -546,7 +597,7 @@ project-sync` after recording it). It runs as `project_sync.py --gate --budget 1
 - bounded: 120 s for the whole run; each gh call gets its `timeout` and each git query
   no more than what is left, and a watchdog 2 s later stops any other stall. A
   first sync of a large plan (hundreds of writes) may be cut: `make project-sync`
-  finishes it, without duplicates (the map and the hidden markers above).
+  finishes it, without duplicates (the hidden markers above).
 - never while a close repair is pending (`.git/harness-doc-repair-<id>.json`: a map
   write would break its snapshot) nor while another gate run of the project is alive
   (`make project-sync` by hand during a gate, too): it warns and writes nothing. The
@@ -560,15 +611,15 @@ project-sync` after recording it). It runs as `project_sync.py --gate --budget 1
   commands) and outside Codex's, with your `gh` and its credentials, like the PR step.
   No agent gets a new permission.
 
-The map files it writes reach git with the next subtask close: the close manifest
-admits `progress/project_items/<item>.json` only with `[project]`, only a regular file
+The map is local (it ignores itself in git): the close never sees it. Only map files a
+project committed with an earlier release still reach git, with the next subtask
+close: the close manifest admits `progress/project_items/<item>.json` only with
+`[project]`, only a regular file
 (no link, in a plain directory) holding a valid entry of that Project, or the deletion
 of one whose HEAD version was such an entry; anything else there (a `files:` entry
 included) stays a foreign path that blocks the close. After `git add`, the close checks
-the index again (mode and content of each staged map file) before it commits. So the code
-gate's writes ride in that subtask's close commit, and the writes of a task-close or
-phase-close (after the PR) wait, like their verdicts, for the next task's first
-close. `make project-sync` by hand keeps working as before.
+the index again (mode and content of each staged map file) before it commits.
+`make project-sync` by hand keeps working as before.
 
 ## Environment variables
 
