@@ -6,8 +6,10 @@ PATH: codex (tests/i0_cycle.py) and a gh that is both the PR side and an in-memo
 GitHub Project (the fake of test_project_sync). Nothing reaches the network.
 
 - gh works: every approved planning gate, the code gate and the task-close mirror the
-  plan; the close commits the map files (progress/project_items/) with the subtask,
-  the tree ends clean and the PR opens.
+  plan; the map files (progress/project_items/) stay local: the directory ignores
+  itself, the close commits none of them, the tree ends clean and the PR opens.
+- a second clone (another person, an older view of the task) syncs with
+  `make project-sync`: the first clone's task never moves back.
 - gh fails or hangs: every gate keeps its verdict and exit code 0 and warns with
   `make project-sync`; nothing of the map reaches the close commit.
 """
@@ -16,6 +18,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -170,7 +173,7 @@ class Cycle:
 PROJECT = '\n[project]\nowner = "acme"\nnumber = 7\n'
 
 
-def test_gates_mirror_the_plan_and_the_close_commits_the_map(tmp_path: Path) -> None:
+def test_gates_mirror_the_plan_and_the_map_stays_local(tmp_path: Path) -> None:
     cycle = Cycle(tmp_path, PROJECT)
     cycle.run_until_close()
     for name in ("roadmap", "phase 01", f"plan {SID}", f"code {SID}"):
@@ -179,13 +182,14 @@ def test_gates_mirror_the_plan_and_the_close_commits_the_map(tmp_path: Path) -> 
     items = cycle.by_plan_id()
     assert set(items) == {"01", "1.1"}
     assert items["1.1"]["values"]["Gate"] == f"code {SID}: APPROVED"
-    mapped = sorted(p.name for p in (cycle.project.root / MAP).iterdir())
-    assert len(mapped) == 2 and all(n.endswith(".json") for n in mapped)
+    mapped = sorted(p.name for p in (cycle.project.root / MAP).glob("*.json"))
+    assert len(mapped) == 2
+    assert (cycle.project.root / MAP / ".gitignore").read_text() == "*\n"
 
     cycle.gate("doc", SID)
-    committed = cycle.committed()
-    assert sorted(f"{MAP}/{n}" for n in mapped) == sorted(f for f in committed if f.startswith(MAP))
-    assert git(cycle.project, "status", "--porcelain") == ""
+    assert not [f for f in cycle.committed() if f.startswith(MAP)]  # local, never committed
+    assert git(cycle.project, "status", "--porcelain", "--untracked-files=all") == ""
+    assert sorted(p.name for p in (cycle.project.root / MAP).glob("*.json")) == mapped
     assert any(ln.startswith("pr create") for ln in cycle.gh_log())
 
     # task-close: mirrored again (In review -> its gate); its writes wait for the next
@@ -259,3 +263,31 @@ def test_rejections_of_planning_gates_do_not_sync(tmp_path: Path) -> None:
     cycle.gate("code", SID)
     assert "project-sync:" in cycle.outputs[f"code {SID}"]
     assert cycle.by_plan_id()["1.1"]["values"]["Gate"] == f"code {SID}: CHANGES_REQUESTED"
+
+
+def test_a_second_clone_never_moves_the_first_ones_task_back(tmp_path: Path) -> None:
+    cycle = Cycle(tmp_path, PROJECT)
+    cycle.run_until_close()
+    cycle.gate("doc", SID)
+    a = cycle.project
+    branch = git(a, "branch", "--show-current").strip()
+    git(a, "push", "-q", "origin", branch)
+    before = cycle.by_plan_id()["1.1"]["values"]
+    assert before["Status"] == "In progress" and before["Gate"] == f"code {SID}: APPROVED"
+
+    # B: another clone, its own branch, an older view of task 1.1 (nothing done yet)
+    clone = tmp_path / "B"
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "clone", "-q", str(origin), str(clone)], env=cycle.env, check=True)
+    b = Installed(a.kind, clone / a.root.relative_to(a.repo), clone, cycle.env)
+    git(b, "checkout", "-q", "-b", "feat/other-work", f"origin/{branch}")
+    spec_file = b.root / SPEC
+    spec_file.write_text(re.sub(r"- status: \S+", "- status: pending", spec_file.read_text()))
+    res = b.make("plan")
+    assert res.returncode == 0, res.stdout + res.stderr
+    res = b.run("make", "-s", "--no-print-directory", "project-sync")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert cycle.by_plan_id()["1.1"]["values"] == before  # A's task: not B's to move back
+    assert len(list((b.root / MAP).glob("*.json"))) == 2  # B's own memory, no duplicate card
+    assert set(cycle.by_plan_id()) == {"01", "1.1"}
+    assert git(b, "status", "--porcelain", "--untracked-files=all", "--", MAP) == ""

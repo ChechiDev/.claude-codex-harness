@@ -55,9 +55,12 @@ Allowed for subtask X (N.M.K or ISS-n.k), owner O (task N.M or issue ISS-n):
   legacy spec  a leaf without `spec` gets the one on disk by convention:
                docs/plan/phase-NN-<slug>/<id>-<slug>.md (or the issue's folder).
   project map  (GitHub Project mirror, opt-in) progress/project_items/<item>.json, the
-               map the gates' project-sync writes, so it reaches git with the next
-               close: only with [project] in harness.toml, only a regular file in a
-               plain directory that is a valid entry of THAT Project (project_sync.
+               map the gates' project-sync writes. It ignores itself in git (each
+               clone's own memory), so a close never sees it; an entry a project
+               committed with the first releases stays tracked, and its change
+               reaches git with the next close: only with [project] in harness.toml,
+               only a regular file in a plain directory that is a valid entry of
+               THAT Project (project_sync.
                read_entry), or the deletion of one whose HEAD blob was such an entry.
                This rule alone decides the whole progress/project_items/ namespace
                (a `files:` entry there admits nothing); anything else is foreign.

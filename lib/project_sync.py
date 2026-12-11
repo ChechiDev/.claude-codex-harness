@@ -20,7 +20,8 @@ are the human's, set by hand in the web):
   Changelog yes | no: the task's changelog fragment exists (only once activated)
 
 Assignees (GitHub's own field, tasks' drafts only): the author of the task's PR; with
-no PR yet and the task In progress or In review, the login gh runs as. Set only on a
+no PR yet and the task In progress or In review on the run's own branch, the login
+gh runs as. Set only on a
 draft with no assignee (never changed nor cleared: by hand or an earlier run, it
 stays), checked in GitHub's answer; a bot or unreadable login leaves it empty, and a
 failed assignment only warns. The draft is read again right before the write: one
@@ -37,16 +38,49 @@ merged) · Closed (closed and merged, or no branch left to merge). A phase: the 
 with the phase-close gate, Closed once every task is Closed. Superseded: an item the
 plan no longer has (a re-plan); it is never deleted.
 
-Pairing after a re-plan or renumbering: by the task's branch or PR, then by title at
-the same level; an item left unpaired becomes Superseded and the plan unit gets a new
-item. The map item -> plan unit lives in git, one file per item under
-progress/project_items/<item>.json (no two machines write the same file for
-different items; a renumber rewrites only the files of the items it moves).
+A team (several clones, one Project; each person on their own task branch): a run
+rewrites a task's card (title, body, every field) only when it is the task of the
+branch it runs on (when the card carries another branch, only if this checkout
+carries that branch's work: a renumbering on its own line), or Closed in its checkout
+with its close record (task_close, unchanged here) in the base's history. Any other
+card
+it creates when missing and fills where a field is empty, never more: another
+person's work never moves back. A task worked on a branch with another name (not its
+[git] branch) is not the run's own: its card waits for the merge. A phase's card is
+rewritten only by a run that sees it further along (status, then done subtasks;
+Closed too): it never goes back. Not in a git repository (one person): every unit is the run's.
+
+Identity comes from the Project itself, never from a map: the body's marker (`<!--
+project-sync: Task 1.2 branch=feat/1.2-x -->`), else the Level and Plan ID fields. A
+unit pairs by its PR, then by its title at the same level, then by its branch, then
+(a card whose title the Project does not show) by its Plan ID; key by key over the
+whole plan, closest first (a live card, then the same plan id); a card whose title
+is another unit's exact title goes to that unit only (a PR or branch a renumbering
+passed on never takes it). A Plan ID alone with another title never pairs; a body
+with several markers (pasted by hand) is never touched. A tie left after that is a
+WARN: those units and cards are left alone (the human deletes the extra card), never
+a FAIL. After a re-plan a card no unit took becomes Superseded only when this clone
+had it and it is the run's own (the card's branch is the run's), or the base's plan
+has no unit with its title (at that level) but had it once (a drop, not a unit
+never added there) and nobody started it (no Started, PR or done subtask on the
+card, no PR nor local, fetched or pushed ref of its branch, Status empty or
+Planned); a new card of another branch's re-plan is never touched, and only the
+owner's plan revives a Superseded card. A merge's licence holds only while the card
+is still that task (same plan id and branch). It is never deleted. Two clones running
+at the same instant can still race (GitHub has no lock): a card created twice is
+then a WARN until the human deletes one.
+
+The map item -> plan unit (progress/project_items/<item>.json) is each clone's own
+memory, only for that supersede rule: its directory ignores itself in git (a
+`.gitignore` of `*`, repaired when it says anything else), so nothing of it reaches a
+commit. Entries a project committed
+with the first releases stay tracked (git keeps them; the close still admits them):
+`git rm -r --cached progress/project_items` makes them local too.
 
 Idempotent: a run with nothing to change makes no write call and touches no file.
-A gh failure stops the run; every item already created is in the map (atomic
-writes), so the next run resumes without duplicates. One run at a time per checkout
-(a lock in the git dir); a run sweeps the temporary map files a killed run left.
+A gh failure stops the run; every item created is found again by its marker, so the
+next run resumes without duplicates. One run at a time per checkout (a lock in the
+git dir); a run sweeps the temporary map files a killed run left.
 
 The gates run it themselves (review_with_codex.sh, after a final verdict) with
 `--gate --budget 120`: silent without [project], and any failure is a WARN naming
@@ -168,6 +202,8 @@ query($owner: String!, $number: Int!, $cursor: String) {
             content {
               __typename
               ... on DraftIssue { id title body assignees(first: 1) { totalCount } }
+              ... on Issue { title }
+              ... on PullRequest { title }
             }
             fieldValues(first: 100) {
               pageInfo { hasNextPage }
@@ -212,6 +248,18 @@ mutation($draft: ID!, $assignee: ID!) {
 }
 """
 ASSIGNABLE = (IN_PROGRESS, IN_REVIEW)  # a task under way: with no PR, the runner's
+RE_PLAIN_BRANCH = re.compile(r"^[A-Za-z0-9._/+-]{1,200}$")
+RE_MARKER = re.compile(
+    r"<!-- project-sync: (Phase|Task) ([A-Za-z0-9._-]{1,40})"
+    r"(?: branch=([A-Za-z0-9._/+-]{1,200}))? -->"
+)
+RE_SUBTASKS = re.compile(r"^(\d{1,6})/\d{1,6}$", re.ASCII)
+RE_PR_VALUE = re.compile(r"^#(\d{1,9})$", re.ASCII)
+RE_PLAN_ID = re.compile(r"^[A-Za-z0-9._-]{1,40}$")  # a card's id from the Project: plain text
+IGNORE_ALL = "*\n"
+PROGRESS = (PLANNED, IN_PROGRESS, IN_REVIEW, DONE, CLOSED)  # a status moves forward only
+RANK_FIELDS = {"Subtasks": 1, "Status": 2}  # how far along a card is: written last
+HISTORY_MAX = 10  # base commits that changed a title's text, read to prove a drop
 
 
 class SyncError(Exception):
@@ -268,6 +316,8 @@ class Unit:
     pr: int | None = None
     values: dict[str, Value] = field(default_factory=dict)
     assignee: str | None = None  # the login its draft gets when it has none (tasks)
+    own: bool = True  # this run may rewrite it (its branch's task; everything when solo)
+    merged: bool = False  # a task Closed with a positive proof of its merge (any run's)
 
 
 def field_specs(
@@ -356,6 +406,9 @@ class GitFacts:
         )
         self.base = self._base()
         self.merges = self._merges()
+        self.repository = self._run("rev-parse", "--is-inside-work-tree") is not None
+        head = (self._run("symbolic-ref", "-q", "--short", "HEAD") or "").strip()
+        self.head = head or None  # the branch this checkout is on (None: detached)
 
     def _run(self, *args: str) -> str | None:
         limit = None if self.deadline is None else self.deadline - monotonic()
@@ -369,6 +422,7 @@ class GitFacts:
                 check=False,
                 stdin=subprocess.DEVNULL,
                 timeout=limit,
+                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
             )
         except subprocess.TimeoutExpired as exc:
             raise BudgetError(f"time budget used up during git {args[0]}") from exc
@@ -446,6 +500,65 @@ class GitFacts:
             return None
         return _harness.branch_merged(ref, self.base)
 
+    def base_plan(self) -> set[tuple[str, str, str]] | None:
+        """(level, plan id, title) of every unit in the base's feature_list.json; None
+        when git cannot tell (no base, no such file there, not readable)."""
+        if self.base is None:
+            return None
+        text = self._run("show", f"{self.base}:./{_harness.FEATURES_FILE.as_posix()}")
+        return plan_units(text) if text is not None else None
+
+    def in_base(self, path: Path) -> bool:
+        """The last commit of <path> in this checkout is in the base's history: the
+        record (a task's close) this checkout has is the one that reached the base."""
+        last = (self._run("log", "-1", "--format=%H", "--", str(path)) or "").strip()
+        if not last or self.base is None:
+            return False
+        if self._run("diff", "--quiet", "HEAD", "--", str(path)) is None:
+            return False  # the record read is not the committed one (changed here)
+        if self._run("diff", "--quiet", self.base, "--", str(path)) is None:
+            return False  # the base holds another version of it now (replaced or removed)
+        return self._run("merge-base", "--is-ancestor", last, self.base) is not None
+
+    def pushed(self, branch: str) -> bool:
+        """<branch> exists on origin now (no fetch needed: someone pushed it). True when
+        origin cannot be asked: no answer is no proof that nobody started."""
+        out = self._run("ls-remote", "--heads", "origin", f"refs/heads/{branch}")
+        return out is None or bool(out.strip())
+
+    def carries(self, branch: str) -> bool:
+        """This checkout holds <branch>'s work (its tip is in HEAD's history): a card
+        of that branch may pass to this run's task (a renumbering on its own line)."""
+        ref = self.ref(branch)
+        return ref is not None and self._run("merge-base", "--is-ancestor", ref, "HEAD") is not None
+
+    def base_had(self, level: str, title: str) -> bool:
+        """The base's plan had, at some point, a unit of this level and title: a unit it
+        no longer has was dropped there, not never added. `git log -S` finds the
+        commits that changed the title's text; their plans (and their parents') decide."""
+        if self.base is None or not title:
+            return False
+        needle = '"title": ' + json.dumps(title, ensure_ascii=False)
+        path = f"./{_harness.FEATURES_FILE.as_posix()}"
+        hits = self._lines(
+            "log",
+            "--first-parent",
+            "-n",
+            str(HISTORY_MAX),
+            "--format=%H",
+            "-F",
+            f"-S{needle}",
+            self.base,
+            "--",
+            path,
+        )
+        for rev in (r for commit in hits for r in (commit, f"{commit}^1")):
+            text = self._run("show", f"{rev}:{path}")
+            units = plan_units(text) if text is not None else None
+            if units and any(lv == level and t == title for lv, _, t in units):
+                return True
+        return False
+
     def last_touch(self, path: Path) -> str | None:
         out = self._run("log", "-1", "--format=%cs", "--branches", "--remotes", "--", str(path))
         date = (out or "").strip()
@@ -458,6 +571,7 @@ class TaskFacts:
     started: str | None
     finished: str | None
     known: bool = True  # False: the status hangs on a PR gh could not list
+    merged: bool = False  # Closed with a positive proof of its merge into the base
 
 
 @dataclass(frozen=True)
@@ -469,6 +583,8 @@ class Extra:
     releases: dict[str, str] | None = None
     changelog: set[str] | None = None
     viewer: str | None = None  # the login gh runs as (None: unknown, or a bot)
+    branch: str | None = None  # the branch the run is on: its task is the run's own
+    solo: bool = True  # not in a git repository: one person, every unit is its own
 
 
 class PlanReader:
@@ -486,6 +602,8 @@ class PlanReader:
         self.releases = extra.releases if extra else None
         self.changelog = extra.changelog if extra else None
         self.viewer = extra.viewer if extra else None
+        self.branch = extra.branch if extra else None
+        self.solo = extra.solo if extra else True
         self.areas = plan_status.plan_areas(data, cfg.areas)
         self.facts: dict[str, TaskFacts] = {}
 
@@ -522,6 +640,7 @@ class PlanReader:
         known, pr = self._pr(branch)
         facts = self._task_facts(tid, pid, subs, branch, pr)
         self.facts[tid] = facts
+        own = self.solo or (bool(branch) and branch == self.branch)
         done = sum(_harness.complete(s) for s in subs)
         values: dict[str, Value] = {
             "Status": facts.status,  # dropped below when unknown: left as it is
@@ -542,25 +661,28 @@ class PlanReader:
         self._extra(values, pid, tid)
         title = one_line(str(task.get("title", "")))
         lines = [_check(_harness.complete(s), s["id"], s["name"]) for s in subs]
-        body = _body(f"Task {tid} of phase {pid}.", lines, TASK, tid)
+        body = _body(f"Task {tid} of phase {pid}.", lines, TASK, tid, branch)
         return Unit(
             TASK,
             tid,
             title,
-            one_line(f"{tid} {title}"),
+            item_title(TASK, tid, title),
             body,
             branch,
             pr.number if pr else None,
             values,
-            self._assignee(facts.status, pr),
+            self._assignee(facts.status, pr, own),
+            own,
+            facts.merged,
         )
 
-    def _assignee(self, status: str, pr: PullRequest | None) -> str | None:
+    def _assignee(self, status: str, pr: PullRequest | None, own: bool) -> str | None:
         """Its PR's author; with no PR (and the PRs listed: one could hide otherwise)
-        and the task under way, the login gh runs as; else nobody."""
+        and the task under way on the run's own branch, the login gh runs as; else
+        nobody (another person's task is never given to whoever runs the sync)."""
         if pr is not None:
             return pr.author
-        if self.prs is None or status not in ASSIGNABLE:
+        if self.prs is None or status not in ASSIGNABLE or not own:
             return None
         return self.viewer
 
@@ -584,7 +706,10 @@ class PlanReader:
             or self.git.last_touch(_harness.task_close(tid))
             or max(closes, default=None)
         )
-        return TaskFacts(status, started, finished, known)
+        # A licence to rewrite another person's card: this checkout's close record of
+        # the task is in the base (never a merge of an older task's same branch name).
+        merged = status == CLOSED and proof is True and self.git.in_base(_harness.task_close(tid))
+        return TaskFacts(status, started, finished, known, merged)
 
     def _merge_proof(self, branch: str, pr: PullRequest | None) -> bool | None:
         """Did the task's work reach the base? None when neither GitHub nor git can tell
@@ -640,7 +765,8 @@ class PlanReader:
         title = one_line(str(phase.get("title", "")))
         lines = [_check(_task_complete(t, pid), t["id"], t.get("title", "")) for t in tasks]
         body = _body(f"Phase {pid}.", lines, PHASE, pid)
-        return Unit(PHASE, pid, title, one_line(f"Phase {pid} — {title}"), body, values=values)
+        shown = item_title(PHASE, pid, title)
+        return Unit(PHASE, pid, title, shown, body, values=values, own=self.solo)
 
 
 def _leaf(sub: dict[str, Any], pid: str) -> dict[str, Any]:
@@ -664,15 +790,30 @@ def _task_complete(task: dict[str, Any], pid: str) -> bool:
     return bool(subs) and all(_harness.complete(s) for s in subs)
 
 
-def marker(level: str, plan_id: str) -> str:
-    """The unit's identity in its item's body (an HTML comment, not rendered): how an
-    item created on GitHub but missing from the map is found again."""
-    return f"<!-- project-sync: {level} {one_line(plan_id, 40)} -->"
+def item_title(level: str, plan_id: str, title: str) -> str:
+    """The item's title for a plan unit: `1.2 <title>` / `Phase 01 — <title>`."""
+    head = f"Phase {plan_id} — " if level == PHASE else f"{plan_id} "
+    return one_line(f"{head}{one_line(title)}")
 
 
-def _body(head: str, lines: list[str], level: str, plan_id: str) -> str:
+def bare_title(level: str, plan_id: str, shown: str) -> str:
+    """An item's title without its id prefix: what pairs by title (one normalization,
+    the item's own, on both sides: a long or odd title compares equal to itself)."""
+    head = f"Phase {plan_id} — " if level == PHASE else f"{plan_id} "
+    return shown.removeprefix(head)
+
+
+def marker(level: str, plan_id: str, branch: str = "") -> str:
+    """The unit's identity in its item's body (an HTML comment, not rendered): how any
+    clone finds the card again, with no map. A task's carries its branch (a pairing
+    key that survives a renumbering), when the branch name is plain enough."""
+    where = f" branch={branch}" if level == TASK and RE_PLAIN_BRANCH.fullmatch(branch) else ""
+    return f"<!-- project-sync: {level} {one_line(plan_id, 40)}{where} -->"
+
+
+def _body(head: str, lines: list[str], level: str, plan_id: str, branch: str = "") -> str:
     parts = [head, "", *lines, ""] if lines else [head, ""]
-    return "\n".join([*parts, f"_{NOTICE}_", marker(level, plan_id)])
+    return "\n".join([*parts, f"_{NOTICE}_", marker(level, plan_id, branch)])
 
 
 def _progress(subs: list[dict[str, Any]]) -> str | None:
@@ -860,11 +1001,34 @@ def write_entry(root: Path, entry: Entry) -> None:
         raise SyncError(f"refusing a map entry for item id {entry.item!r}")
     folder = map_dir(root)
     folder.mkdir(parents=True, exist_ok=True)
+    ignore_itself(folder)
     fd, tmp = tempfile.mkstemp(dir=folder, prefix=f"{TMP_PREFIX}{entry.item}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(entry.as_json())
         os.replace(tmp, folder / f"{entry.item}.json")
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def ignore_itself(folder: Path) -> None:
+    """The map is each clone's own memory, never shared: its directory ignores itself
+    in git (a `.gitignore` of `*`, itself included), with no edit to the project's own
+    .gitignore. Anything else there (empty, other rules, a link) is replaced
+    atomically; a directory there is a failure. Entries a project committed before
+    stay tracked (git keeps them)."""
+    path = folder / ".gitignore"
+    if path.is_dir() and not path.is_symlink():
+        raise SyncError(f"{path} is a directory: remove it (the map's own ignore file)")
+    if path.is_file() and not path.is_symlink() and _read(path) == IGNORE_ALL:
+        return
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix=f"{TMP_PREFIX}gitignore.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(IGNORE_ALL)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)  # a link there is replaced, never followed
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
@@ -914,31 +1078,189 @@ def _has_head(root: Path) -> bool:
     return res.returncode == 0
 
 
-Matcher = Callable[[Unit, Entry], bool]
+@dataclass(frozen=True)
+class Card:
+    """A Project item the mirror made, as the Project shows it: its identity comes from
+    the item alone (the body's marker, else its Level and Plan ID fields), never from a
+    clone's map."""
+
+    item: str
+    level: str
+    plan_id: str
+    title: str  # the plan title (the item's title without its id prefix)
+    branch: str = ""
+    pr: int | None = None
+    superseded: bool = False
+    status: str | None = None
+    done: int = -1  # its Subtasks' done count (-1: none)
+    started: bool = False  # its Started field is set (someone's work began)
+    names: tuple[tuple[str, str, str], ...] = ()  # (level, plan id, branch) of every marker
+
+    @property
+    def conflict(self) -> bool:
+        """Its body names several units (a marker pasted by hand): never touched."""
+        return len(set(self.names)) > 1
+
+
+def card_of(item: Item) -> Card | None:
+    """The mirror's card in a Project item, or None (an item the mirror never made)."""
+    found = list(RE_MARKER.finditer(item.body))
+    level_value, plan_value = item.values.get("level"), item.values.get("plan id")
+    if found:
+        level, plan_id, branch = found[-1][1], found[-1][2], found[-1][3] or ""
+    elif isinstance(level_value, str) and isinstance(plan_value, str):
+        level = next((lv for lv in (PHASE, TASK) if lv.casefold() == level_value.casefold()), "")
+        plan_id, branch = plan_value, ""
+    else:
+        return None
+    if not level or not RE_PLAN_ID.fullmatch(plan_id) or not RE_NODE_ID.fullmatch(item.id):
+        return None
+    title = bare_title(level, plan_id, item.title)
+    status = item.values.get("status")
+    status = status if isinstance(status, str) and status else None
+    return Card(
+        item.id,
+        level,
+        plan_id,
+        title,
+        branch,
+        _pr_number(item.values.get("pr")),
+        status is not None and status.casefold() == SUPERSEDED.casefold(),
+        status,
+        _done(item.values.get("subtasks")),
+        item.values.get("started") not in (None, ""),
+        tuple((m[1], m[2], m[3] or "") for m in found),
+    )
+
+
+def _pr_number(value: Value) -> int | None:
+    found = RE_PR_VALUE.match(value) if isinstance(value, str) else None
+    return int(found[1]) if found else None
+
+
+def _done(value: Value) -> int:
+    found = RE_SUBTASKS.match(value) if isinstance(value, str) else None
+    return int(found[1]) if found else -1
+
+
+def plan_units(text: str) -> set[tuple[str, str, str]] | None:
+    """(level, plan id, title) of a feature_list.json's phases and tasks, or None."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    out: set[tuple[str, str, str]] = set()
+    for level, key in ((PHASE, "phases"), (TASK, "features")):
+        rows = data.get(key)
+        if not isinstance(rows, list):
+            return None
+        for row in rows:
+            if not isinstance(row, dict) or "id" not in row:
+                return None  # a plan git cannot read whole is an unknown plan
+            pid = str(row["id"])
+            shown = item_title(level, pid, str(row.get("title", "")))
+            out.add((level, pid, bare_title(level, pid, shown)))
+    return out
+
+
+@dataclass(frozen=True)
+class Pairing:
+    paired: dict[int, Card]  # plan unit (by index) -> its card
+    ambiguous: dict[int, list[str]]  # plan unit -> the cards it cannot choose among
+    left: list[Card]  # the cards no unit took
+
+
+def _title(unit: Unit) -> str:
+    return bare_title(unit.level, unit.plan_id, unit.item_title)
+
+
+Matcher = Callable[[Unit, Card], bool]
 MATCHERS: tuple[Matcher, ...] = (
-    # 1) the task's work: its PR, then its branch (every unit tries one key before
-    # any unit tries the next, so a reused branch never beats an exact PR)
-    lambda u, e: u.level == TASK == e.level and u.pr is not None and e.pr == u.pr,
-    lambda u, e: u.level == TASK == e.level and bool(u.branch) and e.branch == u.branch,
-    # 2) the title at the same level
-    lambda u, e: u.level == e.level and u.title == e.title,
+    # 1) the task's PR: its work
+    lambda u, c: u.level == TASK == c.level and u.pr is not None and c.pr == u.pr,
+    # 2) the title at the same level (a Plan ID alone, with another title, never pairs)
+    lambda u, c: u.level == c.level and bool(c.title) and _title(u) == c.title,
+    # 3) the task's branch (a renamed task with a stable branch, `feat/{ticket}`): after
+    # the title, so a branch name a renumbering reuses (`feat/{task}`) never wins
+    lambda u, c: u.level == TASK == c.level and bool(u.branch) and c.branch == u.branch,
+    # 4) a card whose title the Project does not show: its Plan ID field
+    lambda u, c: u.level == c.level and not c.title and c.plan_id == u.plan_id,
 )
 
 
-def pair(units: Sequence[Unit], entries: Sequence[Entry]) -> tuple[dict[int, Entry], list[Entry]]:
-    """Plan units (by index) -> their map entries, and the entries left unpaired.
-    Among several candidates the same plan id wins, then the same title, then the
-    lowest item id. Pure."""
-    free = sorted((e for e in entries if not e.superseded), key=lambda e: e.item)
-    paired: dict[int, Entry] = {}
+def _ids(card: Card) -> set[tuple[str, str]]:
+    return {(level, plan_id) for level, plan_id, _ in card.names}
+
+
+def _without_conflicts(units: Sequence[Unit], found: Pairing) -> Pairing:
+    """A card whose body names several units (a marker pasted by hand) is never
+    touched: every unit it names, or that paired with it, is ambiguous (WARN: never
+    a new card for it either), and the card is never superseded."""
+    conflicts = [c for c in [*found.paired.values(), *found.left] if c.conflict]
+    paired = {i: c for i, c in found.paired.items() if not c.conflict}
+    ambiguous = dict(found.ambiguous)
+    for i, unit in enumerate(units):
+        named = [c.item for c in conflicts if (unit.level, unit.plan_id) in _ids(c)]
+        claimed = [c.item for c in conflicts if found.paired.get(i) == c]
+        if i not in paired and (named or claimed):
+            ambiguous.setdefault(i, sorted({*named, *claimed}))
+    return Pairing(paired, ambiguous, [c for c in found.left if not c.conflict])
+
+
+def _rank(unit: Unit, card: Card) -> tuple[bool, bool, bool]:
+    """Lower is closer: a live card, the same plan id, the same title."""
+    return (card.superseded, card.plan_id != unit.plan_id, card.title != _title(unit))
+
+
+def pair(units: Sequence[Unit], cards: Sequence[Card]) -> Pairing:
+    """Plan units (by index) -> their cards. Key by key (PR, title, branch, Plan ID),
+    over the whole plan at once and closest match first (a live card, then the same
+    plan id, then the same title): a unit with two equally close cards, or a card two
+    units claim equally, is ambiguous: those units and cards are left alone. A card
+    whose title is another unit's exact title pairs with that unit only (a PR or a
+    branch a renumbering passed on never takes it). Pure."""
+    free = {c.item: c for c in cards}
+    paired: dict[int, Card] = {}
+    ambiguous: dict[int, list[str]] = {}
+    keys = [(u.level, _title(u)) for u in units]
+    titled = {key: i for i, key in enumerate(keys) if keys.count(key) == 1}
     for matches in MATCHERS:
-        for i, unit in enumerate(units):
-            found = [e for e in free if i not in paired and matches(unit, e)]
-            if found:
-                found.sort(key=lambda e: (e.plan_id != unit.plan_id, e.title != unit.title))
-                paired[i] = found[0]
-                free.remove(found[0])
-    return paired, free
+        edges = [
+            (i, c, _rank(u, c))
+            for i, u in enumerate(units)
+            if i not in paired and i not in ambiguous
+            for c in free.values()
+            if matches(u, c) and titled.get((c.level, c.title), i) == i
+        ]
+        for key in sorted({rank for _, _, rank in edges}):
+            level = [(i, c) for i, c, rank in edges if rank == key and c.item in free]
+            level = [(i, c) for i, c in level if i not in paired and i not in ambiguous]
+            _settle(level, paired, ambiguous, free)
+    return Pairing(paired, ambiguous, sorted(free.values(), key=lambda c: c.item))
+
+
+def _settle(
+    level: list[tuple[int, Card]],
+    paired: dict[int, Card],
+    ambiguous: dict[int, list[str]],
+    free: dict[str, Card],
+) -> None:
+    """One closeness level: a unit and a card that only have each other pair; the rest
+    of the level is ambiguous. Every card of the level is taken either way."""
+    by_unit: dict[int, list[Card]] = {}
+    claims: dict[str, int] = {}
+    for i, card in level:
+        by_unit.setdefault(i, []).append(card)
+        claims[card.item] = claims.get(card.item, 0) + 1
+    for i, found in by_unit.items():
+        if len(found) == 1 and claims[found[0].item] == 1:
+            paired[i] = found[0]
+        else:
+            ambiguous[i] = sorted(c.item for c in found)
+        for card in found:
+            free.pop(card.item, None)
 
 
 # ── GitHub (gh), behind an injected runner ───────────────────────────────────
@@ -1404,6 +1726,47 @@ def _number(value: float) -> str:
     return str(int(value)) if value.is_integer() else repr(value)
 
 
+@dataclass(frozen=True)
+class Scope:
+    """Who the run is: solo (not in a git repository: every unit is its own), the
+    branch it is on, the base's plan units (None: unknown) and what git and GitHub say:
+    the base had a unit once, this checkout carries a branch, a branch saw work (a PR,
+    or a pushed or local ref; True when the PR list could not be read)."""
+
+    solo: bool = True
+    branch: str | None = None
+    base_plan: set[tuple[str, str, str]] | None = None
+    base_had: Callable[[str, str], bool] = lambda level, title: False  # noqa: ARG005
+    carries: Callable[[str], bool] = lambda branch: True  # noqa: ARG005
+    worked: Callable[[str], bool] = lambda branch: False  # noqa: ARG005
+
+
+def _progress_index(status: str | None) -> int:
+    """A status's place on the way to Closed; -1 for none (or Superseded, or unknown)."""
+    folded = status.casefold() if status else ""
+    return next((i for i, s in enumerate(PROGRESS) if s.casefold() == folded), -1)
+
+
+def may_rewrite(unit: Unit, card: Card, carries: Callable[[str], bool]) -> bool:
+    """The run rewrites the card: its own unit (solo, or its branch's task, when the
+    card has no other branch or this checkout carries that branch's work), a task
+    Closed in its checkout with its close record in the base (the card still that
+    task: same plan id and branch), or a phase it sees
+    further along (status, then done subtasks; Closed included). Anything else: only
+    the empty fields. A Superseded card: only its owner's plan revives it."""
+    own = unit.own and (not card.branch or card.branch == unit.branch or carries(card.branch))
+    if card.superseded:
+        return own
+    same = card.plan_id == unit.plan_id and card.branch in ("", unit.branch)
+    if own or (unit.merged and same):  # a merge never takes back a card moved elsewhere
+        return True
+    status = unit.values.get("Status")
+    if unit.level != PHASE or not isinstance(status, str):
+        return False
+    mine = (_progress_index(status), _done(unit.values.get("Subtasks")))
+    return mine > (_progress_index(card.status), card.done)
+
+
 @dataclass
 class Sync:
     """One run: the schema first, then every item. `dry` prints instead of writing."""
@@ -1413,6 +1776,7 @@ class Sync:
     specs: list[FieldSpec]
     dry: bool
     say_line: Callable[[str], None]
+    scope: Scope = field(default_factory=lambda: Scope())
     state: ProjectState = field(init=False)
     changes: int = 0
 
@@ -1464,81 +1828,117 @@ class Sync:
 
     # items
     def run(self, units: list[Unit], entries: list[Entry]) -> None:
+        """Every plan unit against the Project's own cards: the identity comes from the
+        Project, never from the map (this clone's memory of what it paired, used only
+        to supersede what this clone had)."""
         mine = [e for e in entries if self.gh.owns(e)]
         for gone in [e for e in mine if e.item not in self.state.items]:
             self._change(f"forget item {gone.item} (no longer in the Project)")
             if not self.dry:
                 self.gh.check_budget("a map change")
                 remove_entry(self.root, gone)
-        alive = [e for e in mine if e.item in self.state.items]
-        paired, left = pair(units, alive)
-        adopted = self._adopt(units, paired, {e.item for e in alive})
-        for entry in [*left, *(e for e in alive if e.superseded)]:
-            self._supersede(entry)
+        memory = {e.item: e for e in mine if e.item in self.state.items}
+        cards = [c for i in self.state.items.values() if (c := card_of(i)) is not None]
+        for twice in (c for c in cards if c.conflict):
+            say(
+                "WARN",
+                f"project-sync: item {twice.item} carries several markers: left untouched; "
+                "keep only the last one in its body",
+                sys.stderr,
+            )
+        found = _without_conflicts(units, pair(units, cards))
+        for index, items in found.ambiguous.items():
+            unit = units[index]
+            say(
+                "WARN",
+                f"project-sync: {unit.level} {unit.plan_id} matches several cards "
+                f"({', '.join(items)}): all left untouched; delete or fix the extra ones in "
+                "the Project",
+                sys.stderr,
+            )
+        for left in found.left:
+            self._supersede(left, memory.get(left.item))
         for i, unit in enumerate(units):
-            self._unit(unit, paired.get(i) or adopted.get(i))
+            if i not in found.ambiguous:
+                card = found.paired.get(i)
+                self._unit(unit, card, memory.get(card.item) if card else None)
 
-    def _adopt(
-        self, units: list[Unit], paired: dict[int, Entry], mapped: set[str]
-    ) -> dict[int, Entry]:
-        """Unpaired units whose item already exists but is in no map entry (a create
-        whose answer was lost, or a map not committed on another machine): the item's
-        body carries the unit's marker. Two such items for one unit: the human picks."""
-        status = "status"
-        free = [
-            i
-            for i in self.state.items.values()
-            if i.id not in mapped and str(i.values.get(status, "")).casefold() != "superseded"
-        ]
-        adopted: dict[int, Entry] = {}
-        for index, unit in enumerate(units):
-            if index in paired:
-                continue
-            found = [i for i in free if marker(unit.level, unit.plan_id) in i.body]
-            if len(found) > 1:
-                ids = ", ".join(sorted(i.id for i in found))
-                raise SyncError(
-                    f"{unit.level} {unit.plan_id} has several unmapped items ({ids}): delete "
-                    "the extra ones in the Project, then run again"
-                )
-            if found:
-                entry = Entry(self.gh.key, found[0].id, unit.level, unit.plan_id, unit.title)
-                self._change(f"adopt item {entry.item} for {unit.plan_id}")
-                if not self.dry:
-                    self.gh.check_budget("a map change")
-                    write_entry(self.root, entry)
-                adopted[index] = entry
-                free.remove(found[0])
-        return adopted
+    def _supersede(self, card: Card, entry: Entry | None) -> None:
+        """A card no unit took becomes Superseded only when this clone had it (its map)
+        and either it is the run's own (solo, or its branch's task) or the base's plan no
+        longer has it and nobody started it. Anyone else's card is left alone."""
+        if card.superseded or entry is None or not self._may_supersede(card, entry):
+            return
+        self._change(f"supersede item {card.item} (was {card.level} {card.plan_id})")
+        if not self.dry:
+            self.gh.check_budget("a map change")
+            write_entry(self.root, replace(entry, superseded=True))
+        self._values(card.item, f"{card.plan_id} (superseded)", {"Status": SUPERSEDED})
 
-    def _supersede(self, entry: Entry) -> None:
-        if not entry.superseded:
-            self._change(f"supersede item {entry.item} (was {entry.level} {entry.plan_id})")
-            if not self.dry:
-                self.gh.check_budget("a map change")
-                write_entry(self.root, replace(entry, superseded=True))
-        self._values(entry.item, f"{entry.plan_id} (superseded)", {"Status": SUPERSEDED})
+    def _may_supersede(self, card: Card, entry: Entry) -> bool:
+        """`entry` only proves this clone knew the card; its identity is the card's."""
+        scope = self.scope
+        if scope.solo or (bool(card.branch) and card.branch == scope.branch):
+            return True
+        started = card.started or card.pr is not None or card.done > 0
+        started = started or (bool(card.branch) and scope.worked(card.branch))
+        if scope.base_plan is None or started or _progress_index(card.status) > 0:
+            return False
+        gone = not any(
+            level == card.level and title == card.title for level, _, title in scope.base_plan
+        )
+        return gone and scope.base_had(card.level, card.title)
 
-    def _unit(self, unit: Unit, entry: Entry | None) -> None:
-        new = entry is None
-        if entry is None:
-            entry = self._create(unit)
+    def _unit(self, unit: Unit, card: Card | None, entry: Entry | None) -> None:
+        if card is None:
+            created = self._create(unit)
+            item = created.item if created else None
+            self._values(item, unit.plan_id, unit.values)
+            self._assignee(unit, item, new=True)
+            return
+        full = may_rewrite(unit, card, self.scope.carries)
+        if not full and card.superseded:  # someone's Superseded stays so
+            self._remember(unit, card, entry)
+            return
+        if full:
+            self._draft(unit, self.state.items.get(card.item))
+            self._values(card.item, unit.plan_id, unit.values)
         else:
-            self._draft(unit, self.state.items.get(entry.item))
-            self._repair(entry, unit)
-        self._values(entry.item if entry else None, unit.plan_id, unit.values)
-        self._assignee(unit, entry, new)
+            self._values(card.item, unit.plan_id, self._empty(card.item, unit.values))
+        self._remember(unit, card, entry)
+        self._assignee(unit, card.item, new=False)
 
-    def _assignee(self, unit: Unit, entry: Entry | None, new: bool) -> None:
+    def _empty(self, item_id: str, values: dict[str, Value]) -> dict[str, Value]:
+        """The values for the card's empty fields only (another person's card)."""
+        current = self.state.items[item_id].values if item_id in self.state.items else {}
+        empty = (None, "")
+        return {
+            name: wanted
+            for name, wanted in values.items()
+            if wanted not in empty and current.get(name.casefold()) in empty
+        }
+
+    def _remember(self, unit: Unit, card: Card, old: Entry | None) -> None:
+        """This clone's map: what it paired (local, ignored by git)."""
+        entry = Entry(
+            self.gh.key, card.item, unit.level, unit.plan_id, unit.title, unit.branch, unit.pr
+        )
+        if old is not None and replace(old, project=entry.project) == entry:
+            return
+        if not self.dry:
+            self.gh.check_budget("a map change")
+            write_entry(self.root, entry)
+
+    def _assignee(self, unit: Unit, item_id: str | None, new: bool) -> None:
         """Assignees: only a draft with none (one just created, or read so), never a
         value already there."""
         login = unit.assignee
-        item = self.state.items.get(entry.item) if entry else None
+        item = self.state.items.get(item_id) if item_id else None
         empty = item is not None and item.content_id is not None and item.assignees == 0
         if login is None or not (new or empty):
             return
         line = f"assign {unit.plan_id} to {login}"
-        if self.dry or (entry is not None and self._assigned(entry.item, login, unit.plan_id)):
+        if self.dry or (item_id is not None and self._assigned(item_id, login, unit.plan_id)):
             self._change(line)
 
     def _assigned(self, item: str, login: str, plan_id: str) -> bool:
@@ -1560,19 +1960,6 @@ class Sync:
         write_entry(self.root, entry)  # before anything else can fail (even the budget)
         return entry
 
-    def _repair(self, entry: Entry, unit: Unit) -> None:
-        """The map follows the plan: a renumbered or renamed unit keeps its item."""
-        fresh = replace(entry, plan_id=unit.plan_id, title=unit.title, branch=unit.branch)
-        # The PR is a pairing key: kept from the entry only when gh could not list them.
-        fresh = replace(fresh, pr=unit.pr if "PR" in unit.values else entry.pr)
-        if fresh == entry:
-            return
-        if entry.plan_id != unit.plan_id:
-            self._change(f"pair item {entry.item}: {entry.plan_id} -> {unit.plan_id}")
-        if not self.dry:
-            self.gh.check_budget("a map change")
-            write_entry(self.root, fresh)
-
     def _draft(self, unit: Unit, item: Item | None) -> None:
         if item is None or item.content_id is None:
             return
@@ -1583,9 +1970,11 @@ class Sync:
             self.gh.edit_draft(item.content_id, unit.item_title, unit.body)
 
     def _values(self, item_id: str | None, label: str, values: dict[str, Value]) -> None:
+        """Subtasks, then Status, last: a run cut short leaves the card's Status as it
+        was, so the next run still sees itself further along and finishes the rewrite."""
         current = self.state.items[item_id].values if item_id in self.state.items else {}
         kinds = {s.name: s.kind for s in self.specs}
-        for name, wanted in values.items():
+        for name, wanted in sorted(values.items(), key=lambda kv: RANK_FIELDS.get(kv[0], 0)):
             got = current.get(name.casefold())
             if _same_value(got, wanted, kinds[name]):
                 continue
@@ -1801,6 +2190,8 @@ def sync(  # noqa: PLR0913
         _no_gate_running(root, gate_pid)
         _no_pending_repair(root)
         sweep_temporary(root)
+        if map_dir(root).is_dir():
+            ignore_itself(map_dir(root))  # a map from an earlier release: local from now on
     entries = load_map(root)
     plan = release_plan(root, [str(p["id"]) for p in data["phases"]])
     fragments = changelog_tasks(root)
@@ -1816,8 +2207,19 @@ def sync(  # noqa: PLR0913
     pulls = _pulls(gh, branches)
     if plan is not None and pulls is not None and pulls.truncated:
         pulls = _eligible(gh, _branches(data, cfg, plan.phases), pulls)
-    extra = Extra(plan.phases if plan is not None else None, fragments, run.state.viewer)
     facts = GitFacts(deadline)
+    solo = not facts.repository
+    releases = plan.phases if plan is not None else None
+    extra = Extra(releases, fragments, run.state.viewer, facts.head, solo)
+    heads = set(pulls.latest) if pulls is not None else None
+    run.scope = Scope(
+        solo,
+        facts.head,
+        None if solo else facts.base_plan(),
+        facts.base_had,
+        (lambda branch: True) if solo else facts.carries,
+        lambda b: heads is None or b in heads or facts.ref(b) is not None or facts.pushed(b),
+    )
     units = PlanReader(data, cfg, facts, pulls.latest if pulls else None, extra).units()
     run.run(units, entries)
     if plan is not None:
