@@ -434,12 +434,30 @@ the web):
 | Area | single select | the `[[areas]]` names + `General`; only with `[[areas]]` (a Project mirrored when it was `Unassigned`: rename that option to `General` in the field's settings; the sync stops and names it until then) |
 | Release | text | the release of the item's phase in `docs/releases.md`; only with an approved, sealed release plan (`applies: yes`) |
 | Changelog | single select | `yes` / `no` on a task: its fragment `changelog.d/<N.M>.md` exists (or is already consolidated into `CHANGELOG.md`); only in a project with the changelog activated |
+| Assignees | (GitHub's own) | on a task only: the author of its PR; with no PR yet and the task *In progress* or *In review*, the login gh runs as (see below) |
 
 **Status.** A task: *Planned* (no subtask started) · *In progress* · *In review*
 (every subtask complete; its task-close gate pending or its PR open) · *Done*
 (closed, not merged yet) · *Closed* (closed and merged, or no branch left to merge).
 A phase: the same with its phase-close gate; *Closed* once every task is Closed.
 *Superseded*: an item the plan no longer has.
+
+**Assignees.** GitHub's built-in field, on the tasks' drafts only (phases and
+items that are not drafts are never touched). A task gets the author of its latest
+PR in this repository (`gh pr list --json=…,author`); with no PR yet and the task *In
+progress* or *In review*, the login gh runs as (the GraphQL `viewer`: on each machine,
+whoever runs the sync or the gate). *Planned* or finished without a PR, a PR by a bot
+or with an unreadable author, or a PR list gh could not read: nobody. It is written
+only on a draft with no assignee: one already there (set by hand, or by an earlier
+run) is never changed nor removed, and a draft created by the run gets it in the same
+run. No login is written in the code or in `harness.toml`. Each assignment is two
+`gh api graphql` calls with the values as `-f` variables: one reads the user's node id
+(`user(login:)`) and the draft again (`node(id:)`: an assignee set since the Project
+was read stays; GitHub has no assign-if-empty, so only an edit in that very instant
+can be lost), then `updateProjectV2DraftIssue(assigneeIds:)`, whose answer is checked.
+A failure (no such user, no access to the Project, gh) is a WARN naming the task and
+the login, and the sync goes on (the next run tries again); a used-up `--budget`
+stops the run as usual.
 
 **Re-plans.** After a re-plan or a renumbering an item is paired with the plan by
 1) the task's branch or PR, 2) its title at the same level; an item left unpaired
@@ -487,8 +505,8 @@ write (a failure there: exit 1, nothing written); a failed write stops the run w
 exit 1 and the next run converges.
 
 **Idempotent and safe.** A run with nothing to change makes no write call.
-`PROJECT_SYNC_FLAGS=--dry-run` prints what it would do (fields, items, milestones and
-PR assignments) and writes nothing;
+`PROJECT_SYNC_FLAGS=--dry-run` prints what it would do (fields, items, milestones,
+PR assignments and `would assign <task> to <login>`) and writes nothing;
 `--timeout N` overrides `timeout`; `--budget N` bounds the whole run (the next gh call
 gets what is left; once used up the run stops with exit 1); `-v` logs each call. One
 run at a time per checkout (a lock in the git dir: a second run stops at once and says

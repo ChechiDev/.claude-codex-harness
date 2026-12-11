@@ -601,6 +601,9 @@ step, with a test Project first:
    writes `progress/project_items/*.json` (commit them with the rest of
    `progress/`, so the team and your other machines reuse the same items; from then
    on the subtask closes commit them for you).
+   Each task's draft gets in *Assignees* the author of its PR or, with no PR yet and
+   the task under way, you (the login gh runs as); an assignee already there is never
+   changed, and phases get none.
 5. Run it again: `Project ... is up to date` (no write). Arrange the views (board by
    Status, group by Area or Phase…) by hand in the web; the sync never touches them.
 6. Releases (optional): once the release plan is approved and sealed
