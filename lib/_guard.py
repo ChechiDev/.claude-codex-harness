@@ -45,6 +45,7 @@ import shlex
 import subprocess
 import sys
 import time
+import urllib.parse
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from functools import cache, partial
@@ -64,6 +65,7 @@ import _stack
 import _supersede
 import _upgrade
 import _verdict
+import sync_plan
 from _attribution import RE_ATTRIBUTION
 from _status import say
 
@@ -76,6 +78,10 @@ ConfigError = _config.ConfigError
 DEFAULT_SRC_DIRS = ("src", "include")
 # Roots besides the source dirs whose deletion destroys protected state.
 STATE_ROOTS = ("tests/acceptance", "progress", ".harness")
+# The plan (decision 2026-12-12, with issue #134): a destructive operation on it, or on
+# an ancestor, is refused, except `rm` / `mv` / `git rm` of an obsolete spec (see
+# _prunable_spec). Plain writes stay open: the leader and claude-planner write it.
+PLAN_DIR = "docs/plan"
 # The changelog (docs/design/releases.md) is protected only in an activated project
 # (review rel1rev #2): before that, a started project keeps its own CHANGELOG.md and
 # changelog.d/ (towncrier, …) as they were. See changelog_protected().
@@ -97,8 +103,10 @@ RE_CODEX_OWNED = re.compile(
     r"|progress/(oracle|contract)_baseline\.json"
     # Sealed legacy inventory (M0b): written only by the human-run legacy_inventory.sh.
     r"|progress/legacy_inventory\.json"
-    r"|progress/review_history/[^/]+\.md|progress/pr_[^/]+\.md"
-    r"|progress/(?:issue|task)_migrations_[^/]+\.json|progress/oracle_migrations/[^/]+\.json"
+    # Directories of Codex-owned records: the directory itself and everything in it, so
+    # an operation on the whole directory is refused like one on its files (issue #162).
+    r"|progress/review_history(?:/.*)?|progress/pr_[^/]+\.md"
+    r"|progress/(?:issue|task)_migrations_[^/]+\.json|progress/oracle_migrations(?:/.*)?"
     # The GitHub Project mirror's map: only project-sync writes it (the close commits it).
     r"|progress/project_items(?:/[^/]+\.json)?"
     r"|progress/[^/]+\.sha256|progress/close_[^/]+\.msg|\.git/harness-[^/]+(/.*)?"
@@ -164,7 +172,9 @@ MSG_OUT_OF_SCOPE = (
 MSG_SHELL_WRITE = (
     "BLOCKED: this Bash command would modify '{target}' ({kind}). Protected paths are never "
     "written from the shell: use the Edit/Write tools for declared src/ files (so the plan scope "
-    "is enforced); tests/acceptance/ and the Codex verdicts are read-only for Claude."
+    "is enforced); tests/acceptance/ and the Codex verdicts are read-only for Claude. A declared "
+    "file the subtask deletes: `rm <path>` or `git rm <path>` (its exact path; no options but "
+    "-f/-v/-q), then `rmdir <dir>` for a directory left empty."
 )
 MSG_SHELL_OPAQUE = (
     "BLOCKED: '{cmd}' writes files the harness cannot inspect (patches, xargs, interpreters "
@@ -419,8 +429,9 @@ def classify(rel: str) -> str | None:
     return None
 
 
-def protected_kind(path: Path, destructive: bool = False) -> str | None:
-    """Why `path` is protected, or None. Destructive ops also protect ancestors."""
+def protected_kind(path: Path, destructive: bool = False, plan: bool = True) -> str | None:
+    """Why `path` is protected, or None. Destructive ops also protect ancestors, and
+    the plan unless `plan` is False (a tree copy only writes there: no removal)."""
     rel = project_rel(path)
     if destructive and any(slot.is_relative_to(path) for slot in verdict_slots()):
         return "ancestor of a harness record dir"  # e.g. a linked worktree's git dir
@@ -431,7 +442,15 @@ def protected_kind(path: Path, destructive: bool = False) -> str | None:
     kind = classify(rel) if rel != "." else None
     if kind or not destructive:
         return kind
-    for root in _protected_roots():
+    return _destroys(path, rel, plan)
+
+
+def _destroys(path: Path, rel: str, plan: bool) -> str | None:
+    """Why removing `path` (project path `rel`, not protected itself) destroys
+    protected state: it is in the plan, or an ancestor of a protected root."""
+    if plan and (rel == PLAN_DIR or rel.startswith(f"{PLAN_DIR}/")):
+        return "the plan: only an obsolete unversioned spec may be removed"
+    for root in (*_protected_roots(), *((PLAN_DIR,) if plan else ())):
         if (ROOT / root).is_relative_to(path):
             return f"ancestor of {root}/"
     return None
@@ -1013,8 +1032,34 @@ ANY_ARG_VERBS = {
     "tee",
     "mv",
 }
-DESTRUCTIVE_VERBS = {"rm", "rmdir", "shred", "mv"}
+DESTRUCTIVE_VERBS = {"rm", "rmdir", "shred", "mv", "unlink"}
 DEST_ARG_VERBS = {"cp", "install", "ln", "rsync"}
+# Issue #134: the only options a removal of a declared file (or of a directory it left
+# empty) may carry. Anything else (recursive, directories, interactive, …) is checked
+# as before.
+REMOVAL_FLAGS: dict[str, tuple[frozenset[str], str]] = {
+    "rm": (frozenset({"-f", "--force", "-v", "--verbose"}), "fv"),
+    "rmdir": (frozenset({"-v", "--verbose", "--ignore-fail-on-non-empty"}), "v"),
+    "git rm": (frozenset({"-f", "--force", "-q", "--quiet"}), "fq"),
+    "mv": (frozenset({"-f", "--force", "-v", "--verbose"}), "fv"),
+}
+# git variables that change which files a pathspec names, or which repository.
+GIT_PATHSPEC_VARS = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_ICASE_PATHSPECS", "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS", "GIT_LITERAL_PATHSPECS",
+)  # fmt: skip
+GIT_PATH_SUBS = frozenset({"checkout", "restore", "rm", "mv", "clean"})
+# Issue #162: directories of protected state below the protected roots. An unresolved
+# spelling that ends in one of them (or in an ancestor) is refused for a destructive
+# operation, like the static spelling.
+STATE_DIRS = (
+    "progress/review_history",
+    "progress/oracle_migrations",
+    "progress/project_items",
+    ".git",
+    ".git/harness-*",
+)
+RE_DYNAMIC_PART = re.compile(r"\$\{[^}]*\}|\$\([^)]*\)|`[^`]*`|\$[A-Za-z_][A-Za-z0-9_]*|\$.")
 INPLACE_VERBS = {"sed", "perl"}
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
 INTERPRETERS = re.compile(r"^(python[0-9.]*|perl|ruby|node|deno|php|[gmn]?awk)$")
@@ -1023,9 +1068,9 @@ RE_INPLACE_FLAG = re.compile(r"^(-[a-zA-Z]*i.*|--in-place.*)$")
 RE_MENTIONS_STATE = (
     r"tests/acceptance|progress/(plan_review|review|phase_review|roadmap_review|stack_review|releases_review"
     r"|acceptance_|plan_"
-    r"|pr_|legacy_inventory|issue_review|issue_draft_review|verdict_|review_history/"
+    r"|pr_|legacy_inventory|issue_review|issue_draft_review|verdict_|review_history\b"
     r"|task_review|task_close|phase_close|task_flow_legacy"
-    r"|issue_migrations_|task_migrations_|oracle_migrations/|project_items\b|close_"
+    r"|issue_migrations_|task_migrations_|oracle_migrations\b|project_items\b|close_"
     r"|[^/\s'\"]*\.sha256)|\.harness\b"
     r"|\.git/harness-"
 )
@@ -1066,12 +1111,12 @@ PROTECTED_TEMPLATES = (
     "progress/oracle_baseline.json",
     "progress/config_contract_review.md",
     "progress/contract_baseline.json",
-    "progress/review_history/*.md",
+    "progress/review_history/**",
     "progress/pr_*.md",
     "progress/issue_migrations_*.json",
     "progress/task_migrations_*.json",
-    "progress/oracle_migrations/*.json",
-    "progress/project_items/*.json",
+    "progress/oracle_migrations/**",
+    "progress/project_items/**",
     "progress/*.sha256",
     "progress/close_*.msg",
     ".git/harness-*/**",
@@ -1495,6 +1540,10 @@ class BashAnalyzer:
         self._wrapped_cwd = False  # the current command runs where a wrapper put it
         self._git_config_files: set[str] = set()  # `git config -f FILE` writes (I8)
         self._written: set[Path] = set()  # write targets of earlier commands on this line
+        self._via_operands = False  # the git call runs with paths xargs / find -exec add
+        self._wrapped = False  # the current command runs under a wrapper (env, command, …)
+        self._expanded: set[str] = set()  # the current command's words made by expansion
+        self._cwd_moved = False  # a `cd` / `pushd` ran on this line (see _sure_path)
 
     @property
     def cwd(self) -> Path:
@@ -1536,6 +1585,7 @@ class BashAnalyzer:
     def _nested(self, body: str, depth: int, everything: bool, cwd: Path | None = None) -> None:
         """Analyse `body` in its own frame: its `cd` and assignments do not leak."""
         saved, dynamic, stdin = self.frame, self._dynamic, (self._stdin, self._stdin_expands)
+        expanded = self._expanded
         self.frame = saved.child(everything)
         if cwd is not None:
             self.frame.cwd, self.frame.cwd_dynamic = cwd, False
@@ -1543,6 +1593,7 @@ class BashAnalyzer:
             self.run(body, depth + 1)
         finally:
             self.frame, self._dynamic, (self._stdin, self._stdin_expands) = saved, dynamic, stdin
+            self._expanded = expanded
 
     def _word(self, word: _shell.Word, depth: int) -> tuple[str, bool]:
         """(text, dynamic): the word expanded in the current frame. Substitutions are
@@ -1584,6 +1635,8 @@ class BashAnalyzer:
                 words.append(text)
                 if is_dynamic:
                     dynamic.add(text)
+                if any(part.kind not in (_shell.LIT, _shell.QUOTED) for part in word.parts):
+                    self._expanded.add(text)  # a variable's value: it may be a skipped one
         return words, dynamic, prefix
 
     def _targets(self, simple: _shell.Command, depth: int) -> list[tuple[str, bool]]:
@@ -1595,6 +1648,7 @@ class BashAnalyzer:
 
     def _simple(self, simple: _shell.Command, depth: int) -> None:
         frame = self.frame
+        self._expanded = set()
         words, dynamic, prefix = self._words(simple, depth, frame)
         targets = self._targets(simple, depth)
         if not words:  # a plain assignment statement: it stays in this shell
@@ -1612,6 +1666,7 @@ class BashAnalyzer:
                 self._check(target, destructive=False)
             if words:
                 stripped, unsure = strip_wrappers_checked(words)
+                self._wrapped = len(stripped) != len(words)  # env/command/…: git env unknown
                 self._wrapped_cwd = any(  # I8: a wrapper moved the command elsewhere
                     w.split("=", 1)[0] in WRAPPER_CHDIR or w.startswith("-C")
                     for w in words[: len(words) - len(stripped)]
@@ -1646,18 +1701,31 @@ class BashAnalyzer:
 
     # ── targets ──────────────────────────────────────────────────────────────
 
-    def _check(self, raw: str, destructive: bool) -> None:
+    def _check(self, raw: str, destructive: bool, plan: bool = True) -> None:
+        """Refuse a write (`destructive`: a removal or replacement) to `raw`. Bash
+        expands `{a,b}` / `{1..3}` before the command runs: each word is checked."""
+        alternatives = _brace_alternatives(raw)
+        if raw in self._dynamic:
+            self._dynamic |= set(alternatives)
+        for alternative in alternatives:
+            self._check_one(alternative, destructive, plan)
+
+    def _check_one(self, raw: str, destructive: bool, plan: bool) -> None:
         if RE_GIT_CONFIG_FILE.search(raw):
             self._git_config["include.path"] = None  # its aliases are unknown from here on
         relative = not os.path.isabs(os.path.expanduser(raw))
         if raw in self._dynamic or (self.frame.cwd_dynamic and relative):
             self._unresolved(raw)
+            if destructive and _dynamic_names_state_dir(raw, raw not in self._dynamic, plan):
+                raise Blocked(MSG_SHELL_WRITE.format(target=raw, kind="unresolved state directory"))
             return
         for spelled in self._expand(raw):
             self._written |= {resolve(spelled, self.cwd), _lexical(spelled, self.cwd)}
-            kind = protected_kind(resolve(spelled, self.cwd), destructive)
-            if kind:
-                raise Blocked(MSG_SHELL_WRITE.format(target=raw, kind=kind))
+            # the path the link leads to, and the entry itself (`rm link` removes it)
+            for path in {resolve(spelled, self.cwd), _entry(spelled, self.cwd)}:
+                kind = protected_kind(path, destructive, plan)
+                if kind:
+                    raise Blocked(MSG_SHELL_WRITE.format(target=raw, kind=kind))
             if harness_kind(spelled, self.cwd, destructive):
                 raise Blocked(MSG_HARNESS.format(target=raw))
         if any(ch in raw for ch in "*?[") and not glob.glob(raw, root_dir=self.cwd):
@@ -1707,6 +1775,8 @@ class BashAnalyzer:
         name, args = os.path.basename(words[0]), words[1:]
         handler = {
             "cd": self._cd,
+            "pushd": self._pushd,
+            "popd": self._pushd,
             "git": self._git,
             "gh": self._gh,
             "find": self._find,
@@ -1890,16 +1960,21 @@ class BashAnalyzer:
         )
 
     def _file_verbs(self, name: str, args: list[str]) -> None:
-        operands = [a for a in args if not a.startswith("-")]
+        operands = _operands(args)
         if name in INPLACE_VERBS and any(RE_INPLACE_FLAG.match(a) for a in args):
             for arg in _inplace_files(args):
                 self._check(arg, destructive=False)
         elif name in ANY_ARG_VERBS:
+            if name == "mv":  # `-t DIR` / `--target-directory=DIR`: a destination too
+                target = _copy_options(args)[2]
+                operands += [] if target is None else [target]
+            declared = self._declared_removals(name, args) if name in REMOVAL_FLAGS else set()
+            declared |= self._prunable_specs(name, args) if name in ("rm", "mv") else set()
             for arg in operands:
-                self._check(arg, destructive=name in DESTRUCTIVE_VERBS)
+                if arg not in declared:
+                    self._check(arg, destructive=name in DESTRUCTIVE_VERBS)
         elif name in DEST_ARG_VERBS:
-            for target in self._destinations(name, args):
-                self._check(target, destructive=False)
+            self._copy(name, args)
         elif INTERPRETERS.match(name):
             self._interpreter(name, args)
 
@@ -1995,22 +2070,99 @@ class BashAnalyzer:
         except OSError:
             return None
 
-    def _destinations(self, name: str, args: list[str]) -> list[str]:
-        """The destination of cp/install/ln/rsync, plus `dir/<source name>` for each
-        source when it is a directory (`-t`, a trailing `/` or an existing dir).
-        A copy whose names cannot be known (any rsync, a `src/.` contents copy) into a
-        dir that directly holds a harness entry is blocked outright (fail-closed)."""
+    def _copy(self, name: str, args: list[str]) -> None:
+        """cp/install/ln/rsync. A tree copy writes into the plan; only rsync's
+        --delete* removes there, and --remove-source-files removes its sources."""
+        deletes = name == "rsync" and any(a.startswith("--del") for a in args)
+        replaces = name != "rsync" and _replaces(name, args)  # the entry goes first
+        for target, tree in self._destinations(name, args):
+            self._check(target, destructive=tree or replaces, plan=deletes or replaces)
+        for side in _rsync_side_writes(args) if name == "rsync" else []:
+            self._check(side, destructive=True, plan=False)
+        if name == "rsync" and {"--remove-source-files", "--remove-sent-files"} & set(args):
+            for source in _destination(args, target_flag=False)[1]:
+                self._check(source, destructive=True)
+
+    def _destinations(self, name: str, args: list[str]) -> list[tuple[str, bool]]:
+        """(target, writes a tree) of cp/install/ln/rsync: the destination, plus
+        `dir/<source name>` for each source when it is a directory (`-t`, a trailing
+        `/` or an existing dir, unless `-T`). A copy whose names cannot be known (any
+        rsync, a `src/.` contents copy, `-T`) writes into the destination itself.
+        A recursive copy (issue #162) writes a tree, so its targets are checked as
+        destructive: a protected path, or an ancestor of one, is refused.
+        A copy whose names cannot be known into a dir that directly holds a harness
+        entry is blocked outright (fail-closed)."""
         dest, sources, is_dir = _destination(args, target_flag=name != "rsync")
         if not dest:
             return []
-        if is_dir or dest.endswith("/") or resolve(dest, self.cwd).is_dir():
+        tree = _copies_tree(name, args)
+        whole = name != "rsync" and _no_target_dir(args)
+        if not whole and (is_dir or dest.endswith("/") or resolve(dest, self.cwd).is_dir()):
             opaque = name == "rsync" or any(s == "." or s.endswith("/.") for s in sources)
+            opaque |= any(s in self._dynamic for s in sources)  # its name is not known
             if opaque and self._holds_harness(dest):
                 raise Blocked(MSG_HARNESS.format(target=dest))
             base = dest.rstrip("/") or "/"
             names = (os.path.basename(s.rstrip("/")) for s in sources)
-            return [dest, *(f"{base}/{n}" for n in names if n)]
-        return [dest]
+            return [(dest, tree and opaque), *((f"{base}/{n}", tree) for n in names if n)]
+        return [(dest, tree)]
+
+    def _declared_removals(self, verb: str, args: list[str]) -> set[str]:
+        """Issue #134: the operands of `rm` / `git rm` that are exactly a declared file
+        of the in-progress subtask with its plan approved, and of `rmdir` that are a
+        directory above one (rmdir removes only an empty one). Any other option, a
+        glob, an unresolved word, a link anywhere in the path or a path that is not
+        production code admits nothing for that operand: it is checked as before."""
+        operands = _removal_operands(verb, args)
+        files = _declared_files() if operands else None
+        if not operands or files is None:
+            return set()
+        return {raw for raw in operands if self._declared_removal(verb, raw, files)}
+
+    def _prunable_specs(self, verb: str, args: list[str]) -> set[str]:
+        """The operands of `rm` / `mv` / `git rm` that are an obsolete plan spec
+        (_prunable_spec), when the call carries only REMOVAL_FLAGS. A plain (non-plan)
+        operand of the same call is checked as usual."""
+        operands = _removal_operands(verb, args) or []
+        return {raw for raw in operands if self._prunable(verb, raw)}
+
+    def _sure_path(self, verb: str, raw: str) -> bool:
+        """`raw` names one path the guard knows for sure (issue #134 allowances): no
+        unresolved word, no glob or brace, no pathspec magic, no operand appended by
+        xargs / find -exec, and relative only from the project root with no `cd` on
+        the line (the shell may skip one: `false && cd x; rm y`)."""
+        if raw in self._dynamic or raw in self._expanded or self.frame.cwd_dynamic:
+            return False
+        if self._via_operands or ".." in Path(raw).parts:
+            return False
+        if any(c in raw for c in "*?[]{}\\") or (verb == "git rm" and raw.startswith(":")):
+            return False
+        relative = not os.path.isabs(os.path.expanduser(raw))
+        return not relative or (self.cwd == ROOT and not self._cwd_moved)
+
+    def _prunable(self, verb: str, raw: str) -> bool:
+        # The index and the plan are read before the line runs: the removal must be the
+        # whole line, so nothing on it changes them first.
+        if not self._sure_path(verb, raw) or not _alone(self.raw, verb):
+            return False
+        real = resolve(raw, self.cwd)
+        rel = project_rel(real)
+        if real != _lexical(raw, self.cwd) or rel is None:
+            return False
+        return _prunable_spec(rel, real)
+
+    def _declared_removal(self, verb: str, raw: str, files: list[str]) -> bool:
+        if not self._sure_path(verb, raw):
+            return False
+        real = resolve(raw, self.cwd)
+        rel = project_rel(real)
+        if real != _lexical(raw, self.cwd) or rel is None or classify(rel) != "src":
+            return False
+        if verb == "rmdir":
+            above = any(f.startswith(f"{rel}/") for f in files)
+            shape = real.is_dir() or not os.path.lexists(real)
+            return above and shape and rel not in _protected_roots()
+        return rel in files and (real.is_file() or not os.path.lexists(real))
 
     def _holds_harness(self, raw: str) -> bool:
         """`raw` (as spelled, or through a directory alias) is the directory that
@@ -2019,6 +2171,7 @@ class BashAnalyzer:
         return any(base.parent in spellings for base in _harness_bases())
 
     def _cd(self, args: list[str], depth: int) -> None:
+        self._cwd_moved = True  # the shell may skip it (`false && cd x`): see _sure_path
         target = args[0] if args else str(Path.home())
         if target in self._dynamic:
             self.frame.cwd_dynamic = True
@@ -2026,6 +2179,12 @@ class BashAnalyzer:
         if os.path.isabs(os.path.expanduser(target)):
             self.frame.cwd_dynamic = False
         self.cwd = resolve(target, self.cwd)
+
+    def _pushd(self, args: list[str], depth: int) -> None:
+        """pushd / popd: where the shell ends up depends on the directory stack, which
+        the guard does not track (relative targets after it count as unresolved)."""
+        self._cwd_moved = True
+        self.frame.cwd_dynamic = True
 
     def _dd(self, args: list[str], depth: int) -> None:
         for arg in args:
@@ -2040,8 +2199,9 @@ class BashAnalyzer:
             if arg.startswith(("-", "(", "!")):
                 break
             roots.append(arg)
+        removes = _find_removes(args)
         for root in roots or ["."]:
-            self._check(root, destructive=True)
+            self._check(root, destructive=True, plan=removes)
         i = 0
         while i < len(args):
             if args[i] in ("-exec", "-execdir", "-ok", "-okdir"):
@@ -2052,7 +2212,7 @@ class BashAnalyzer:
                 i = j
             i += 1
 
-    def _run_verb(self, words: list[str], depth: int) -> None:
+    def _run_verb(self, words: list[str], depth: int, placeholder: str = "{}") -> None:
         """I8: the command xargs / find -exec runs, for its commits and publications."""
         if not words:
             return
@@ -2067,13 +2227,29 @@ class BashAnalyzer:
             if i >= len(verb_args) or "{" in verb_args[i]:
                 self.found.commits = True  # fail closed: the subcommand comes from input
                 return
-            self._git(verb_args, depth)
+            self._via_operands = True  # xargs / find -exec add paths the guard cannot see
+            try:
+                self._git(verb_args, depth)
+            finally:
+                self._via_operands = False
         elif verb == "gh":
             self._gh(verb_args, depth)
         elif verb in SHELLS and (body := _shell_body(verb_args)) is not None:
             self._nested(verb_args[body], depth, everything=False)
         else:
             self._scripts(verb, words, None, depth)  # a project script it runs
+            if verb in ANY_ARG_VERBS | DEST_ARG_VERBS | INPLACE_VERBS:
+                # a path built around the placeholder stands for any name there
+                self._explicit_operands(verb, [a.replace(placeholder, "*") for a in verb_args])
+
+    def _explicit_operands(self, verb: str, args: list[str]) -> None:
+        """The operands written after the verb find -exec / xargs runs are its targets
+        too; no removal allowance applies (more operands come from input)."""
+        self._via_operands = True
+        try:
+            self._file_verbs(verb, args)
+        finally:
+            self._via_operands = False
 
     def _xargs(self, args: list[str], depth: int) -> None:
         i, replace = _xargs_options(args)
@@ -2081,7 +2257,7 @@ class BashAnalyzer:
         verb, verb_args = os.path.basename(words[0]), words[1:]
         body = _shell_body(verb_args) if verb in SHELLS else None
         if body is None:
-            self._run_verb(words, depth)  # git / gh / a project script (I8)
+            self._run_verb(words, depth, replace or "{}")  # git / gh / a project script (I8)
         if body is not None:  # C: the shell body runs with operands we cannot know
             text = verb_args[body]
             if replace:
@@ -2109,6 +2285,8 @@ class BashAnalyzer:
         if i >= len(args):
             return
         sub, rest = args[i], args[i + 1 :]
+        plain = i == 0 and not self._via_operands and not self._wrapped and self._plain_git_env()
+        icase = "--icase-pathspecs" in args[:i] or self._icase_env()
         for _ in range(8):  # an alias may name another alias
             if sub in _git_builtins():
                 break  # git ignores an alias that shadows a git command
@@ -2129,7 +2307,24 @@ class BashAnalyzer:
             if not alias_words:
                 return
             sub, rest = alias_words[0], alias_words[1:] + rest
-        self._git_sub(sub, rest)
+            plain = False
+        if icase and sub in GIT_PATH_SUBS:  # git matches the paths case-insensitively
+            raise Blocked(MSG_SHELL_OPAQUE.format(cmd=f"git {sub} with case-insensitive paths"))
+        self._git_sub(sub, rest, plain, inline.get(GIT_WHERE, ""))
+
+    def _icase_env(self) -> bool:
+        return (
+            "GIT_ICASE_PATHSPECS" in self.raw
+            or "GIT_ICASE_PATHSPECS" in self.frame.vars
+            or bool(os.environ.get("GIT_ICASE_PATHSPECS"))
+        )
+
+    def _plain_git_env(self) -> bool:
+        """No variable on this line or in the hook's environment changes the repository
+        git works on or how it matches a pathspec (issue #134)."""
+        if "GIT_" in self.raw or any(name.startswith("GIT_") for name in self.frame.vars):
+            return False
+        return not any(os.environ.get(name) for name in GIT_PATHSPEC_VARS)
 
     def _git_top(self, inline: dict[str, str | None]) -> Path | None:
         """The work tree top git would run a `!` alias from; None if not knowable."""
@@ -2301,18 +2496,57 @@ class BashAnalyzer:
             return False
         return True
 
-    def _git_sub(self, sub: str, rest: list[str]) -> None:
+    def _git_sub(
+        self, sub: str, rest: list[str], plain: bool = False, where: str | None = ""
+    ) -> None:
         if self._commit_op(sub, rest):
             return
         if sub in ("apply", "am"):
             raise Blocked(MSG_SHELL_OPAQUE.format(cmd=f"git {sub}"))
-        elif sub in ("checkout", "restore", "rm", "mv", "clean"):
-            paths = [a for a in rest if not a.startswith("-")]
-            if sub == "clean" and not paths:
-                paths = ["."]
-            for path in paths:
-                if sub != "checkout" or "--" in rest or (self.cwd / path).exists():
-                    self._check(path, destructive=True)
+        elif sub in GIT_PATH_SUBS:
+            cwd = self._git_cwd(sub, where)
+            saved = self.frame.cwd
+            self.frame.cwd = cwd
+            try:
+                self._git_paths(sub, rest, plain)
+            finally:
+                self.frame.cwd = saved
+
+    def _git_cwd(self, sub: str, where: str | None) -> Path:
+        """Where git resolves the paths of a path subcommand: `-C` dirs taken in turn.
+        --git-dir / --work-tree, or a location the guard cannot resolve, is refused."""
+        cwd = self.cwd
+        words = where.split("\0") if where else []
+        if where is None or any(w.split("=", 1)[0] in ("--git-dir", "--work-tree") for w in words):
+            raise Blocked(MSG_SHELL_OPAQUE.format(cmd=f"git {sub} in another work tree"))
+        for opt, value in zip(words[::2], words[1::2], strict=False):
+            if opt == "-C":
+                cwd = resolve(value, cwd)
+        return cwd
+
+    def _git_paths(self, sub: str, rest: list[str], plain: bool) -> None:
+        """git checkout/restore/rm/mv/clean: each path operand is a destructive target.
+        Paths git reads from a file, or that xargs / find -exec append, are unknown."""
+        if any(_long_is(a.split("=", 1)[0], "--pathspec-from-file", 6) for a in rest):
+            raise Blocked(MSG_SHELL_OPAQUE.format(cmd=f"git {sub} --pathspec-from-file"))
+        if self._via_operands and (self.found.mentions_protected or _mentions_protected(self.raw)):
+            raise Blocked(MSG_SHELL_OPAQUE.format(cmd=f"git {sub} with appended paths"))
+        paths = _operands(rest)
+        if any(p.startswith(":") for p in paths):  # pathspec magic: `:/`, `:(glob)…`
+            raise Blocked(MSG_SHELL_OPAQUE.format(cmd=f"git {sub} with a magic pathspec"))
+        if sub == "clean" and not paths:
+            paths = ["."]
+        declared = set()
+        if sub == "rm" and plain:
+            declared = self._declared_removals("git rm", rest) | self._prunable_specs(
+                "git rm", rest
+            )
+        for path in paths:
+            if path in declared:
+                continue
+            pattern = any(c in path for c in "*?[")
+            if sub != "checkout" or "--" in rest or pattern or (self.cwd / path).exists():
+                self._check(path, destructive=True)
 
     def _script_file(
         self, raw: str, depth: int, direct: bool = False, sourced: bool = False
@@ -2353,15 +2587,413 @@ class BashAnalyzer:
 def _destination(args: list[str], target_flag: bool = True) -> tuple[str, list[str], bool]:
     """(destination, source operands, destination given as a target directory).
     `target_flag`: `-t`/`--target-directory` name the destination (cp, install, ln;
-    not rsync, where `-t` preserves times)."""
-    for i, arg in enumerate(args if target_flag else []):
-        if arg in ("-t", "--target-directory") and i + 1 < len(args):
-            rest = args[:i] + args[i + 2 :]
-            return args[i + 1], [a for a in rest if not a.startswith("-")], True
-        if arg.startswith("--target-directory="):
-            return arg.split("=", 1)[1], [a for a in args if not a.startswith("-")], True
-    operands = [a for a in args if not a.startswith("-")]
+    not rsync, where `-t` preserves times), and option values are taken apart."""
+    if target_flag:
+        _, _, target, operands = _copy_options(args)
+        if target is not None:
+            return target, operands, True
+        return (operands[-1], operands[:-1], False) if operands else ("", [], False)
+    operands = _rsync_operands(args)
     return (operands[-1], operands[:-1], False) if operands else ("", [], False)
+
+
+# rsync options whose value may be the next word (short ones also glued).
+RSYNC_SHORT_VALUES = frozenset("BefMT@")
+RSYNC_LONG_VALUES = (
+    "--exclude", "--include", "--exclude-from", "--include-from", "--files-from",
+    "--filter", "--rsh", "--rsync-path", "--block-size", "--temp-dir", "--compare-dest",
+    "--copy-dest", "--link-dest", "--backup-dir", "--suffix", "--chmod", "--chown",
+    "--usermap", "--groupmap", "--max-size", "--min-size", "--partial-dir", "--log-file",
+    "--log-file-format", "--out-format", "--password-file", "--bwlimit", "--timeout",
+    "--contimeout", "--port", "--sockopts", "--address", "--iconv", "--checksum-choice",
+    "--compress-choice", "--compress-level", "--skip-compress", "--max-delete",
+    "--modify-window", "--protocol", "--outbuf", "--remote-option", "--write-batch",
+    "--only-write-batch", "--read-batch", "--info", "--debug", "--stop-after", "--stop-at",
+    "--max-alloc", "--early-input", "--checksum-seed", "--copy-as",
+)  # fmt: skip
+
+
+RSYNC_SIDE_WRITES = (
+    "--backup-dir", "--partial-dir", "--temp-dir", "--log-file", "--write-batch",
+    "--only-write-batch",
+)  # fmt: skip
+
+
+def _rsync_side_writes(args: list[str]) -> list[str]:
+    """Paths rsync writes besides its destination (backups, partial and temporary
+    files, logs, batches): the value of those options and of -T."""
+    found: list[str] = []
+    for i, arg in enumerate(args):
+        name, eq, value = arg.partition("=")
+        if name in RSYNC_SIDE_WRITES or name == "-T":
+            value = value if eq else (args[i + 1] if i + 1 < len(args) else "")
+        elif arg.startswith("-T") and not arg.startswith("--"):
+            value = arg[2:]
+        else:
+            continue
+        found += [value] if value else []
+    return found
+
+
+def _rsync_operands(args: list[str]) -> list[str]:
+    """rsync's operands, option values (glued or the next word) taken apart."""
+    operands: list[str] = []
+    i, ended = 0, False
+    while i < len(args):
+        arg = args[i]
+        if ended or arg == "-" or not arg.startswith("-"):
+            operands.append(arg)
+        elif arg == "--":
+            ended = True
+        elif arg.startswith("--"):
+            i += "=" not in arg and arg in RSYNC_LONG_VALUES
+        else:
+            letters = arg[1:]
+            cut = next((j for j, c in enumerate(letters) if c in RSYNC_SHORT_VALUES), None)
+            i += cut is not None and cut == len(letters) - 1
+        i += 1
+    return operands
+
+
+def _replaces(name: str, args: list[str]) -> bool:
+    """The existing destination entry is removed or renamed first: `ln -f`, a backup
+    (`-b` / `--backup`, cp / install / ln), `cp --remove-destination`."""
+    letters, longs, _, _ = _copy_options(args)
+    if "b" in letters or any(_long_is(n, "--backup", 4) for n in longs):
+        return True
+    if name == "ln":
+        return "f" in letters or any(_long_is(n, "--force", 4) for n in longs)
+    return name == "cp" and any(_long_is(n, "--remove-destination", 4) for n in longs)
+
+
+def _alone(raw: str, verb: str) -> bool:
+    """`raw` is one plain call of `verb` (rm, mv, git): nothing else runs on the line."""
+    if any(t in raw for t in ("$(", "`", "<(", ">(")):
+        return False
+    commands, unsure = _shell.split_checked(raw)
+    if unsure or len(commands) != 1 or not commands[0].words:
+        return False
+    first = commands[0].words[0].raw
+    return first == verb.split()[0]
+
+
+def _brace_alternatives(raw: str) -> list[str]:
+    """The words Bash brace expansion makes of `raw` (`a{b,c}` -> ab ac); a range
+    (`{1..3}`) stands for any text there (a glob). Quoting is not known here: a
+    literal brace is expanded too (fail closed)."""
+    match = re.search(r"\{([^{}]*)\}", raw)
+    if match is None:
+        return [raw]
+    body, head, tail = match.group(1), raw[: match.start()], raw[match.end() :]
+    if "," in body:
+        options = body.split(",")
+    elif ".." in body:
+        options = ["*"]
+    else:  # `{x}`: no expansion; keep looking after it
+        return [head + "{" + body + "}" + t for t in _brace_alternatives(tail)]
+    return [w for option in options for w in _brace_alternatives(head + option + tail)]
+
+
+def _operands(args: list[str]) -> list[str]:
+    """The words that are not options: every word after `--` counts."""
+    if "--" not in args:
+        return [a for a in args if not a.startswith("-")]
+    end = args.index("--")
+    return [a for a in args[:end] if not a.startswith("-")] + args[end + 1 :]
+
+
+def _entry(raw: str, cwd: Path) -> Path:
+    """The directory entry `raw` names: its parent resolved, its last name kept."""
+    lex = _lexical(raw, cwd)
+    return Path(os.path.realpath(lex.parent)) / lex.name
+
+
+# Words find -exec / -ok may run on the plan without removing from it (anything else
+# counts as a removal there: fail closed).
+READ_ONLY_VERBS = frozenset(
+    {"cat", "grep", "egrep", "fgrep", "rg", "head", "tail", "wc", "ls", "stat", "file",
+     "sha256sum", "md5sum", "echo", "printf", "test", "[", "basename", "dirname",
+     "realpath", "readlink", "du", "diff", "cmp", "true"}
+)  # fmt: skip
+
+
+def _find_removes(args: list[str]) -> bool:
+    """find may remove files under its roots: -delete, or a command that is not a
+    known reader (git counts as a reader unless its subcommand takes paths)."""
+    if "-delete" in args:
+        return True
+    i = 0
+    while i < len(args):
+        if args[i] in ("-exec", "-execdir", "-ok", "-okdir"):
+            words = strip_wrappers(args[i + 1 : i + 2] + [a for a in args[i + 2 :]])
+            verb = os.path.basename(words[0]) if words else ""
+            sub = next((w for w in words[1:] if not w.startswith("-")), "")
+            if verb not in READ_ONLY_VERBS and not (verb == "git" and sub not in GIT_PATH_SUBS):
+                return True
+        i += 1
+    return False
+
+
+# cp / install / ln short options that take a value (the rest of the word, or the next).
+SHORT_VALUES = frozenset("tSmog")
+LONG_VALUES = ("--suffix", "--sparse", "--mode", "--owner", "--group", "--strip-program")
+
+
+def _long_is(name: str, full: str, minimum: int) -> bool:
+    """`name` is `full` or an abbreviation GNU getopt accepts (at least `minimum` chars)."""
+    return len(name) >= minimum and full.startswith(name)
+
+
+def _copy_options(args: list[str]) -> tuple[set[str], set[str], str | None, list[str]]:
+    """(short letters, long option names, -t / --target-directory value, operands) of
+    cp / install / ln, with option values (glued or the next word) taken apart."""
+    letters: set[str] = set()
+    longs: set[str] = set()
+    target: str | None = None
+    operands: list[str] = []
+    i, ended = 0, False
+    while i < len(args):
+        arg = args[i]
+        if ended or arg == "-" or not arg.startswith("-"):
+            operands.append(arg)
+            i += 1
+            continue
+        ended = arg == "--"
+        step, value = _copy_option(arg, args[i + 1 : i + 2], letters, longs)
+        target = value if value is not None else target
+        i += step
+    return letters, longs, target, operands
+
+
+def _copy_option(
+    arg: str, following: list[str], letters: set[str], longs: set[str]
+) -> tuple[int, str | None]:
+    """One option word of cp / install / ln: (words it takes, its -t value or None)."""
+    if arg == "--":
+        return 1, None
+    if arg.startswith("--"):
+        name, eq, value = arg.partition("=")
+        longs.add(name)
+        target = _long_is(name, "--target-directory", 4)
+        takes = target or any(_long_is(name, full, 5) for full in LONG_VALUES)
+        step = 1
+        if takes and not eq and following:
+            step, value = 2, following[0]
+        return step, value if target else None
+    for j, letter in enumerate(arg[1:], start=2):
+        letters.add(letter)
+        if letter in SHORT_VALUES:
+            value, step = arg[j:], 1
+            if not value and following:
+                step, value = 2, following[0]
+            return step, value if letter == "t" else None
+    return 1, None
+
+
+def _copies_tree(name: str, args: list[str]) -> bool:
+    """The copy may write a directory tree: any rsync, a recursive cp."""
+    if name == "rsync":
+        return True
+    if name != "cp":
+        return False
+    letters, longs, _, _ = _copy_options(args)
+    tree = ("--recursive", "--archive")
+    return bool(letters & set("rRa")) or any(_long_is(n, f, 3) for n in longs for f in tree)
+
+
+def _no_target_dir(args: list[str]) -> bool:
+    """`-T` / `--no-target-directory`: the destination is the copy itself."""
+    letters, longs, _, _ = _copy_options(args)
+    return "T" in letters or any(_long_is(n, "--no-target-directory", 6) for n in longs)
+
+
+def _removal_operands(verb: str, args: list[str]) -> list[str] | None:
+    """Operands of a removal that carries only REMOVAL_FLAGS, else None (issue #134)."""
+    flags, letters = REMOVAL_FLAGS[verb]
+    operands: list[str] = []
+    ended = False
+    for arg in args:
+        if ended or arg == "-" or not arg.startswith("-"):
+            operands.append(arg)
+        elif arg == "--":
+            ended = True
+        elif arg not in flags and (arg.startswith("--") or not set(arg[1:]) <= set(letters)):
+            return None
+    return operands
+
+
+def _prunable_spec(rel: str, real: Path) -> bool:
+    """An obsolete plan spec (decision 2026-12-12): a subtask spec file (or a name not
+    on disk) that is in neither HEAD nor the index, in no seal manifest under
+    progress/, and named by neither feature_list.json nor a plan file that is not a
+    spec. Any doubt reading git or those files keeps it (fail closed)."""
+    if not _spec_name(rel) or (os.path.lexists(real) and not real.is_file()):
+        return False
+    return not (_versioned(rel) or _in_a_seal(rel) or _plan_names(rel))
+
+
+def _spec_name(rel: str) -> bool:
+    """`rel` is where sync_plan.py reads a subtask spec: a phase or issue folder, and a
+    spec file name whose id belongs to that folder."""
+    parts = rel.split("/")
+    if parts[:2] != ["docs", "plan"]:
+        return False
+    if len(parts) == 4 and sync_plan.RE_PHASE_DIR.match(parts[2]):
+        spec = sync_plan.RE_SPEC_FILE.match(parts[3])
+        return spec is not None and int(parts[2][6:8]) == int(spec.group(1).split(".")[0])
+    if len(parts) == 5 and parts[2] == "issues" and sync_plan.RE_ISSUE_DIR.match(parts[3]):
+        spec = sync_plan.RE_ISSUE_SPEC_FILE.match(parts[4])
+        return spec is not None and parts[3].startswith(f"{spec.group(1)}-")
+    return False
+
+
+def _versioned(rel: str) -> bool:
+    """In the index or in HEAD; a git failure (no HEAD yet included) counts as yes."""
+    env = {**os.environ, "GIT_LITERAL_PATHSPECS": "1"}
+    for args in (
+        ["ls-files", "-z", "--", rel],
+        ["ls-tree", "-z", "--name-only", "HEAD", "--", rel],
+    ):
+        res = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, check=False, env=env)
+        if res.returncode != 0 or res.stdout:
+            return True
+    return False
+
+
+def _text_or_none(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8", errors="surrogateescape")
+    except OSError:
+        return None
+
+
+def _names(path: Path, spellings: tuple[str, ...], index: bool = False) -> bool:
+    """`path` exists in any form and names one of `spellings`, or cannot be read.
+    `index`: PLAN.md, whose generated index does not count."""
+    if not os.path.lexists(path):
+        return False
+    text = _text_or_none(path)
+    if text is None:
+        return True
+    return _text_names(_without_index(text) if index else text, spellings)
+
+
+def _in_a_seal(rel: str) -> bool:
+    return any(_names(m, (rel,)) for m in (ROOT / "progress").glob("*.sha256"))
+
+
+def _plan_names(rel: str) -> bool:
+    """The plan names `rel` (decision 2026-12-12, option 1): the versioned plan
+    (feature_list.json and PLAN.md in HEAD), or any file under docs/plan/ that is not
+    derived (another spec, a phase file, an issue header, PLAN.md without its
+    generated index). The working feature_list.json and the index do not count: `make
+    plan` derives them from every spec on disk. A name counts as a project path,
+    from docs/plan/, by its file name, JSON-escaped or URL-encoded."""
+    short = rel.removeprefix(f"{PLAN_DIR}/")
+    name = short.rsplit("/", 1)[-1]
+    spellings = (rel, short, name, json.dumps(rel)[1:-1], json.dumps(short)[1:-1])
+    for head in ("feature_list.json", f"{PLAN_DIR}/PLAN.md"):
+        text = _head_text(head)
+        if text is None or _text_names(text, spellings):
+            return True
+    plan_md = ROOT / PLAN_DIR / "PLAN.md"
+    others = (f for f in (ROOT / PLAN_DIR).rglob("*") if f != ROOT / rel and not f.is_dir())
+    return any(_names(f, spellings, index=f == plan_md) for f in others)
+
+
+def _text_names(text: str, spellings: tuple[str, ...]) -> bool:
+    """`text` names one of `spellings`: as written, URL-decoded or JSON-decoded (a JSON
+    text that does not parse is only read as written)."""
+    decoded = (urllib.parse.unquote(text), _json_strings(text) or "")
+    return any(s in t for s in spellings for t in (text, *decoded))
+
+
+def _json_strings(text: str) -> str | None:
+    """Every string of the JSON `text`, one per line; None when it is not JSON."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    return "\n".join(_strings(data))
+
+
+def _strings(data: object) -> Iterator[str]:
+    if isinstance(data, str):
+        yield data
+    elif isinstance(data, dict):
+        for key, value in data.items():
+            yield str(key)
+            yield from _strings(value)
+    elif isinstance(data, list):
+        for item in data:
+            yield from _strings(item)
+
+
+def _head_text(rel: str) -> str | None:
+    """`rel` as HEAD has it ('' when HEAD has no such file); None when git cannot say."""
+    listed = _git_out("ls-tree", "--name-only", "HEAD", "--", rel)
+    if listed is None:
+        return None
+    if not listed.strip():
+        return ""
+    return _git_out("show", f"HEAD:./{rel}")
+
+
+def _without_index(text: str) -> str:
+    """PLAN.md without the index sync_plan.py generates between its markers."""
+    start, end = text.find(sync_plan.INDEX_START), text.find(sync_plan.INDEX_END)
+    if start < 0 or end < start:
+        return text
+    return text[:start] + text[end + len(sync_plan.INDEX_END) :]
+
+
+def _declared_files() -> list[str] | None:
+    """The `files:` of the in-progress subtask while its plan is approved, else None."""
+    leaf = _current_leaf()
+    if not leaf:
+        return None
+    if _harness.read_verdict(ROOT / f"progress/plan_review_{leaf}.md") != "PLAN_APPROVED":
+        return None
+    return _harness.leaf_files(leaf) or None
+
+
+def _dynamic_names_state_dir(raw: str, cwd_unknown: bool, plan: bool = True) -> bool:
+    """Issue #162: the literal tail of an unresolved spelling (`$D/progress`,
+    `${X}/review_history/`, `progress` after a `cd $D`) may name a protected root or
+    state directory, or an ancestor of one. `..` in the tail is not followed (True)."""
+    text = re.sub(r"['\"]", "", raw)
+    parts = RE_DYNAMIC_PART.split(text)
+    tail = parts[-1].lstrip(")}`") if len(parts) > 1 else text
+    glued = len(parts) > 1 and not tail.startswith("/")  # `$Xprogress`: a partial name
+    names = [n for n in tail.split("/") if n and n != "."]
+    if not names or (not cwd_unknown and len(parts) == 1):
+        return False
+    if ".." in names:
+        return True
+    plans = (PLAN_DIR,) if plan else ()
+    for template in (*_protected_roots(), *STATE_DIRS, *plans):
+        full = (*ROOT.parts, *template.split("/"))
+        for end in range(len(ROOT.parts) + 1, len(full) + 1):
+            if _tail_meets(names, full[:end], glued):
+                return True
+    # inside a directory every entry of which is protected (not progress/ itself)
+    insides = [t for t in (*_protected_roots(), *STATE_DIRS, *plans) if t != "progress"]
+    for cut in range(1, len(names)):
+        head = names[:cut]
+        if any(_tail_meets(head, (*ROOT.parts, *t.split("/")), glued) for t in insides):
+            return True
+    return False
+
+
+def _tail_meets(names: list[str], path: tuple[str, ...], glued: bool) -> bool:
+    """`names` can be the last components of `path` (fnmatch patterns allowed in
+    `path`); a glued first name only needs to end the component."""
+    if len(names) > len(path):
+        return False
+    for i, (name, comp) in enumerate(zip(names, path[len(path) - len(names) :], strict=True)):
+        if not _glob_meet(f"*{name}" if i == 0 and glued else name, comp):
+            return False
+    return True
 
 
 def _harness_script(path: Path) -> bool:

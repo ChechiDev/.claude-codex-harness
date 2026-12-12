@@ -55,6 +55,30 @@ closes (single commit). The `implementer` (Claude subagent) writes the code.
   subtask may have an empty `files:` only if its spec declares
   `Test-only verification (no production behaviour change)` and it changes no
   production file.
+- ✅ **Declared deletions** (issue #134): a production file the subtask must delete
+  is declared in its `files:` like any other. While the subtask is `in_progress`
+  with `PLAN_APPROVED`, the implementer removes it with `rm <path>` or `git rm
+  <path>`, run from the project root with no `cd` on the same command line: its
+  exact path written out (no variable, glob, brace or `..`, no link anywhere in
+  it), with no option but `-f`/`-v` (`rm`) or `-f`/`-q` (`git rm`, called
+  directly: no `env`/`-C` wrapper); a directory left empty goes with `rmdir <dir>`
+  (only a directory above a declared file, never a source root, no `-p`). Anything else (`-r`, a directory, an undeclared file, `unlink`,
+  `find -delete`, `xargs`) stays blocked. The close commits the deletions.
+- ✅ **Obsolete plan specs** (after a re-plan renumbers specs): you remove a spec
+  with `rm <spec>`, `mv <spec> …` or `git rm <spec>` (same option and path rules,
+  and as the whole command line: no `;`, `&&`, pipe or substitution) only if it is
+  a subtask spec in its own
+  folder (`docs/plan/phase-NN-*/N.M.K-*.md` or `docs/plan/issues/ISS-n-*/ISS-n.k-*.md`)
+  that is in neither HEAD nor the index, is listed in no seal under `progress/`,
+  and is named neither by the versioned plan (`feature_list.json` and `PLAN.md` in
+  HEAD) nor by any other file under `docs/plan/` (other specs, phase files, issue
+  headers, `PLAN.md` outside its generated index). The working `feature_list.json`
+  and the generated index do not count: `make plan` derives them from every spec
+  on disk; run it again after the removal. Every other removal or move on
+  `docs/plan/` or an ancestor (directories, `rm -r`, `find -delete`, `rsync
+  --delete`, `git clean`, `git checkout`/`restore` of a plan path, `ln -f` over a
+  plan file) is blocked: a versioned or sealed spec changes only through its gate.
+  Writing specs is unchanged (claude-planner).
 - ✅ **Plan lint**: `make check` checks every open spec, and the task, issue and
   whole-phase gates their own (`depends:` cycles; a file shared within a task or issue with no
   `depends:` order; a criterion not written `- ACn | <criterion> | <test file>`; a
