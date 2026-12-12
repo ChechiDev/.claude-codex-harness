@@ -7,19 +7,21 @@ reads the Project to change the plan, and no model runs: 0 tokens.
 Opt-in: `[project]` in harness.toml (owner, number, timeout; gh is `[pr] gh`).
 Without it the sync says so and exits 0.
 
-Items are the plan's phases and tasks (subtasks are a checklist in their task's body
-and the `Subtasks` field, "3/5"). Fields (created when missing, never removed; views
-are the human's, set by hand in the web):
+Items are the plan's phases, tasks and subtasks, one draft each (a task also keeps
+its subtasks as a checklist in its body and the `Subtasks` field, "3/5"); issues of
+the issues lane are not mirrored. Fields (created when missing, never removed; views
+are the human's, set by hand in the web; on a subtask, Subtasks, Started and Changelog
+stay empty, and PR is its task's):
 
   Status    Planned | In progress | In review | Done | Closed | Superseded
-  Level     Phase | Task          Phase     the phase id      Subtasks  done/total
+  Level     Phase | Task | Subtask   Phase  the phase id   Subtasks  done/total
   Gate      the last gate round   PR        #n of the task    Rounds    review rounds
   Started   first commit (git)    Finished  merge or close (git)
   Plan ID   the plan id           Area      [[areas]] + General (only with [[areas]])
   Release   the phase's release (only with an approved, sealed docs/releases.md)
   Changelog yes | no: the task's changelog fragment exists (only once activated)
 
-Assignees (GitHub's own field, tasks' drafts only): the author of the task's PR; with
+Assignees (GitHub's own field, drafts of tasks and subtasks): the author of the task's PR; with
 no PR yet and the task In progress or In review on the run's own branch, the login
 gh runs as. Set only on a
 draft with no assignee (never changed nor cleared: by hand or an earlier run, it
@@ -32,6 +34,14 @@ adopted by title or renamed by its `<release> — ` prefix, else created; closed
 every phase of the release is Closed (never reopened nor deleted); given to the PR of
 each task that has none. A row off the table's grammar only warns.
 
+Order: each phase, its tasks, under each task its subtasks, as the plan lists them:
+the fewest moves (the longest run in order stays; GraphQL updateProjectV2ItemPosition),
+no write when in order, and only by a run whose plan is the base's (status aside) or
+one person's outside git: a re-plan on a branch waits for its merge (no ping-pong).
+A Level field from before subtasks (Phase | Task): phases and tasks synced, no subtask
+row, a WARN with the steps to add the option in the web (never rewritten here).
+
+Status of a subtask: Planned · In progress · Done (complete) · Closed (its task is).
 Status of a task: Planned (nothing started) · In progress (started, not all done) ·
 In review (all done; task-close gate pending or its PR open) · Done (closed, not
 merged) · Closed (closed and merged, or no branch left to merge). A phase: the same
@@ -46,12 +56,15 @@ with its close record (task_close, unchanged here) in the base's history. Any ot
 card
 it creates when missing and fills where a field is empty, never more: another
 person's work never moves back. A task worked on a branch with another name (not its
-[git] branch) is not the run's own: its card waits for the merge. A phase's card is
+[git] branch) is not the run's own: its card waits for the merge. A subtask's card
+follows its task's (same branch, same licence). A phase's card is
 rewritten only by a run that sees it further along (status, then done subtasks;
 Closed too): it never goes back. Not in a git repository (one person): every unit is the run's.
 
 Identity comes from the Project itself, never from a map: the body's marker (`<!--
-project-sync: Task 1.2 branch=feat/1.2-x -->`), else the Level and Plan ID fields. A
+project-sync: Task 1.2 branch=feat/1.2-x -->`; a subtask's also names its task's card,
+`parent=<item id>`, and it pairs only under that card), else the Level and Plan ID
+fields. A
 unit pairs by its PR, then by its title at the same level, then by its branch, then
 (a card whose title the Project does not show) by its Plan ID; key by key over the
 whole plan, closest first (a live card, then the same plan id); a card whose title
@@ -143,7 +156,8 @@ PLANNED, IN_PROGRESS, IN_REVIEW, DONE, CLOSED, SUPERSEDED = (
     "Superseded",
 )
 STATUSES = (PLANNED, IN_PROGRESS, IN_REVIEW, DONE, CLOSED, SUPERSEDED)
-PHASE, TASK = "Phase", "Task"
+PHASE, TASK, SUBTASK = "Phase", "Task", "Subtask"
+LEVELS = (PHASE, TASK, SUBTASK)
 RELEASE, CHANGELOG, YES, NO = "Release", "Changelog", "yes", "no"
 RE_SLUG = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
 RE_HOST = re.compile(r"^[A-Za-z0-9.-]{1,253}(:\d{1,5})?$")
@@ -194,7 +208,7 @@ query($owner: String!, $number: Int!, $cursor: String) {
             ... on ProjectV2SingleSelectField { options { id name } }
           }
         }
-        items(first: 100, after: $cursor) {
+        items(first: 100, after: $cursor, orderBy: {field: POSITION, direction: ASC}) {
           pageInfo { hasNextPage endCursor }
           nodes {
             id
@@ -247,11 +261,20 @@ mutation($draft: ID!, $assignee: ID!) {
   }
 }
 """
+NO_CARD = "-"  # a subtask whose task has no card yet: it takes no task's card
+NEW = "new:"  # a dry run's draft in the order (never an item id: ids have no colon)
+MOVE_MUTATION = """
+mutation($project: ID!, $item: ID!, $after: ID) {
+  updateProjectV2ItemPosition(input: {projectId: $project, itemId: $item, afterId: $after}) {
+    clientMutationId
+  }
+}
+"""
 ASSIGNABLE = (IN_PROGRESS, IN_REVIEW)  # a task under way: with no PR, the runner's
 RE_PLAIN_BRANCH = re.compile(r"^[A-Za-z0-9._/+-]{1,200}$")
 RE_MARKER = re.compile(
-    r"<!-- project-sync: (Phase|Task) ([A-Za-z0-9._-]{1,40})"
-    r"(?: branch=([A-Za-z0-9._/+-]{1,200}))? -->"
+    r"<!-- project-sync: (Phase|Task|Subtask) ([A-Za-z0-9._-]{1,40})"
+    r"(?: branch=([A-Za-z0-9._/+-]{1,200}))?(?: parent=([A-Za-z0-9_-]{1,100}))? -->"
 )
 RE_SUBTASKS = re.compile(r"^(\d{1,6})/\d{1,6}$", re.ASCII)
 RE_PR_VALUE = re.compile(r"^#(\d{1,9})$", re.ASCII)
@@ -318,6 +341,8 @@ class Unit:
     assignee: str | None = None  # the login its draft gets when it has none (tasks)
     own: bool = True  # this run may rewrite it (its branch's task; everything when solo)
     merged: bool = False  # a task Closed with a positive proof of its merge (any run's)
+    parent: str = ""  # a subtask's task (its plan id): its card anchors the subtask's pairing
+    parent_card: str = ""  # pairing only: that task's card (NO_CARD: a task with none yet)
 
 
 def field_specs(
@@ -325,7 +350,7 @@ def field_specs(
 ) -> list[FieldSpec]:
     specs = [
         FieldSpec("Status", SINGLE_SELECT, STATUSES),
-        FieldSpec("Level", SINGLE_SELECT, (PHASE, TASK)),
+        FieldSpec("Level", SINGLE_SELECT, LEVELS),
         FieldSpec("Phase", TEXT),
         FieldSpec("Subtasks", TEXT),
         FieldSpec("Gate", TEXT),
@@ -405,6 +430,8 @@ class GitFacts:
             self._lines("for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes")
         )
         self.base = self._base()
+        self.base_sha = ""  # base_plan(): the commit of the base its plan was read from
+        self.head_log: list[tuple[str, str]] | None = None  # own_close_dates(), read once
         self.merges = self._merges()
         self.repository = self._run("rev-parse", "--is-inside-work-tree") is not None
         head = (self._run("symbolic-ref", "-q", "--short", "HEAD") or "").strip()
@@ -474,6 +501,14 @@ class GitFacts:
         tag = f"[{sid}]"
         return sorted(d for d, s in self.log if tag in s)
 
+    def own_close_dates(self, sid: str) -> list[str]:
+        """The close commits of <sid> in this checkout's history (HEAD), else on any
+        branch: a stale branch's close of an old unit with a reused id never wins."""
+        if self.head_log is None:
+            self.head_log = self._rows("log", "HEAD", "--format=%cs%x00%s")
+        tag = f"[{sid}]"
+        return sorted(d for d, s in self.head_log if tag in s) or self.close_dates(sid)
+
     def merge(self, branch: str) -> tuple[str, int | None] | None:
         """(date, PR number) of the merge of `branch` into the base, from the subject of
         its merge commit (GitHub's or git's own)."""
@@ -500,13 +535,19 @@ class GitFacts:
             return None
         return _harness.branch_merged(ref, self.base)
 
-    def base_plan(self) -> set[tuple[str, str, str]] | None:
-        """(level, plan id, title) of every unit in the base's feature_list.json; None
-        when git cannot tell (no base, no such file there, not readable)."""
+    def base_plan(self) -> tuple[set[PlanRow], list[PlanRow] | None] | None:
+        """(level, plan id, title) of every unit in the base's feature_list.json, and
+        its units in the mirror's order (None: not readable as a plan); None when git
+        cannot tell (no base, no such file there, not readable)."""
         if self.base is None:
             return None
-        text = self._run("show", f"{self.base}:./{_harness.FEATURES_FILE.as_posix()}")
-        return plan_units(text) if text is not None else None
+        sha = (self._run("rev-parse", "--verify", "-q", f"{self.base}^{{commit}}") or "").strip()
+        if not sha:
+            return None
+        self.base_sha = sha  # the very commit the order was read from (base_current)
+        text = self._run("show", f"{sha}:./{_harness.FEATURES_FILE.as_posix()}")
+        units = plan_units(text) if text is not None else None
+        return (units, plan_rows(text)) if units is not None and text is not None else None
 
     def in_base(self, path: Path) -> bool:
         """The last commit of <path> in this checkout is in the base's history: the
@@ -519,6 +560,18 @@ class GitFacts:
         if self._run("diff", "--quiet", self.base, "--", str(path)) is None:
             return False  # the base holds another version of it now (replaced or removed)
         return self._run("merge-base", "--is-ancestor", last, self.base) is not None
+
+    def base_current(self) -> bool:
+        """The base read here is origin's tip right now (`git ls-remote`): a clone that
+        has not fetched a merge never imposes an older plan's order. True without an
+        origin (one clone: its base is the only one); False when origin does not answer."""
+        if self.base is None:
+            return False
+        if self._run("remote", "get-url", "origin") is None:
+            return True
+        name = self.base.removeprefix("origin/")
+        remote = (self._run("ls-remote", "--heads", "origin", f"refs/heads/{name}") or "").split()
+        return bool(remote) and bool(self.base_sha) and remote[0] == self.base_sha
 
     def pushed(self, branch: str) -> bool:
         """<branch> exists on origin now (no fetch needed: someone pushed it). True when
@@ -612,7 +665,7 @@ class PlanReader:
         for phase in self.data.get("phases", []):
             pid = str(phase["id"])
             tasks = [t for t in self.data.get("features", []) if str(t["phase"]) == pid]
-            task_units = [self._task(t, pid) for t in tasks]
+            task_units = [unit for t in tasks for unit in self._task(t, pid)]
             out.append(self._phase(phase, pid, tasks))
             out += task_units
         return out
@@ -633,7 +686,8 @@ class PlanReader:
             found = PullRequest(merge[1], "MERGED")
         return (self.prs is not None or found is not None), found
 
-    def _task(self, task: dict[str, Any], pid: str) -> Unit:
+    def _task(self, task: dict[str, Any], pid: str) -> list[Unit]:
+        """The task's unit, then one per subtask (in the plan's order)."""
         tid = str(task["id"])
         subs = [_leaf(s, pid) for s in task.get("subtasks") or []]
         branch = self._branch(tid)
@@ -662,7 +716,7 @@ class PlanReader:
         title = one_line(str(task.get("title", "")))
         lines = [_check(_harness.complete(s), s["id"], s["name"]) for s in subs]
         body = _body(f"Task {tid} of phase {pid}.", lines, TASK, tid, branch)
-        return Unit(
+        unit = Unit(
             TASK,
             tid,
             title,
@@ -674,6 +728,58 @@ class PlanReader:
             self._assignee(facts.status, pr, own),
             own,
             facts.merged,
+        )
+        raw = task.get("subtasks") or []
+        return [unit, *(self._subtask(r, unit, facts, pr, known) for r in raw)]
+
+    def _subtask(
+        self,
+        raw: dict[str, Any],
+        task: Unit,
+        facts: TaskFacts,
+        pr: PullRequest | None,
+        known: bool,
+    ) -> Unit:
+        """A subtask's row: its task's branch, PR, owner and licence; the fields that
+        mean nothing on a subtask (Subtasks, Started, Changelog) stay empty."""
+        pid = str(task.values["Phase"])
+        sub = _leaf(raw, pid)
+        sid = str(sub["id"])
+        status = _subtask_status(sub, facts)
+        closes = self.git.own_close_dates(sid) if _harness.complete(sub) else []
+        values: dict[str, Value] = {
+            "Status": status,
+            "Level": SUBTASK,
+            "Phase": pid,
+            "Subtasks": None,
+            **_gate_values(history_rounds([sid])),
+            "Started": None,
+            "Finished": closes[-1] if closes else None,  # the latest: an id can be reused
+            "Plan ID": sid,
+        }
+        if known:
+            values["PR"] = task.values.get("PR")
+        if status is None:
+            del values["Status"]
+        if self.cfg.areas:
+            files = [str(f) for f in raw.get("files") or []]
+            values["Area"] = plan_status.task_area(files, self.cfg.areas) or _config.GENERAL
+        self._extra(values, pid, None)
+        title = one_line(str(sub["name"]))
+        body = _body(f"Subtask {sid} of task {task.plan_id}.", [], SUBTASK, sid, task.branch)
+        return Unit(
+            SUBTASK,
+            sid,
+            title,
+            item_title(SUBTASK, sid, title),
+            body,
+            task.branch,
+            task.pr,
+            values,
+            self._assignee(status or "", pr, task.own),
+            task.own,
+            task.merged,
+            task.plan_id,
         )
 
     def _assignee(self, status: str, pr: PullRequest | None, own: bool) -> str | None:
@@ -779,6 +885,17 @@ def _leaf(sub: dict[str, Any], pid: str) -> dict[str, Any]:
     }
 
 
+def _subtask_status(sub: dict[str, Any], task: TaskFacts) -> str | None:
+    """Planned / In progress like a task; complete: Done, Closed once its task is.
+    None (left as it is) when the task's own status hangs on a PR gh could not list."""
+    early = _progress([sub])
+    if early:
+        return early
+    if not task.known and task.status in (DONE, CLOSED):
+        return None
+    return CLOSED if task.status == CLOSED else DONE
+
+
 def _check(done: bool, ident: object, title: object) -> str:
     """A checklist line; the plan's title is literal text, never Markdown."""
     label = RE_MARKDOWN.sub(r"\\\g<0>", one_line(str(title)))
@@ -791,7 +908,8 @@ def _task_complete(task: dict[str, Any], pid: str) -> bool:
 
 
 def item_title(level: str, plan_id: str, title: str) -> str:
-    """The item's title for a plan unit: `1.2 <title>` / `Phase 01 — <title>`."""
+    """The item's title for a plan unit: `1.2 <title>`, `1.2.3 <title>` or `Phase 01 —
+    <title>`."""
     head = f"Phase {plan_id} — " if level == PHASE else f"{plan_id} "
     return one_line(f"{head}{one_line(title)}")
 
@@ -803,12 +921,26 @@ def bare_title(level: str, plan_id: str, shown: str) -> str:
     return shown.removeprefix(head)
 
 
-def marker(level: str, plan_id: str, branch: str = "") -> str:
+def marker(level: str, plan_id: str, branch: str = "", parent: str = "") -> str:
     """The unit's identity in its item's body (an HTML comment, not rendered): how any
     clone finds the card again, with no map. A task's carries its branch (a pairing
-    key that survives a renumbering), when the branch name is plain enough."""
-    where = f" branch={branch}" if level == TASK and RE_PLAIN_BRANCH.fullmatch(branch) else ""
+    key that survives a renumbering), a subtask's its task's branch (its owner), when
+    the branch name is plain enough, and its task's card (the item id: a subtask pairs
+    only under its own task's card)."""
+    plain = level in (TASK, SUBTASK) and RE_PLAIN_BRANCH.fullmatch(branch)
+    where = f" branch={branch}" if plain else ""
+    if level == SUBTASK and RE_NODE_ID.fullmatch(parent):
+        where += f" parent={parent}"
     return f"<!-- project-sync: {level} {one_line(plan_id, 40)}{where} -->"
+
+
+def with_parent(unit: Unit, parent: str) -> Unit:
+    """A subtask's unit whose body names its task's card (known once paired or made)."""
+    if unit.level != SUBTASK or not parent:
+        return unit
+    plain = marker(unit.level, unit.plan_id, unit.branch)
+    body = unit.body.removesuffix(plain) + marker(unit.level, unit.plan_id, unit.branch, parent)
+    return replace(unit, body=body) if unit.body.endswith(plain) else unit
 
 
 def _body(head: str, lines: list[str], level: str, plan_id: str, branch: str = "") -> str:
@@ -965,7 +1097,7 @@ def parse_entry(text: str, stem: str, where: str) -> Entry:
         )
         and isinstance(data["superseded"], bool)
         and data["item"] == stem
-        and data["level"] in (PHASE, TASK)
+        and data["level"] in LEVELS
     )
     if not ok:
         raise SyncError(f"{where}: invalid map entry; fix or remove it")
@@ -1094,7 +1226,8 @@ class Card:
     status: str | None = None
     done: int = -1  # its Subtasks' done count (-1: none)
     started: bool = False  # its Started field is set (someone's work began)
-    names: tuple[tuple[str, str, str], ...] = ()  # (level, plan id, branch) of every marker
+    names: tuple[tuple[str, str, str, str], ...] = ()  # (level, id, branch, parent) per marker
+    parent: str = ""  # a subtask's: its task's card (the item id in its marker)
 
     @property
     def conflict(self) -> bool:
@@ -1109,7 +1242,7 @@ def card_of(item: Item) -> Card | None:
     if found:
         level, plan_id, branch = found[-1][1], found[-1][2], found[-1][3] or ""
     elif isinstance(level_value, str) and isinstance(plan_value, str):
-        level = next((lv for lv in (PHASE, TASK) if lv.casefold() == level_value.casefold()), "")
+        level = next((lv for lv in LEVELS if lv.casefold() == level_value.casefold()), "")
         plan_id, branch = plan_value, ""
     else:
         return None
@@ -1129,7 +1262,8 @@ def card_of(item: Item) -> Card | None:
         status,
         _done(item.values.get("subtasks")),
         item.values.get("started") not in (None, ""),
-        tuple((m[1], m[2], m[3] or "") for m in found),
+        tuple((m[1], m[2], m[3] or "", m[4] or "") for m in found),
+        (found[-1][4] or "") if found else "",
     )
 
 
@@ -1143,8 +1277,40 @@ def _done(value: Value) -> int:
     return int(found[1]) if found else -1
 
 
+PlanRow = tuple[str, str, str]  # (level, plan id, title): a unit as plans compare
+
+
+def plan_rows(text: str) -> list[PlanRow] | None:
+    """A feature_list.json's units in the order PlanReader.units gives them (each
+    phase, its tasks, under each task its subtasks), or None when it is no plan."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    phases = data.get("phases") if isinstance(data, dict) else None
+    tasks = data.get("features") if isinstance(data, dict) else None
+    if not isinstance(phases, list) or not isinstance(tasks, list):
+        return None
+    rows = [r for r in [*phases, *tasks] if isinstance(r, dict) and "id" in r]
+    if len(rows) != len(phases) + len(tasks):
+        return None
+    out: list[PlanRow] = []
+    for phase in phases:
+        out.append(_plan_unit(PHASE, phase))
+        for task in (t for t in tasks if str(t.get("phase")) == str(phase["id"])):
+            out.append(_plan_unit(TASK, task))
+            subs = task.get("subtasks") or []
+            if not isinstance(subs, list) or not all(
+                isinstance(s, dict) and "id" in s for s in subs
+            ):
+                return None
+            out += [_plan_unit(SUBTASK, sub) for sub in subs]
+    return out
+
+
 def plan_units(text: str) -> set[tuple[str, str, str]] | None:
-    """(level, plan id, title) of a feature_list.json's phases and tasks, or None."""
+    """(level, plan id, title) of a feature_list.json's phases, tasks and subtasks, or
+    None."""
     try:
         data = json.loads(text)
     except ValueError:
@@ -1159,10 +1325,19 @@ def plan_units(text: str) -> set[tuple[str, str, str]] | None:
         for row in rows:
             if not isinstance(row, dict) or "id" not in row:
                 return None  # a plan git cannot read whole is an unknown plan
-            pid = str(row["id"])
-            shown = item_title(level, pid, str(row.get("title", "")))
-            out.add((level, pid, bare_title(level, pid, shown)))
+            out.add(_plan_unit(level, row))
+            subs = row.get("subtasks") if level == TASK else None
+            for sub in subs if isinstance(subs, list) else []:
+                if not isinstance(sub, dict) or "id" not in sub:
+                    return None
+                out.add(_plan_unit(SUBTASK, sub))
     return out
+
+
+def _plan_unit(level: str, row: dict[str, Any]) -> tuple[str, str, str]:
+    pid = str(row["id"])
+    shown = item_title(level, pid, str(row.get("title", "")))
+    return level, pid, bare_title(level, pid, shown)
 
 
 @dataclass(frozen=True)
@@ -1191,7 +1366,7 @@ MATCHERS: tuple[Matcher, ...] = (
 
 
 def _ids(card: Card) -> set[tuple[str, str]]:
-    return {(level, plan_id) for level, plan_id, _ in card.names}
+    return {(level, plan_id) for level, plan_id, *_ in card.names}
 
 
 def _without_conflicts(units: Sequence[Unit], found: Pairing) -> Pairing:
@@ -1209,9 +1384,90 @@ def _without_conflicts(units: Sequence[Unit], found: Pairing) -> Pairing:
     return Pairing(paired, ambiguous, [c for c in found.left if not c.conflict])
 
 
-def _rank(unit: Unit, card: Card) -> tuple[bool, bool, bool]:
-    """Lower is closer: a live card, the same plan id, the same title."""
-    return (card.superseded, card.plan_id != unit.plan_id, card.title != _title(unit))
+def _rank(unit: Unit, card: Card) -> tuple[bool, bool, bool, bool]:
+    """Lower is closer: a live card, (a subtask) its task card's branch, the same plan
+    id, the same title. Subtasks of two tasks often share a title ("Tests")."""
+    other = unit.level == SUBTASK and card.branch != unit.branch
+    return (card.superseded, other, card.plan_id != unit.plan_id, card.title != _title(unit))
+
+
+def pair_plan(units: Sequence[Unit], cards: Sequence[Card]) -> Pairing:
+    """pair(), phases and tasks first, then the subtasks: a subtask pairs only with a
+    card under its own task's card (the parent in its marker), ranking closest the
+    cards of the branch that task card carries (two tasks' subtasks often share a
+    title, and a renumbering can hand one task's subtask id to the other). A subtask
+    of a task with a new card takes no card. The subtasks of an ambiguous task are
+    ambiguous too, and the cards under its candidate cards are held (never paired nor
+    superseded). A subtask card that names no task card (its marker lost: a draft
+    turned into an issue) is never touched, and a unit it could be is ambiguous. Pure."""
+    upper = [i for i, u in enumerate(units) if u.level != SUBTASK]
+    tops = [units[i] for i in upper]
+    # a card with several markers goes to the first pass whatever its last marker says:
+    # a task it names is ambiguous there, and the cards under it are held
+    above = [c for c in cards if c.level != SUBTASK or c.conflict]
+    first = _disputed(tops, _without_conflicts(tops, pair(tops, above)), cards)
+    tasks = {units[i].plan_id: k for k, i in enumerate(upper) if units[i].level == TASK}
+    unsure = {item for found in first.ambiguous.values() for item in found}  # task cards
+    unsure |= {c.item for c in cards if c.conflict}  # whatever its markers say
+    subs = [c for c in cards if c.level == SUBTASK and not c.conflict]
+    held = [c for c in subs if c.parent in unsure]
+    orphans = [c for c in subs if not c.parent]
+    ambiguous = {upper[j]: found for j, found in first.ambiguous.items()}
+    lower: list[int] = []
+    for i, unit in enumerate(units):
+        k = tasks.get(unit.parent) if unit.level == SUBTASK else None
+        if k is not None and k in first.ambiguous:
+            under = [c.item for c in held if c.parent in first.ambiguous[k]]
+            ambiguous[i] = sorted(under or first.ambiguous[k])
+        elif unit.level == SUBTASK:
+            lower.append(i)
+    free = [c for c in subs if c.parent and c.parent not in unsure]
+    second = pair([_view(units[i], tasks, first) for i in lower], free)
+    paired = {upper[j]: c for j, c in first.paired.items()}
+    paired.update({lower[j]: c for j, c in second.paired.items()})
+    ambiguous.update({lower[j]: found for j, found in second.ambiguous.items()})
+    conflicts = [c for c in cards if c.conflict]
+    for i in (i for i in lower if i not in paired and i not in ambiguous):
+        named = [c.item for c in conflicts if (SUBTASK, units[i].plan_id) in _ids(c)]
+        could = [c.item for c in orphans if _could_be(units[i], c)]
+        if named or could:
+            ambiguous[i] = sorted({*named, *could})  # its card may be one: no second card
+    left = sorted([*first.left, *second.left], key=lambda c: c.item)
+    return Pairing(paired, ambiguous, left)
+
+
+def _disputed(tops: Sequence[Unit], first: Pairing, cards: Sequence[Card]) -> Pairing:
+    """A task that a card with several markers names is ambiguous even when a clean
+    card took it: which card its subtasks live under is in dispute (both held)."""
+    conflicts = [c for c in cards if c.conflict]
+    paired, ambiguous = dict(first.paired), dict(first.ambiguous)
+    for j, unit in enumerate(tops):
+        named = [c.item for c in conflicts if (unit.level, unit.plan_id) in _ids(c)]
+        if unit.level == TASK and named and j in paired:
+            ambiguous[j] = sorted({paired.pop(j).item, *named})
+    return Pairing(paired, ambiguous, first.left)
+
+
+def _could_be(unit: Unit, card: Card) -> bool:
+    """A card without its identity could be the unit's: the same Plan ID or title."""
+    return card.plan_id == unit.plan_id or (bool(card.title) and card.title == _title(unit))
+
+
+def _view(unit: Unit, tasks: dict[str, int], first: Pairing) -> Unit:
+    """A subtask as it pairs: its task's card (id and branch) when that task paired,
+    else NO_CARD (its task gets a new card)."""
+    k = tasks.get(unit.parent)
+    card = first.paired.get(k) if k is not None else None
+    if card is not None:
+        return replace(unit, branch=card.branch or unit.branch, parent_card=card.item)
+    return replace(unit, parent_card=NO_CARD)
+
+
+def _compatible(unit: Unit, card: Card) -> bool:
+    """A subtask's card is under its task's card (a subtask of a new task: none is)."""
+    if unit.level != SUBTASK or not unit.parent_card:
+        return True
+    return unit.parent_card != NO_CARD and card.parent == unit.parent_card
 
 
 def pair(units: Sequence[Unit], cards: Sequence[Card]) -> Pairing:
@@ -1232,7 +1488,7 @@ def pair(units: Sequence[Unit], cards: Sequence[Card]) -> Pairing:
             for i, u in enumerate(units)
             if i not in paired and i not in ambiguous
             for c in free.values()
-            if matches(u, c) and titled.get((c.level, c.title), i) == i
+            if matches(u, c) and titled.get((c.level, c.title), i) == i and _compatible(u, c)
         ]
         for key in sorted({rank for _, _, rank in edges}):
             level = [(i, c) for i, c, rank in edges if rank == key and c.item in free]
@@ -1626,6 +1882,11 @@ class GitHub:
             raise SyncError(f"GitHub answered with errors: {_clean(first)}")
         return answer
 
+    def move(self, project_id: str, item: str, after: str | None) -> None:
+        """The item right after <after> in the Project's order (first without it)."""
+        variables = [f"project={project_id}", f"item={item}"]
+        self._graphql(MOVE_MUTATION, *variables, *([f"after={after}"] if after else []))
+
     def set_value(self, project_id: str, item: str, spec: Field, value: tuple[str, str]) -> None:
         """value: (kind, text); kind "clear" removes the value."""
         kind, text = value
@@ -1638,6 +1899,41 @@ class GitHub:
             SINGLE_SELECT: "--single-select-option-id",
         }
         self._call(*args, "--clear" if kind == "clear" else f"{flag[kind]}={text}")
+
+
+def increasing(values: Sequence[int]) -> set[int]:
+    """The indices of a longest strictly increasing subsequence of <values> (the cards
+    already in order: they stay where they are). Pure."""
+    tails: list[int] = []  # tails[n]: index of the smallest tail of a run of n + 1
+    back: list[int] = [-1] * len(values)
+    for k, value in enumerate(values):
+        lo, hi = 0, len(tails)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if values[tails[mid]] < value:
+                lo = mid + 1
+            else:
+                hi = mid
+        back[k] = tails[lo - 1] if lo else -1
+        tails[lo : lo + 1] = [k]
+    out: set[int] = set()
+    k = tails[-1] if tails else -1
+    while k >= 0:
+        out.add(k)
+        k = back[k]
+    return out
+
+
+def _right_after(order: list[str], item: str, after: str | None) -> bool:
+    """<item> is right after <after> in <order> (first, for None)."""
+    at = order.index(item)
+    return at == 0 if after is None else at > 0 and order[at - 1] == after
+
+
+def _top(order: list[str], first: str) -> str | None:
+    """What a card placed before <first> goes after: the item before it, or the top."""
+    at = order.index(first)
+    return order[at - 1] if at else None
 
 
 def _milestone(node: object) -> Milestone:
@@ -1729,16 +2025,19 @@ def _number(value: float) -> str:
 @dataclass(frozen=True)
 class Scope:
     """Who the run is: solo (not in a git repository: every unit is its own), the
-    branch it is on, the base's plan units (None: unknown) and what git and GitHub say:
+    branch it is on, the base's plan units and their order (None: unknown) and what
+    git and GitHub say:
     the base had a unit once, this checkout carries a branch, a branch saw work (a PR,
     or a pushed or local ref; True when the PR list could not be read)."""
 
     solo: bool = True
     branch: str | None = None
     base_plan: set[tuple[str, str, str]] | None = None
+    base_order: list[PlanRow] | None = None  # the base's units in order (None: unknown)
     base_had: Callable[[str, str], bool] = lambda level, title: False  # noqa: ARG005
     carries: Callable[[str], bool] = lambda branch: True  # noqa: ARG005
     worked: Callable[[str], bool] = lambda branch: False  # noqa: ARG005
+    current: Callable[[], bool] = lambda: True  # the base read is origin's tip right now
 
 
 def _progress_index(status: str | None) -> int:
@@ -1779,6 +2078,7 @@ class Sync:
     scope: Scope = field(default_factory=lambda: Scope())
     state: ProjectState = field(init=False)
     changes: int = 0
+    rows: bool = True  # subtasks are rows (False: the Project's Level lacks Subtask)
 
     # schema
     def schema(self, state: ProjectState) -> ProjectState:
@@ -1791,6 +2091,7 @@ class Sync:
         ]
         if problems:
             raise SyncError("the Project cannot hold the mirror yet: " + "; ".join(problems))
+        self.rows = self._subtask_rows(state)
         for spec in missing:
             self._change(f"create field {spec.name} ({spec.kind})")
             if not self.dry:
@@ -1807,13 +2108,33 @@ class Sync:
         return fresh
 
     @staticmethod
+    def _subtask_rows(state: ProjectState) -> bool:
+        """A Level field from before subtasks were rows (Phase | Task): phases and tasks
+        stay in sync, subtasks get no row until the human adds the option (a field's
+        options are replaced whole through the API: the sync never rewrites them)."""
+        found = state.fields.get("level")
+        if found is None or SUBTASK.casefold() in found.options:
+            return True
+        say(
+            "WARN",
+            f'project-sync: field "{one_line(found.name, 60)}" lacks the option {SUBTASK}: '
+            "subtasks are not mirrored as rows until you add it in the web: open the Project, "
+            f"⋯ (top right) > Settings > {one_line(found.name, 60)} > Add option > "
+            f"{SUBTASK} > Save options (keep Phase and Task as they are), then run "
+            "make project-sync; phases and tasks are synced meanwhile",
+            sys.stderr,
+        )
+        return False
+
+    @staticmethod
     def _schema_problem(spec: FieldSpec, state: ProjectState) -> str | None:
         found = state.fields.get(spec.name.casefold())
         if found is None:
             return None
         if found.kind != spec.kind:
             return f'field "{found.name}" is {found.kind}, the mirror needs {spec.kind}: rename it'
-        lacks = [o for o in spec.options if o.casefold() not in found.options]
+        optional = (SUBTASK,) if spec.name == "Level" else ()  # see _subtask_rows
+        lacks = [o for o in spec.options if o.casefold() not in found.options and o not in optional]
         if lacks:
             return (
                 f'field "{found.name}" lacks the option(s) {", ".join(lacks)}: add them in the '
@@ -1831,6 +2152,8 @@ class Sync:
         """Every plan unit against the Project's own cards: the identity comes from the
         Project, never from the map (this clone's memory of what it paired, used only
         to supersede what this clone had)."""
+        if not self.rows:  # no Subtask option: no subtask row, and theirs left alone
+            units = [u for u in units if u.level != SUBTASK]
         mine = [e for e in entries if self.gh.owns(e)]
         for gone in [e for e in mine if e.item not in self.state.items]:
             self._change(f"forget item {gone.item} (no longer in the Project)")
@@ -1839,6 +2162,15 @@ class Sync:
                 remove_entry(self.root, gone)
         memory = {e.item: e for e in mine if e.item in self.state.items}
         cards = [c for i in self.state.items.values() if (c := card_of(i)) is not None]
+        cards = [c for c in cards if self.rows or c.level != SUBTASK]
+        for lost in (c for c in cards if c.level == SUBTASK and not c.parent):
+            say(
+                "WARN",
+                f"project-sync: item {lost.item} is a subtask card without its marker (a "
+                "draft turned into an issue?): left untouched; delete it or make it a draft "
+                "again",
+                sys.stderr,
+            )
         for twice in (c for c in cards if c.conflict):
             say(
                 "WARN",
@@ -1846,7 +2178,7 @@ class Sync:
                 "keep only the last one in its body",
                 sys.stderr,
             )
-        found = _without_conflicts(units, pair(units, cards))
+        found = _without_conflicts(units, pair_plan(units, cards))
         for index, items in found.ambiguous.items():
             unit = units[index]
             say(
@@ -1858,10 +2190,92 @@ class Sync:
             )
         for left in found.left:
             self._supersede(left, memory.get(left.item))
-        for i, unit in enumerate(units):
-            if i not in found.ambiguous:
-                card = found.paired.get(i)
-                self._unit(unit, card, memory.get(card.item) if card else None)
+        placed, created = self._units(units, found, memory)
+        if self._orders(units):
+            self._order(placed, self._positions(created))
+
+    def _units(
+        self, units: list[Unit], found: Pairing, memory: dict[str, Entry]
+    ) -> tuple[list[tuple[str, str]], bool]:
+        """Every unit's card made or brought up to date: (item, plan id) of the cards
+        the run places, in the plan's order, and whether it created any."""
+        placed: list[tuple[str, str]] = []
+        created = False
+        task_cards: dict[str, str] = {}  # task plan id -> its card (paired or made)
+        waiting: set[str] = set()  # tasks whose card this run leaves (someone's Superseded)
+        for i, plain in enumerate(units):
+            if i in found.ambiguous or plain.parent in waiting:
+                continue  # a subtask of a waiting task: left as it is, never moved
+            card = found.paired.get(i)
+            parent = task_cards.get(plain.parent) or (card.parent if card else "")
+            if plain.level == SUBTASK and card is None and not parent:
+                LOG.info("event=subtask_waits plan_id=%s reason=task_without_card", plain.plan_id)
+                continue  # never a subtask draft without its task's card (someone's Superseded)
+            unit = with_parent(plain, parent)
+            item = self._unit(unit, card, memory.get(card.item) if card else None)
+            created = created or card is None
+            if item is None and card is None and self.dry:
+                item = f"{NEW}{unit.plan_id}"  # a dry run's draft: where it would go
+            if unit.level == TASK and item:
+                task_cards[unit.plan_id] = item
+            elif unit.level == TASK:
+                waiting.add(unit.plan_id)
+            placed += [(item, unit.plan_id)] if item else []
+        return placed, created
+
+    def _positions(self, created: bool) -> list[str]:
+        """The Project's items in its order: read again once the run created drafts
+        (GitHub says nothing about where a new draft lands)."""
+        if not created or self.dry:
+            return list(self.state.items)
+        return list(self.gh.read().items)
+
+    def _orders(self, units: list[Unit]) -> bool:
+        """The run places the cards only when its plan is the base's (the same units in
+        the same order; status aside), or it is one person's: every clone that places
+        them then agrees on the order. A branch whose plan differs (a re-plan) leaves
+        the order to the base until it merges: two plans never move cards back and
+        forth."""
+        if self.scope.solo:
+            return True
+        base = self.scope.base_order
+        if base is not None and not self.rows:
+            base = [row for row in base if row[0] != SUBTASK]
+        mine = [(u.level, u.plan_id, _title(u)) for u in units]
+        if base != mine:
+            LOG.info("event=order_skipped reason=plan_differs_from_base")
+            return False
+        return True
+
+    def _order(self, placed: list[tuple[str, str]], current: list[str]) -> None:
+        """The cards in the plan's order (phase, its tasks, under each task its
+        subtasks), with the fewest moves: the longest run already in order stays, every
+        other card goes right after the one before it. Items the mirror does not place
+        (Superseded, ambiguous, not its) keep their place. In order: no write."""
+        order = [*current, *(i for i, _ in placed if i not in current)]  # dry run's drafts last
+        where = {item: k for k, item in enumerate(order)}
+        keep = increasing([where[i] for i, _ in placed])
+        label = dict(placed)
+        before: str | None = None
+        checked = False
+        for k, (item, plan_id) in enumerate(placed):
+            if k in keep:
+                before = item
+                continue
+            after = before if before is not None else _top(order, placed[min(keep)][0])
+            before = item
+            if after == item or _right_after(order, item, after):
+                continue  # already right there
+            if not checked and not self.scope.solo and not self.scope.current():
+                LOG.info("event=order_skipped reason=base_not_origin_tip")
+                return  # a stale clone never imposes an older plan's order
+            checked = True
+            where_to = "the top" if after is None else label.get(after, f"item {after}")
+            self._change(f"move item {plan_id} after {where_to}")
+            order.remove(item)
+            order.insert(order.index(after) + 1 if after is not None else 0, item)
+            if not self.dry:
+                self.gh.move(self.state.id, item, after)
 
     def _supersede(self, card: Card, entry: Entry | None) -> None:
         """A card no unit took becomes Superseded only when this clone had it (its map)
@@ -1889,17 +2303,19 @@ class Sync:
         )
         return gone and scope.base_had(card.level, card.title)
 
-    def _unit(self, unit: Unit, card: Card | None, entry: Entry | None) -> None:
+    def _unit(self, unit: Unit, card: Card | None, entry: Entry | None) -> str | None:
+        """Its card made or brought up to date; the card's item, None when the run does
+        not place it (not created: a dry run; someone's Superseded card)."""
         if card is None:
             created = self._create(unit)
             item = created.item if created else None
             self._values(item, unit.plan_id, unit.values)
             self._assignee(unit, item, new=True)
-            return
+            return item
         full = may_rewrite(unit, card, self.scope.carries)
         if not full and card.superseded:  # someone's Superseded stays so
             self._remember(unit, card, entry)
-            return
+            return None
         if full:
             self._draft(unit, self.state.items.get(card.item))
             self._values(card.item, unit.plan_id, unit.values)
@@ -1907,6 +2323,7 @@ class Sync:
             self._values(card.item, unit.plan_id, self._empty(card.item, unit.values))
         self._remember(unit, card, entry)
         self._assignee(unit, card.item, new=False)
+        return card.item
 
     def _empty(self, item_id: str, values: dict[str, Value]) -> dict[str, Value]:
         """The values for the card's empty fields only (another person's card)."""
@@ -2212,13 +2629,16 @@ def sync(  # noqa: PLR0913
     releases = plan.phases if plan is not None else None
     extra = Extra(releases, fragments, run.state.viewer, facts.head, solo)
     heads = set(pulls.latest) if pulls is not None else None
+    base = None if solo else facts.base_plan()
     run.scope = Scope(
-        solo,
-        facts.head,
-        None if solo else facts.base_plan(),
-        facts.base_had,
-        (lambda branch: True) if solo else facts.carries,
-        lambda b: heads is None or b in heads or facts.ref(b) is not None or facts.pushed(b),
+        solo=solo,
+        branch=facts.head,
+        base_plan=base[0] if base else None,
+        base_order=base[1] if base else None,
+        base_had=facts.base_had,
+        carries=(lambda branch: True) if solo else facts.carries,
+        worked=lambda b: heads is None or b in heads or facts.ref(b) is not None or facts.pushed(b),
+        current=facts.base_current,
     )
     units = PlanReader(data, cfg, facts, pulls.latest if pulls else None, extra).units()
     run.run(units, entries)

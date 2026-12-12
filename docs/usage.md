@@ -571,8 +571,8 @@ later.
 
 ## 12. GitHub Project mirror (`make project-sync`)
 
-Optional: a GitHub Project that shows the plan (phases and tasks, their status,
-gates, PRs and dates). One way, 0 tokens; details in
+Optional: a GitHub Project that shows the plan (phases, tasks and subtasks, one row
+each in the plan's order, with their status, gates, PRs and dates). One way, 0 tokens; details in
 [configuration](configuration.md#github-project-mirror-harnesstoml-project). Step by
 step, with a test Project first:
 
@@ -597,13 +597,16 @@ step, with a test Project first:
      add the rest), then resume with `--number`.
 3. `make plan`, then look first: `make project-sync PROJECT_SYNC_FLAGS=--dry-run`
    (it lists the fields and items it would create, and writes nothing).
-4. `make project-sync`: it creates the fields and one item per phase and task. It
+4. `make project-sync`: it creates the fields and one item per phase, task and
+   subtask, listed in the plan's order (phase, its tasks, each task's subtasks). It
    also keeps a local map in `progress/project_items/` (this clone's memory, never
    committed: the directory ignores itself in git); every clone finds the same items
    in the Project by itself.
-   Each task's draft gets in *Assignees* the author of its PR or, with no PR yet and
-   the task under way on your branch, you (the login gh runs as); an assignee already
-   there is never changed, and phases get none.
+   Each task's draft (and each subtask's) gets in *Assignees* the author of the
+   task's PR or, with no PR yet and the task under way on your branch, you (the login
+   gh runs as); an assignee already there is never changed, and phases get none.
+   A large plan's first sync takes minutes (one gh call per field of every row):
+   run it by hand, not from a gate.
 5. Run it again: `Project ... is up to date` (no write). Arrange the views (board by
    Status, group by Area or Phase…) by hand in the web; the sync never touches them.
 6. Releases (optional): once the release plan is approved and sealed
@@ -614,6 +617,13 @@ step, with a test Project first:
    `--dry-run`. With the changelog activated, the `Changelog` field says whether each
    task has its fragment. Details in
    [configuration](configuration.md#github-project-mirror-harnesstoml-project).
+
+A Project mirrored before subtasks were rows: its *Level* field lacks `Subtask`, and
+the sync warns and mirrors phases and tasks only until you add it in the web (once):
+open the Project, `⋯` (top right) > *Settings* > *Level* (under *Custom fields*) >
+*Add option* > `Subtask` > *Save options*, leaving `Phase` and `Task` as they are;
+then `make project-sync` creates the subtask rows. The sync never edits a field's
+options itself.
 
 A project already under way works the same: the first run rebuilds every item from
 the plan, `progress/` (verdicts, review rounds) and git (close commits, branches,
