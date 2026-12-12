@@ -112,8 +112,16 @@ def test_gate_mode_invalid_config_is_a_warn(
 def test_gate_mode_success_syncs(project: Path) -> None:
     gh = FakeGitHub()
     assert _run(gh, "--gate") == 0
-    assert len(gh.items) == 4
-    assert {e["plan_id"] for e in _map(project)} == {"01", "02", "1.1", "1.2"}
+    assert len(gh.items) == 7
+    assert {e["plan_id"] for e in _map(project)} == {
+        "01",
+        "02",
+        "1.1",
+        "1.1.1",
+        "1.1.2",
+        "1.2",
+        "1.2.1",
+    }
 
 
 # ── --budget: bounded, resumable ─────────────────────────────────────────────
@@ -154,10 +162,10 @@ def test_budget_cuts_a_long_first_sync_and_the_next_run_resumes(
     assert "budget" in err and "make project-sync" in err and "[WARN]" in err
     assert len(gh.calls) <= 20
     created = set(gh.items)
-    assert 0 < len(created) < 4
+    assert 0 < len(created) < 7
     assert {e["item"] for e in _map(project)} == created  # every created item mapped
     assert project_sync.main([], runner=_slow(gh, clock)) == 0
-    assert len(gh.items) == 4  # resumed, no duplicates
+    assert len(gh.items) == 7  # resumed, no duplicates
     gh.calls.clear()
     assert project_sync.main([], runner=_slow(gh, clock)) == 0
     assert gh.writes == []
@@ -371,7 +379,7 @@ def test_invalid_project_config_keeps_the_map_foreign(repo: Path) -> None:
     [
         (ITEM, {"project": "acme/8"}),  # another Project's entry
         (ITEM, {"item": "PVTI_009"}),  # name and item differ
-        (ITEM, {"level": "Subtask"}),
+        (ITEM, {"level": "Epic"}),  # no such level (Phase, Task and Subtask are)
         (ITEM, {"payload": "smuggled"}),  # extra key
         (ITEM, {"pr": "12"}),
         ("bad name", {}),
@@ -600,7 +608,7 @@ def test_the_gate_that_launched_the_sync_does_not_stop_it(
     monkeypatch.setattr(os, "getppid", lambda: live_gate)
     gh = FakeGitHub()
     assert _run(gh, "--gate") == 0
-    assert len(gh.items) == 4
+    assert len(gh.items) == 7
 
 
 @pytest.mark.usefixtures("held_lock")

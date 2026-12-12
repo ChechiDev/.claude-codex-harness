@@ -16,7 +16,7 @@ from typing import Any
 
 import project_sync
 import pytest
-from test_project_sync import BASIC, PROJECT_TOML, FakeGitHub, TaskSpec, _write_plan
+from test_project_sync import BASIC, PROJECT_TOML, FakeGitHub, TaskSpec, _moving, _write_plan
 
 BRANCH = "feat/1.1-parser"
 DONE: dict[str, tuple[str, list[TaskSpec]]] = {
@@ -47,7 +47,8 @@ class AssigneeGitHub(FakeGitHub):
 
     @property
     def assigns(self) -> list[list[str]]:
-        return [c for c in self.calls if c[1:3] == ["api", "graphql"] and _is(c, "mutation")]
+        graphql = [c for c in self.calls if c[1:3] == ["api", "graphql"]]
+        return [c for c in graphql if _is(c, "mutation") and not _moving(c)]
 
     def assignees(self, plan_id: str) -> list[str]:
         return list(self.one(plan_id).get("assignees", []))
@@ -63,6 +64,8 @@ class AssigneeGitHub(FakeGitHub):
         pairs = {v.partition("=")[0]: (f, v.partition("=")[2]) for f, v in flags}
         assert all(flag in ("-f", "-F") for flag, _ in pairs.values())
         query = pairs["query"][1]
+        if "updateProjectV2ItemPosition" in query:  # a position write: the base fake's
+            return super()._graphql(args)
         if query.lstrip().startswith("mutation"):
             return self._assign(pairs["draft"][1], pairs["assignee"][1])
         if "user(login:" in query:
@@ -134,10 +137,13 @@ def test_task_in_progress_without_pr_gets_the_runner(project: Path) -> None:
     assert gh.assignees("1.1") == ["octocat"]  # in progress, no PR: who runs the sync
     assert gh.assignees("1.2") == []  # Planned: nobody
     assert gh.assignees("01") == [] and gh.assignees("02") == []  # phases: never
-    (target,) = gh.targets
+    # its subtasks' rows by the same rule: 1.1.2 in progress; 1.1.1 done, 1.2.1 Planned
+    assert gh.assignees("1.1.2") == ["octocat"]
+    assert gh.assignees("1.1.1") == [] and gh.assignees("1.2.1") == []
+    target, _ = gh.targets
     assert target[:3] == ["gh", "api", "graphql"]
     assert "login=octocat" in target and f"item={gh.one('1.1')['id']}" in target
-    (call,) = gh.assigns
+    call, _ = gh.assigns
     assert call[:3] == ["gh", "api", "graphql"]
     assert f"draft={gh.one('1.1')['content_id']}" in call and "assignee=U_me" in call
     gh.calls.clear()
@@ -202,7 +208,9 @@ def test_an_existing_assignee_is_never_changed(project: Path) -> None:
     gh.prs, gh.calls = [_pr()], []
     assert _run(gh) == 0
     assert gh.assignees("1.1") == ["bob"]
-    assert gh.assigns == [] and gh.targets == []  # only the PR field changed
+    task = f"item={gh.one('1.1')['id']}"
+    assert not [c for c in gh.targets if task in c]  # the task: only the PR field changed
+    assert gh.assignees("1.1.1") == ["ana"] == gh.assignees("1.1.2")  # its empty subtasks
 
 
 def test_an_assignee_set_since_the_read_stays(
@@ -210,8 +218,8 @@ def test_an_assignee_set_since_the_read_stays(
 ) -> None:
     gh = AssigneeGitHub(race="bob")
     assert _run(gh) == 0
-    assert gh.assignees("1.1") == ["bob"]
-    assert len(gh.targets) == 1 and gh.assigns == []
+    assert gh.assignees("1.1") == ["bob"] == gh.assignees("1.1.2")
+    assert len(gh.targets) == 2 and gh.assigns == []  # the task and its subtask 1.1.2
     assert "assign 1.1" not in capsys.readouterr().out
 
 
@@ -239,7 +247,10 @@ def test_a_non_draft_item_is_not_touched(project: Path) -> None:
     gh.one("1.1")["issue"] = True
     gh.viewer, gh.calls = "octocat", []
     assert _run(gh) == 0
-    assert gh.assigns == [] and gh.targets == []
+    task = f"item={gh.one('1.1')['id']}"
+    assert not [c for c in gh.targets if task in c]
+    (call,) = gh.assigns  # only its subtask 1.1.2, a draft
+    assert f"draft={gh.one('1.1.2')['content_id']}" in call
 
 
 @pytest.mark.parametrize("viewer", [None, "ci-bot[bot]", "-x"])
@@ -288,7 +299,8 @@ def test_dry_run_lists_the_assignments(project: Path, capsys: pytest.CaptureFixt
     assert gh.writes == [] and gh.targets == []
     out = capsys.readouterr().out
     assert "would assign 1.1 to octocat" in out
-    assert "1.2 to" not in out
+    assert "would assign 1.1.2 to octocat" in out  # its subtask in progress
+    assert "assign 1.2 to" not in out and "assign 1.2.1 to" not in out
 
 
 def test_budget_used_up_stops_before_the_assignment(

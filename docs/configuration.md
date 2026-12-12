@@ -411,39 +411,78 @@ Flags (`PROJECT_INIT_FLAGS`): `--yes` (no questions), `--owner`, `--title`,
 after a failure half way), `--timeout`, `-v`. Steps in
 [usage](usage.md#12-github-project-mirror-make-project-sync).
 
-**Items** are the plan's phases and tasks. Subtasks are not items: they are a
-`- [x]`/`- [ ]` checklist in their task's body and the `Subtasks` field (`3/5`).
-Issues of the issues lane are not mirrored (they already are GitHub issues).
+**Items** are the plan's phases, tasks and subtasks: one draft item each, with
+*Level* `Phase`, `Task` or `Subtask` (no real issues nor sub-issues). A task keeps its
+`- [x]`/`- [ ]` checklist of subtasks in its body and the `Subtasks` field (`3/5`).
+Issues of the issues lane (and their `ISS-<n>.<k>` subtasks) are not mirrored (they
+already are GitHub issues).
+
+**Order.** The Project lists each phase, then its tasks, and under each task its
+subtasks, in the plan's order (`01`, `1.1`, `1.1.1`, `1.1.2`, `1.2`, `1.2.1`…): the
+order a view without a sort shows (a view sorted or grouped by hand keeps its own).
+The sync moves the fewest cards it can (`updateProjectV2ItemPosition`, one GraphQL
+call each): the longest run of cards already in order stays where it is, every other
+card goes right after the one before it in the plan; a list in order costs no write,
+and items that are not the mirror's (and *Superseded* or ambiguous cards) keep their
+place. New drafts are placed after the run reads the Project's order again (GitHub
+does not say where a new draft lands). Only a run whose plan is the base's (the same
+phases, tasks and subtasks with the same titles, in the same order: statuses aside)
+and whose base is origin's tip right now (`git ls-remote`; without an `origin`, the
+local base), or one person's outside git, moves cards: a branch with a re-plan, or a
+clone that has not fetched the latest merge, leaves the order alone, so two plans
+never move cards back and forth. `--dry-run` lists the moves (new drafts included).
+
+**A Project mirrored before subtasks were rows.** Its *Level* field has only
+`Phase` and `Task`. The sync never rewrites a field's options (GitHub's API replaces
+them whole: an option sent without its id is recreated, and every item loses that
+value): it keeps phases and
+tasks in sync, creates no subtask row, and warns on every run
+(`[WARN] project-sync: field "Level" lacks the option Subtask: …`). Add the option by
+hand, once, in the web:
+
+1. Open the Project (`https://github.com/users/<owner>/projects/<number>`, or
+   `orgs/<owner>/…` for an organization).
+2. `⋯` (top right) > *Settings*.
+3. Under *Custom fields*, pick *Level*.
+4. *Add option*, type `Subtask` (exactly), and *Save options*. Leave `Phase` and
+   `Task` as they are (the sync finds its options by name).
+5. `make project-sync`: the subtask rows are created and placed under their tasks.
+
+A new Project (no *Level* field yet) gets `Phase`, `Task` and `Subtask` from the
+first run.
 
 **Fields**, created when missing (never removed; the views are yours, set by hand in
 the web):
 
 | Field | Type | Value |
 |---|---|---|
-| Title | (item) | `1.2 <task title>` / `Phase 01 — <title>` |
+| Title | (item) | `1.2 <task title>` / `1.2.3 <subtask title>` / `Phase 01 — <title>` |
 | Status | single select | Planned, In progress, In review, Done, Closed, Superseded |
-| Level | single select | Phase, Task |
+| Level | single select | Phase, Task, Subtask |
 | Phase | text | the phase id |
-| Subtasks | text | complete/total |
+| Subtasks | text | complete/total (phases and tasks; empty on a subtask) |
 | Gate | text | the last gate round in `progress/review_history/` (`code 1.2.3: APPROVED`) |
-| PR | text | `#12`: the task branch's latest PR in this repo (`gh pr list`; forks ignored), or the merge commit's |
-| Started | date | first commit of the task branch, or its first close commit (git) |
-| Finished | date | merge commit of the branch on the base, else the task-close / phase-close commit (git) |
+| PR | text | `#12`: the task branch's latest PR in this repo (`gh pr list`; forks ignored), or the merge commit's; a subtask shows its task's |
+| Started | date | first commit of the task branch, or its first close commit (git); empty on a subtask |
+| Finished | date | merge commit of the branch on the base, else the task-close / phase-close commit (git); a subtask: its latest close commit (`[N.M.K]`) in this checkout's history, else on any branch (an id a re-plan reused keeps the new one's) |
 | Rounds | number | review rounds recorded in `progress/review_history/` |
-| Plan ID | text | `01`, `1.2` |
-| Area | single select | the `[[areas]]` names + `General`; only with `[[areas]]` (a Project mirrored when it was `Unassigned`: rename that option to `General` in the field's settings; the sync stops and names it until then) |
+| Plan ID | text | `01`, `1.2`, `1.2.3` |
+| Area | single select | the `[[areas]]` names + `General` (a task: its subtasks' files; a subtask: its own `files:`, as `make status` shows it); only with `[[areas]]` (a Project mirrored when it was `Unassigned`: rename that option to `General` in the field's settings; the sync stops and names it until then) |
 | Release | text | the release of the item's phase in `docs/releases.md`; only with an approved, sealed release plan (`applies: yes`) |
-| Changelog | single select | `yes` / `no` on a task: its fragment `changelog.d/<N.M>.md` exists (or is already consolidated into `CHANGELOG.md`); only in a project with the changelog activated |
-| Assignees | (GitHub's own) | on a task only: the author of its PR; with no PR yet and the task *In progress* or *In review* on the run's own branch, the login gh runs as (see below) |
+| Changelog | single select | `yes` / `no` on a task (empty on phases and subtasks): its fragment `changelog.d/<N.M>.md` exists (or is already consolidated into `CHANGELOG.md`); only in a project with the changelog activated |
+| Assignees | (GitHub's own) | on tasks and subtasks: the author of the task's PR; with no PR yet and the task (or the subtask) *In progress* or *In review* on the run's own branch, the login gh runs as (see below) |
 
 **Status.** A task: *Planned* (no subtask started) · *In progress* · *In review*
 (every subtask complete; its task-close gate pending or its PR open) · *Done*
 (closed, not merged yet) · *Closed* (closed and merged, or no branch left to merge).
 A phase: the same with its phase-close gate; *Closed* once every task is Closed.
+A subtask: *Planned* (pending, blocked, or an unapproved baseline) · *In progress* ·
+*Done* (complete: done, or an approved baseline) · *Closed* once its task is.
 *Superseded*: an item the plan no longer has.
 
-**Assignees.** GitHub's built-in field, on the tasks' drafts only (phases and
-items that are not drafts are never touched). A task gets the author of its latest
+**Assignees.** GitHub's built-in field, on the drafts of tasks and subtasks (phases
+and items that are not drafts are never touched; a subtask follows its task's rule,
+with its own status). A task gets the author of its latest
 PR in this repository (`gh pr list --json=…,author`); with no PR yet and the task *In
 progress* or *In review* on the branch the run is on (its own task), the login gh runs
 as (the GraphQL `viewer`: on each machine, whoever runs the sync or the gate). *Planned* or finished without a PR, a PR by a bot
@@ -461,13 +500,34 @@ stops the run as usual.
 
 **Identity (from the Project).** Each card is recognized from the Project itself:
 the hidden marker at the end of its body (`<!-- project-sync: Task 1.2
-branch=feat/1.2-graph -->`; a phase's has no branch), or, when the body cannot be read
+branch=feat/1.2-graph -->`; a subtask's carries its task's branch and its task's card,
+`<!-- project-sync: Subtask 1.2.1 branch=feat/1.2-graph parent=PVTI_… -->`; a phase's
+has no branch), or, when the body cannot be read
 (a draft turned into an issue), its *Level* and *Plan ID* fields. An item with
 neither is not the mirror's and is never touched. A plan unit pairs with a card by
 1) the task's PR, 2) its title at the same level, 3) the task's branch (a task renamed
 on a stable `feat/{ticket}` branch), 4) for a card whose title the Project does not
-show, its Plan ID. Each key is tried over the whole plan at once, closest first (a
-live card before a *Superseded* one, then the same Plan ID). A Plan ID alone with
+show, its Plan ID (the PR and the branch pair tasks only: a task's subtasks share
+them). Each key is tried over the whole plan at once, closest first (a live card
+before a *Superseded* one, then, for a subtask, a card of the branch its task's card
+carries, then the same Plan ID). Phases and tasks pair first; then a subtask pairs
+only with a card under its own task's card (the `parent=` of its marker: the card's
+item id, which no renumbering, rename or cut-short run changes), and a subtask of a
+task that gets a new card takes no card at all: two tasks' subtasks often share a
+title (`Tests`), and a renumbering can hand one task's subtask id to another task.
+A subtask moved to another task is new work there (a new card; the old one turns
+*Superseded* by the usual rule). A subtask whose task is ambiguous (the WARN above) is left
+alone too, and so are the cards under that task's candidate cards (none is paired,
+created nor superseded until you fix the extra task card). A subtask card whose marker
+is gone (a draft turned into an issue: only its *Level* and *Plan ID* remain) is never
+touched (`[WARN] project-sync: item … is a subtask card without its marker`), and the
+subtask it could be gets no second card meanwhile: delete it, or make it a draft
+again. Markers that disagree only on `parent=` are a card with several identities, as
+above (wherever the pasted marker is, the cards under it are held). A subtask is never
+created without its task's card: when the task's card is someone's *Superseded* one
+(this run cannot revive it), its subtasks wait for the plans to meet (none is created,
+rewritten, filled nor moved). A task named by a card with several markers is
+ambiguous even when a clean card would take it. A Plan ID alone with
 another title never pairs, and a card whose title is another unit's exact title goes
 to that unit only. A unit with two equally close cards, a card two units claim
 equally, or a card whose body carries several different markers (pasted by hand: its
@@ -486,6 +546,7 @@ sync into the same Project; the rule is "owner by branch, forward only":
 | a task *Closed* in this checkout whose close record (`progress/task_close_<N.M>.md`, unchanged since its last commit, that commit in the base's history) | rewrites it |
 | any other task | creates it if missing; otherwise fills only its empty fields |
 | a phase | rewrites it only if it sees it further along (Status, then done subtasks; *Closed* too); else fills its empty fields: it never goes back |
+| a subtask | as its task: rewritten by its task's branch (or once its task is *Closed* with its close in the base); else only its empty fields |
 | a *Superseded* card | left as it is (only its owner's plan revives a task's) |
 
 A task worked on a branch with another name (not its `[git] branch`) is nobody's
@@ -506,7 +567,10 @@ those plans parsed: dropped there, not never added), and nobody started it (no
 Started, PR or done subtask on the card, no PR nor branch of its own on GitHub or in
 git, also one pushed to `origin` and not fetched yet (`git ls-remote`), Status empty
 or *Planned*; a PR list gh could not read, or an `origin` that does not answer, counts
-as started). A *Closed* task's licence holds only while the card is still that task
+as started). The base's plan is compared by level and title: a dropped subtask whose
+title another subtask of the base still has (`Tests`) is not superseded by that rule
+(the safe side: nobody's live card turns *Superseded*); its task's own branch still
+supersedes it. A *Closed* task's licence holds only while the card is still that task
 (same Plan ID and branch): a card renumbered elsewhere is never taken back. Plan IDs
 read from the Project are plain text only (`[A-Za-z0-9._-]`); anything else is not
 the mirror's card. So a re-plan on one branch never supersedes another person's card, and a
@@ -597,7 +661,13 @@ project-sync` after recording it). It runs as `project_sync.py --gate --budget 1
 - bounded: 120 s for the whole run; each gh call gets its `timeout` and each git query
   no more than what is left, and a watchdog 2 s later stops any other stall. A
   first sync of a large plan (hundreds of writes) may be cut: `make project-sync`
-  finishes it, without duplicates (the hidden markers above).
+  finishes it, without duplicates (the hidden markers above). Measured on the fake
+  (`tests/test_project_sync_subtasks.py`): 3 phases × 4 tasks × 5 subtasks (75 rows)
+  cost 403 gh calls the first time (a create and one call per non-empty field, per
+  row; at ~1 s a call, about 7 minutes: run the first sync of a large plan by hand,
+  `make project-sync`, it has no budget), then 2 calls and no write (one page of the
+  Project per 100 items, and the PR list). After a gate, only the rows that changed
+  are written (the subtask, its task and its phase: a few calls).
 - never while a close repair is pending (`.git/harness-doc-repair-<id>.json`: a map
   write would break its snapshot) nor while another gate run of the project is alive
   (`make project-sync` by hand during a gate, too): it warns and writes nothing. The

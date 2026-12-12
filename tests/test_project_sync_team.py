@@ -278,7 +278,8 @@ def test_a_replan_on_a_branch_never_renumbers_others_cards(team: Team) -> None:
     assert team.titled("1.2 Cache")["values"]["Status"] == "Planned"
     assert team.sync(team.a) == 0
     assert team.gh.writes == []
-    assert len(team.gh.items) == 4
+    # the base's 5 cards + Cache 1.2, its subtask 1.2.1 and Graph's new 1.3.1
+    assert len(team.gh.items) == 8
 
 
 def test_a_fresh_clone_finds_the_cards_without_a_map(team: Team) -> None:
@@ -290,11 +291,13 @@ def test_a_fresh_clone_finds_the_cards_without_a_map(team: Team) -> None:
     team.gh.calls.clear()
     fresh = team.clone("C")  # a third person, or a new machine: no map at all
     assert team.sync(fresh) == 0
-    assert len(team.gh.items) == 4  # no duplicate, no crossed card
+    assert len(team.gh.items) == 8  # no duplicate, no crossed card
     assert team.titled("1.2 Cache")["values"]["Plan ID"] == "1.2"
     assert team.titled("1.2 Graph")["values"]["Status"] == "In progress"
     assert team.gh.writes == []
-    assert len(list((fresh / MAP).glob("*.json"))) == 3  # its own local memory
+    assert (
+        len(list((fresh / MAP).glob("*.json"))) == 5
+    )  # its own local memory (phase, 2 tasks, 2 subtasks)
 
 
 def test_a_replan_dropping_a_task_never_supersedes_it_elsewhere(team: Team) -> None:
@@ -370,7 +373,7 @@ def test_several_cards_for_one_unit_warn_and_are_left_alone(
     err = capsys.readouterr().err
     assert "[WARN]" in err and "PVTI_999" in err and first["id"] in err
     assert team.gh.writes == []
-    assert len(team.gh.items) == 4
+    assert len(team.gh.items) == 6  # 5 cards and the twin
 
 
 # ── the map: local memory, ignored by git ────────────────────────────────────
@@ -380,7 +383,7 @@ def test_the_map_ignores_itself(team: Team) -> None:
     assert team.sync(team.a) == 0
     assert (team.a / MAP / ".gitignore").read_text() == "*\n"
     assert git(team.a, "status", "--porcelain", "--untracked-files=all") == ""
-    assert len(list((team.a / MAP).glob("*.json"))) == 3
+    assert len(list((team.a / MAP).glob("*.json"))) == 5  # the phase, 2 tasks and their 2 subtasks
 
 
 def test_a_map_already_committed_keeps_working(team: Team) -> None:
@@ -392,7 +395,7 @@ def test_a_map_already_committed_keeps_working(team: Team) -> None:
     assert team.sync(team.a) == 0
     assert team.card("1.1")["values"]["Status"] == "In progress"
     tracked = git(team.a, "ls-files", str(MAP)).split()
-    assert len(tracked) == 3  # still tracked: never removed from git by the sync
+    assert len(tracked) == 5  # still tracked: never removed from git by the sync
     for name in tracked:
         json.loads((team.a / name).read_text())
 
@@ -500,7 +503,7 @@ def test_a_long_phase_title_finds_its_own_card_again(team: Team) -> None:
     _write_plan(team.a, long)
     assert team.sync(team.a) == 0
     assert team.sync(team.a) == 0
-    assert len(team.gh.items) == 2
+    assert len(team.gh.items) == 3  # the phase, its task and its subtask
 
 
 def test_closed_without_proof_of_the_merge_is_not_a_licence(team: Team) -> None:
@@ -647,7 +650,7 @@ def test_a_card_with_two_identities_is_left_alone(
     assert team.sync(team.a) == 0
     assert "[WARN]" in capsys.readouterr().err
     assert card["values"]["Status"] == "In review"
-    assert len(team.gh.items) == 3  # no new card for 1.1 nor 1.2
+    assert len(team.gh.items) == 5  # no new card for 1.1 nor 1.2
     assert team.gh.writes == []
 
 
@@ -758,7 +761,7 @@ def test_two_markers_of_one_task_with_two_branches_conflict(
     capsys.readouterr()
     assert team.sync(team.a) == 0
     assert "[WARN]" in capsys.readouterr().err
-    assert team.gh.writes == [] and len(team.gh.items) == 3
+    assert team.gh.writes == [] and len(team.gh.items) == 5
 
 
 def test_an_untracked_legacy_map_gets_its_ignore_file_back(team: Team) -> None:

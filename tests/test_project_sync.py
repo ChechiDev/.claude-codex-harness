@@ -47,6 +47,7 @@ class FakeGitHub:
     timeout_at_write: int | None = None
     lose_create_answer: bool = False  # create the item, then time out (answer lost)
     graphql_errors: bool = False
+    new_on_top: bool = False  # a new draft lands first (GitHub does not say where)
     calls: list[list[str]] = field(default_factory=list)
     timeouts: list[float] = field(default_factory=list)
     fields: list[dict[str, Any]] = field(default_factory=list)
@@ -67,7 +68,22 @@ class FakeGitHub:
     # helpers for assertions
     @property
     def writes(self) -> list[list[str]]:
-        return [c for c in self.calls if len(c) > 2 and c[1] == "project" and c[2] in WRITE_VERBS]
+        edits = [c for c in self.calls if len(c) > 2 and c[1] == "project" and c[2] in WRITE_VERBS]
+        return [*edits, *self.moves]
+
+    @property
+    def moves(self) -> list[list[str]]:
+        """The position writes (GraphQL updateProjectV2ItemPosition)."""
+        return [c for c in self.calls if c[1:3] == ["api", "graphql"] and _moving(c)]
+
+    @property
+    def order(self) -> list[str]:
+        """The Project's items in their position (the order a view without sort shows)."""
+        return list(self.items)
+
+    def plan_order(self) -> list[str]:
+        """The Plan ID of every item, in the Project's order."""
+        return [str(self.items[i]["values"].get("Plan ID")) for i in self.order]
 
     def field_named(self, name: str) -> dict[str, Any]:
         return next(f for f in self.fields if f["name"] == name)
@@ -85,7 +101,7 @@ class FakeGitHub:
         args = list(argv)
         self.calls.append(args)
         self.timeouts.append(timeout)
-        if len(args) > 2 and args[1] == "project" and args[2] in WRITE_VERBS:
+        if (len(args) > 2 and args[1] == "project" and args[2] in WRITE_VERBS) or _moving(args):
             n = len(self.writes)
             if self.timeout_at_write == n:
                 raise subprocess.TimeoutExpired(args, timeout)
@@ -115,11 +131,14 @@ class FakeGitHub:
         for flag, value in zip(args[::2], args[1::2], strict=True):
             key, _, val = value.partition("=")
             pairs[key] = (flag, val)
+        if _moving(["api", "graphql", *args]):
+            return self._move(pairs)
         assert pairs["owner"] == ("-f", "acme")
         assert pairs["number"] == ("-F", "7")
         assert "query" in pairs
         start = int(pairs["cursor"][1]) if "cursor" in pairs else 0
-        ids = sorted(self.items)
+        assert "orderBy: {field: POSITION, direction: ASC}" in pairs["query"][1]
+        ids = self.order
         page = ids[start : start + self.page_size]
         more = start + self.page_size < len(ids)
         nodes = [self._node(self.items[i]) for i in page]
@@ -179,6 +198,22 @@ class FakeGitHub:
             "fieldValues": {"pageInfo": {"hasNextPage": False}, "nodes": values},
         }
 
+    def _move(self, pairs: dict[str, tuple[str, str]]) -> project_sync.Result:
+        """updateProjectV2ItemPosition: the item right after `after`, or first without it."""
+        assert all(flag == "-f" for flag, _ in pairs.values())
+        assert pairs["project"][1] == "PVT_7"
+        item = pairs["item"][1]
+        after = pairs["after"][1] if "after" in pairs else None
+        assert item in self.items and item != after and (after is None or after in self.items)
+        moved = self.items.pop(item)
+        ids = list(self.items)
+        at = ids.index(after) + 1 if after is not None else 0
+        ids.insert(at, item)
+        everything = {**self.items, item: moved}
+        self.items = {i: everything[i] for i in ids}
+        answer = {"data": {"updateProjectV2ItemPosition": {"clientMutationId": None}}}
+        return project_sync.Result(0, json.dumps(answer), "")
+
     def _field_create(self, args: list[str]) -> project_sync.Result:
         assert args[0] == "7" and _opt(args, "owner") == "acme"
         name, kind = _opt(args, "name"), _opt(args, "data-type")
@@ -202,6 +237,8 @@ class FakeGitHub:
             "body": _opt(args, "body") or "",
             "values": {},
         }
+        if self.new_on_top:
+            self.items = {item_id: self.items.pop(item_id), **self.items}
         if self.lose_create_answer:
             self.lose_create_answer = False
             raise subprocess.TimeoutExpired(["gh"], 30)
@@ -231,6 +268,10 @@ class FakeGitHub:
         else:
             item["values"][name] = _opt(args, "text")
         return project_sync.Result(0, "{}", "")
+
+
+def _moving(call: Sequence[str]) -> bool:
+    return any(a.startswith("query=") and "updateProjectV2ItemPosition" in a for a in call)
 
 
 # ── a project on disk ────────────────────────────────────────────────────────
@@ -419,8 +460,9 @@ def test_first_sync_creates_fields_and_items(project: Path) -> None:
     assert gh.field_named("Level")["options"] == [
         {"id": "O_Level_Phase", "name": "Phase"},
         {"id": "O_Level_Task", "name": "Task"},
+        {"id": "O_Level_Subtask", "name": "Subtask"},
     ]
-    assert len(gh.items) == 4  # phases 01, 02 and tasks 1.1, 1.2; no subtask items
+    assert len(gh.items) == 7  # phases 01, 02, tasks 1.1, 1.2 and their 3 subtasks
     p1, t11, t12, p2 = gh.one("01"), gh.one("1.1"), gh.one("1.2"), gh.one("02")
     assert p1["title"] == "Phase 01 — Foundations"
     assert p1["values"] == {
@@ -444,7 +486,15 @@ def test_first_sync_creates_fields_and_items(project: Path) -> None:
     assert p2["values"]["Status"] == "Planned"
     assert "Subtasks" not in p2["values"]
     entries = _map(project)
-    assert sorted(e["plan_id"] for e in entries) == ["01", "02", "1.1", "1.2"]
+    assert sorted(e["plan_id"] for e in entries) == [
+        "01",
+        "02",
+        "1.1",
+        "1.1.1",
+        "1.1.2",
+        "1.2",
+        "1.2.1",
+    ]
     assert all(e["project"] == "acme/7" and not e["superseded"] for e in entries)
     t11_entry = next(e for e in entries if e["plan_id"] == "1.1")
     assert t11_entry["item"] == t11["id"] and t11_entry["branch"] == "feat/1.1-parser"
@@ -483,7 +533,10 @@ def test_status_change_edits_only_what_changed(project: Path) -> None:
     assert t11["values"]["Subtasks"] == "2/2"
     assert "- [x] 1.1.2 Sub 1.1.2" in t11["body"]
     touched = {_opt(c, "id") for c in gh.writes}
-    assert touched <= {t11["id"], t11["content_id"], gh.one("01")["id"], gh.one("01")["content_id"]}
+    s112 = gh.one("1.1.2")  # its subtask's row too, now Done
+    assert s112["values"]["Status"] == "Done"
+    allowed = {t11["id"], t11["content_id"], gh.one("01")["id"], gh.one("01")["content_id"]}
+    assert touched <= allowed | {s112["id"]}
     assert all(c[2] == "item-edit" for c in gh.writes)
 
 
@@ -697,8 +750,16 @@ def test_replan_renumbered_pairs_by_title(project: Path) -> None:
     assert gh.one("1.3")["id"] == graph
     lexer = gh.one("1.1")
     assert lexer["id"] not in (parser, graph) and lexer["title"] == "1.1 Lexer"
-    assert len(gh.items) == 5
-    assert not any(i["values"].get("Status") == "Superseded" for i in gh.items.values())
+    cards = [i for i in gh.items.values() if i["values"]["Level"] in ("Phase", "Task")]
+    assert len(cards) == 5
+    assert not any(i["values"].get("Status") == "Superseded" for i in cards)
+    # a subtask pairs only under its own task's card, by its title ("Sub <id>" here,
+    # none kept): the old ones are Superseded, the new ones get cards, Lexer's too
+    subs = [i for i in gh.items.values() if i not in cards]
+    live = sorted(i["values"]["Plan ID"] for i in subs if i["values"]["Status"] != "Superseded")
+    dead = sorted(i["values"]["Plan ID"] for i in subs if i["values"]["Status"] == "Superseded")
+    assert live == ["1.1.1", "1.2.1", "1.2.2", "1.3.1"]
+    assert dead == ["1.1.1", "1.1.2", "1.2.1"]
     entry = next(e for e in _map(project) if e["item"] == parser)
     assert entry["plan_id"] == "1.2"
 
@@ -728,7 +789,7 @@ def test_replan_pairs_by_branch_before_title(project: Path) -> None:
     assert _run(gh) == 0
     assert gh.one("1.1")["id"] == parser
     assert gh.one("1.1")["title"] == "1.1 Tokenizer and parser"
-    assert len(gh.items) == 4
+    assert len(gh.items) == 7
 
 
 def test_replan_unmatched_item_is_superseded_not_deleted(project: Path) -> None:
@@ -786,7 +847,7 @@ def test_map_entries_of_another_project_are_left_alone(project: Path) -> None:
     gh = FakeGitHub()
     assert _run(gh) == 0
     assert json.loads((folder / "PVTI_other.json").read_text()) == other
-    assert len(gh.items) == 4
+    assert len(gh.items) == 7
 
 
 def test_corrupt_map_entry_fails_closed(project: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -820,7 +881,7 @@ def test_gh_failure_midway_keeps_the_map_and_the_next_run_resumes(
     assert mapped == set(gh.items)  # every created item is in the map
     gh.fail_at_write = gh.timeout_at_write = None
     assert _run(gh) == 0
-    assert len(gh.items) == 4  # no duplicates
+    assert len(gh.items) == 7  # no duplicates
     assert gh.one("1.1")["values"]["Status"] == "In progress"
     gh.calls.clear()
     assert _run(gh) == 0
@@ -1003,7 +1064,7 @@ def test_make_target_with_flags_and_fake_gh(tmp_path: Path) -> None:
     assert not (root / MAP_DIR).exists()
     res = _make(root, "project-sync")
     assert res.returncode == 0, res.stdout + res.stderr
-    assert len(json.loads(state.read_text())["items"]) == 4
+    assert len(json.loads(state.read_text())["items"]) == 7
     log_before = len(json.loads(state.read_text())["log"])
     res = _make(root, "project-sync")
     assert res.returncode == 0, res.stdout + res.stderr
@@ -1024,7 +1085,7 @@ def test_lost_create_answer_is_adopted_not_duplicated(project: Path) -> None:
     assert _run(gh) == 1
     assert len(gh.items) == 1 and _map(project) == []  # created on GitHub, not in the map
     assert _run(gh) == 0
-    assert len(gh.items) == 4
+    assert len(gh.items) == 7
     assert {e["item"] for e in _map(project)} == set(gh.items)
 
 
@@ -1035,9 +1096,9 @@ def test_map_missing_on_another_machine_adopts_existing_items(project: Path) -> 
         path.unlink()
     gh.calls.clear()
     assert _run(gh) == 0
-    assert len(gh.items) == 4
+    assert len(gh.items) == 7
     assert gh.writes == []  # the map is rebuilt from the bodies' markers, nothing rewritten
-    assert len(_map(project)) == 4
+    assert len(_map(project)) == 7
 
 
 def test_two_unmapped_items_for_one_unit_warn_and_are_left_alone(
@@ -1157,7 +1218,7 @@ def test_owner_case_change_keeps_the_items(project: Path) -> None:
         entry_path.write_text(json.dumps(data))
     gh.calls.clear()
     assert _run(gh) == 0
-    assert gh.writes == [] and len(gh.items) == 4
+    assert gh.writes == [] and len(gh.items) == 7
 
 
 def test_merge_commit_on_another_branch_does_not_close_the_task(project: Path) -> None:

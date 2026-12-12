@@ -180,10 +180,12 @@ def test_gates_mirror_the_plan_and_the_map_stays_local(tmp_path: Path) -> None:
         assert "project-sync:" in cycle.outputs[name], cycle.outputs[name]
         assert not WARN.search(cycle.outputs[name]), cycle.outputs[name]
     items = cycle.by_plan_id()
-    assert set(items) == {"01", "1.1"}
+    assert set(items) == {"01", "1.1", SID}  # the subtask is a row of its own
     assert items["1.1"]["values"]["Gate"] == f"code {SID}: APPROVED"
+    assert items[SID]["values"]["Gate"] == f"code {SID}: APPROVED"
+    assert items[SID]["values"]["Level"] == "Subtask"
     mapped = sorted(p.name for p in (cycle.project.root / MAP).glob("*.json"))
-    assert len(mapped) == 2
+    assert len(mapped) == 3
     assert (cycle.project.root / MAP / ".gitignore").read_text() == "*\n"
 
     cycle.gate("doc", SID)
@@ -273,6 +275,7 @@ def test_a_second_clone_never_moves_the_first_ones_task_back(tmp_path: Path) -> 
     branch = git(a, "branch", "--show-current").strip()
     git(a, "push", "-q", "origin", branch)
     before = cycle.by_plan_id()["1.1"]["values"]
+    before_sub = cycle.by_plan_id()[SID]["values"]
     assert before["Status"] == "In progress" and before["Gate"] == f"code {SID}: APPROVED"
 
     # B: another clone, its own branch, an older view of task 1.1 (nothing done yet)
@@ -288,6 +291,7 @@ def test_a_second_clone_never_moves_the_first_ones_task_back(tmp_path: Path) -> 
     res = b.run("make", "-s", "--no-print-directory", "project-sync")
     assert res.returncode == 0, res.stdout + res.stderr
     assert cycle.by_plan_id()["1.1"]["values"] == before  # A's task: not B's to move back
-    assert len(list((b.root / MAP).glob("*.json"))) == 2  # B's own memory, no duplicate card
-    assert set(cycle.by_plan_id()) == {"01", "1.1"}
+    assert cycle.by_plan_id()[SID]["values"] == before_sub  # nor its subtask's row
+    assert len(list((b.root / MAP).glob("*.json"))) == 3  # B's own memory, no duplicate card
+    assert set(cycle.by_plan_id()) == {"01", "1.1", SID}
     assert git(b, "status", "--porcelain", "--untracked-files=all", "--", MAP) == ""
