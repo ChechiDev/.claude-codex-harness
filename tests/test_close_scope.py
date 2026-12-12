@@ -138,6 +138,39 @@ def test_deletions(repo: Path) -> None:
     assert cs.check(repo, "1.1.1", _leaf()).disallowed == ("src/pkg/other.py",)
 
 
+def test_the_close_commits_declared_deletions(repo: Path) -> None:
+    """Issue #134: a declared file removed with `rm` (unstaged) or `git rm` (staged)
+    reaches the close commit the way review_with_codex.sh stages it."""
+    files = ["src/pkg/user.py", "src/pkg/other.py"]
+    features = {
+        "features": [
+            {
+                "id": "1.1",
+                "phase": "01",
+                "subtasks": [{**_leaf(files=files), "status": "in_progress"}],
+            }
+        ]
+    }
+    (repo / "feature_list.json").write_text(json.dumps(features), encoding="utf-8")
+    _git(repo, "add", "feature_list.json")
+    _git(repo, "commit", "-q", "-m", "plan")
+    (repo / "src/pkg/user.py").unlink()
+    _git(repo, "rm", "-q", "src/pkg/other.py")
+    assert _cli(repo, "check", "1.1.1").returncode == 0
+    res = _cli(repo, "files", "1.1.1")
+    assert res.returncode == 0, res.stderr
+    scope = repo / ".git" / "scope"
+    scope.write_text(res.stdout, encoding="utf-8")
+    if res.stdout:
+        _git(repo, "add", "-A", f"--pathspec-from-file={scope}", "--pathspec-file-nul")
+    _git(repo, "commit", "-q", "-m", "close [1.1.1]")
+    assert _git(repo, "show", "--name-status", "--format=", "HEAD").split("\n")[:2] == [
+        "D\tsrc/pkg/other.py",
+        "D\tsrc/pkg/user.py",
+    ]
+    assert _git(repo, "status", "--porcelain") == ""
+
+
 def test_staged_deletion_of_foreign_file(repo: Path) -> None:
     _git(repo, "rm", "-q", "README.md")
     report = cs.check(repo, "1.1.1", _leaf())
