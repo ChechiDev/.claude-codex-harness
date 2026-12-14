@@ -109,9 +109,10 @@ def _clear_stop_cache(repo: Path) -> None:
 
 
 def _toolkit_rel(link: Path, toolkit: Path) -> Path | None:
-    """Target of link relative to the toolkit, or None if it points elsewhere."""
-    raw = Path(os.readlink(link))
-    target = Path(os.path.normpath(raw if raw.is_absolute() else link.parent / raw))
+    """Target of link relative to the toolkit, or None if it points elsewhere: the end of
+    its whole chain (the portable shape goes through .harness/toolkit; a hop that leaves
+    the toolkit later counts as leaving it)."""
+    target = Path(os.path.realpath(link))
     for base in (toolkit, toolkit.resolve()):
         if target.is_relative_to(base):
             return target.relative_to(base)

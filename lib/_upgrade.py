@@ -8,7 +8,10 @@ migration they reach every project through the harness/ symlink.
 
 Usage: python3 _upgrade.py migrate <project> [--apply [--yes]]
        python3 _upgrade.py rollback <project> <migration> [--apply [--yes]]
-       (install.sh <project> --migrate | --rollback <migration> [--apply] [--yes])
+       python3 _upgrade.py link <project>
+       python3 _upgrade.py migrate-links <project> [--apply [--yes]]
+       (install.sh <project> --migrate | --rollback <migration> [--apply] [--yes]
+        | --link | --migrate-links [--apply] [--yes])
 
 Without --apply it is a dry-run: it prints the diff and writes nothing. It never
 creates, deletes or retargets a link: the expected links must already exist. An
@@ -25,6 +28,16 @@ and every other target from the project Makefile, or the Makefile is restored.
 CLAUDE.md gains `@harness/WORKFLOW.md`, AGENTS.md a pointer to it, and
 docs/plan/issues/README.md turns the issues lane on; nothing else
 of the project is touched. Running it again changes nothing.
+
+Links (portable across machines and logins): the five harness links are versioned
+RELATIVE to one machine-local anchor, .harness/toolkit -> <toolkit> (ignored by
+git), e.g. `harness -> .harness/toolkit/lib`. `link` (install.sh --link, make
+harness-link) creates what a clone lacks on this machine: the anchor, and any link
+git does not track, each kept out of git (.gitignore or info/exclude) so the tree
+stays clean; a tracked link is never rewritten there. `migrate-links` moves a
+project whose links were versioned with one machine's absolute paths to the
+relative shape: a dry-run unless --apply (human-only; --yes skips the question);
+the human then commits it, and every other clone runs `make harness-link` once.
 """
 
 from __future__ import annotations
@@ -35,19 +48,23 @@ import hashlib
 import json
 import os
 import re
+import secrets
+import shlex
 import shutil
 import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
+import _changelog
 import _templates
 from _status import say
 
 TOOLKIT = Path(__file__).resolve().parents[1]
 HARNESS_MK = TOOLKIT / "lib" / "harness.mk"
-# Links install.sh creates (directory shape); verified by the migration, never written.
+# Links install.sh creates (directory shape): link path -> toolkit entry. Versioned
+# relative to ANCHOR (see link_target()); the migration only verifies them.
 LINKS = {
     ".claude/agents": "agents",
     ".claude/codex": "codex",
@@ -55,6 +72,8 @@ LINKS = {
     ".claude/settings.json": "settings.json",
     "harness": "lib",
 }
+# The one machine-local entry: this clone's link to this machine's toolkit.
+ANCHOR = ".harness/toolkit"
 RECORD = Path(".harness/templates.json")
 MIGRATIONS = Path(".harness/migrations")
 MIGRATION_LEVEL_RECORDED = 0  # level a migration by this toolkit leaves the project at
@@ -68,6 +87,30 @@ INCLUDE = "include harness/harness.mk"
 # Where harness/ is missing (a CI checkout, a new machine) only the harness targets
 # fail; the project's own targets still run (an $(error) here would stop them all).
 GUARD = (
+    "\n# Harness targets, shared by every project (keep this block last). harness/ is a\n"
+    "# link to this machine's toolkit: where it is not linked (a CI checkout, a new clone\n"
+    "# or machine) only these targets fail, the project's own targets above still run,\n"
+    "# and `make harness-link` links this clone (HARNESS_HOME: where the toolkit lives).\n"
+    "ifneq ($(wildcard harness/harness.mk),)\n"
+    f"{INCLUDE}\n"
+    "else\n"
+    "HARNESS_HOME ?= $(HOME)/.claude-codex-harness\n"
+    ".PHONY: plan status check issue issue-start issue-new harness-link\n"
+    "plan status check issue issue-start issue-new:\n"
+    '\t@echo "harness/ is not linked on this machine: run make harness-link'
+    ' (toolkit: $(HARNESS_HOME); elsewhere: make harness-link HARNESS_HOME=<toolkit>)"'
+    " >&2; exit 1\n"
+    "harness-link:\n"
+    '\t@if [ -n "$${CLAUDECODE:-}$${CLAUDE_CODE_ENTRYPOINT:-}$${CODEX_SANDBOX:-}'
+    '$${CODEX_SANDBOX_NETWORK_DISABLED:-}" ]; then echo "make harness-link is the human\'s:'
+    ' refused inside an agent session" >&2; exit 1; fi\n'
+    '\t@[ -f "$(HARNESS_HOME)/install.sh" ] || { echo "no harness toolkit at $(HARNESS_HOME):'
+    ' clone it there, or run make harness-link HARNESS_HOME=<toolkit>" >&2; exit 1; }\n'
+    '\t@bash "$(HARNESS_HOME)/install.sh" "$(CURDIR)" --link\n'
+    "endif\n"
+)
+# The second shape: its fallback named no command that links a clone.
+GUARD_V2 = (
     "\n# Harness targets, shared by every project (keep this block last). harness/ is a\n"
     "# per-machine symlink: where it is missing (a CI checkout, a new machine) only these\n"
     "# targets fail; the project's own targets above still run.\n"
@@ -87,6 +130,7 @@ LEGACY_GUARD = (
     "endif\n"
     f"{INCLUDE}\n"
 )
+LEGACY_GUARDS = (GUARD_V2, LEGACY_GUARD)
 IMPORT = "@harness/WORKFLOW.md"
 POINTER = (
     "\n> Shared workflow, the same in every project (leader role, gates, issues lane):\n"
@@ -219,15 +263,16 @@ def migrated_makefile(text: str, python_lint: bool = False) -> str | None:
     original = text
     if python_lint:
         text = _upgraded_lint(text)
-    if LEGACY_GUARD in text:
-        text = text.replace(LEGACY_GUARD, GUARD)
-        if text.splitlines() and not any(
-            name in _harness_recipes() for name in _blocks(text.splitlines())
-        ):
-            return text
+    for legacy in LEGACY_GUARDS:
+        text = text.replace(legacy, GUARD)
     lines = text.splitlines()
     shared = _harness_recipes()
-    blocks = {name: b for name, b in _blocks(lines).items() if name in shared}
+    guard = _guard_lines(lines)
+    blocks = {
+        name: outside
+        for name, bs in _blocks(lines).items()
+        if name in shared and (outside := [b for b in bs if b[1] not in guard])
+    }
     custom = [
         name
         for name, bs in blocks.items()
@@ -247,6 +292,16 @@ def migrated_makefile(text: str, python_lint: bool = False) -> str | None:
     kept = [line for i, line in enumerate(lines) if i not in drop]
     body = "\n".join(kept).rstrip("\n") + "\n"
     return body if INCLUDE in kept else body + GUARD
+
+
+def _guard_lines(lines: list[str]) -> set[int]:
+    """Indexes of the lines of the GUARD block: its fallback rules are not copies."""
+    guard = GUARD.strip("\n").splitlines()
+    n = len(guard)
+    for i in range(len(lines) - n + 1):
+        if lines[i : i + n] == guard:
+            return set(range(i, i + n))
+    return set()
 
 
 def _origins(root: Path) -> dict[str, str]:
@@ -397,8 +452,6 @@ def check_level(root: Path) -> int:
 
 def _check_changelog(root: Path) -> None:
     """The changelog (docs/design/releases.md): one WARN until the human activates it."""
-    import _changelog  # lazy: only the level check needs it
-
     if _changelog.activated(root):
         say("OK", "changelog activated (CHANGELOG.md, changelog.d/)")
     else:
@@ -532,9 +585,534 @@ def check_links(root: Path) -> None:
             wrong.append(f"{rel}: points to {os.readlink(path)} (expected {target})")
     if wrong:
         raise MigrationError(
-            "; ".join(wrong) + f" -- fix the links first (bash {TOOLKIT}/install.sh {root}),"
-            " the migration never changes links"
+            "; ".join(wrong) + f" -- fix the links first (make harness-link, or bash "
+            f"{TOOLKIT}/install.sh {root} --link), the migration never changes links"
         )
+
+
+# ── portable links: one anchor per clone (fix/portable-links) ────────────────
+
+
+def link_target(rel: str) -> str:
+    """The target `rel` has in every clone: relative, through the anchor."""
+    return os.path.relpath(f"{ANCHOR}/{LINKS[rel]}", os.path.dirname(rel) or ".")
+
+
+def _in_repo(root: Path) -> bool:
+    """Inside a git work tree. Only "not a git repository" means outside: any other
+    error (dubious ownership, a broken .git) stops the command."""
+    res = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--git-dir"],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode == 0:
+        return True
+    if "not a git repository (or any" in res.stderr:  # discovery found none (no GIT_DIR)
+        return False
+    raise MigrationError(f"git fails here ({res.stderr.strip()}); nothing was changed")
+
+
+def _tracked(root: Path, rel: str) -> bool:
+    """Tracked by git; outside a repo nothing is. A git error stops the command: a
+    misread index would let it rewrite a tracked link."""
+    if not _in_repo(root):
+        return False
+    res = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "-z", "--", rel],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise MigrationError(f"git cannot list {rel} ({res.stderr.strip()}); nothing was changed")
+    return bool(res.stdout)
+
+
+def _check_link_dirs(root: Path) -> None:
+    """Refuse the toolkit itself, a linked .harness/ or .claude/ (writes would land
+    outside the project) and a tracked anchor (one machine's path, shared)."""
+    if root.resolve() == TOOLKIT.resolve():
+        raise MigrationError("the target cannot be the toolkit itself; nothing was changed")
+    if not root.is_dir():
+        raise MigrationError(f"{root} is not a directory (the project's clone)")
+    for rel in (".harness", ".claude"):
+        if (root / rel).is_symlink():
+            raise MigrationError(f"{rel} is a link; refusing (nothing was changed)")
+        if os.path.lexists(root / rel) and not (root / rel).is_dir():
+            raise MigrationError(f"{rel} is not a directory; refusing (nothing was changed)")
+    if _tracked(root, ANCHOR):
+        raise MigrationError(
+            f"{ANCHOR} is tracked by git (one machine's path, shared with every clone): "
+            f"untrack it (git rm --cached {ANCHOR}) and commit, then re-run; nothing was changed"
+        )
+    expected_links(root)  # the per-skill shape is refused there
+
+
+def _require_human(what: str) -> None:
+    """A defence behind the Bash guard, which cannot see an indirect call (a Makefile
+    recipe, a copy of this script)."""
+    agent = next((var for var in _changelog.AGENT_ENV if os.environ.get(var)), None)
+    if agent is not None:
+        raise MigrationError(
+            f"{what} is the human's: refused inside an agent session ({agent} is set). "
+            "Run it from your own terminal"
+        )
+
+
+def _is_link_to(path: Path, target: str) -> bool:
+    return path.is_symlink() and os.readlink(path) == target
+
+
+def _make_link(path: Path, target: str) -> None:
+    """Atomically (re)point `path` at `target` (a link is replaced, never followed),
+    through a temporary name of its own (never another file's)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.link-{os.getpid()}-{secrets.token_hex(4)}")
+    tmp.symlink_to(target)  # raises if the name exists: nothing else is touched
+    try:
+        os.replace(tmp, path)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _not_links(root: Path, rels: list[str]) -> None:
+    real = [rel for rel in rels if os.path.lexists(root / rel) and not (root / rel).is_symlink()]
+    if real:
+        raise MigrationError(
+            f"{', '.join(real)}: not a link (a real file or directory); move it away, then "
+            "re-run. Nothing was changed"
+        )
+
+
+def _ignored(root: Path, rel: str) -> bool:
+    """Git's effective decision (every ignore source, negations included)."""
+    res = subprocess.run(
+        ["git", "-C", str(root), "check-ignore", "-q", "--", rel], capture_output=True
+    )
+    return res.returncode == 0
+
+
+def _exclude_local(root: Path, rels: list[str]) -> list[str]:
+    """Keep each untracked `rel` out of git: info/exclude unless an ignore rule already
+    covers it. Returns the entries it added."""
+    target = exclude_target(root)
+    if target is None:
+        return []
+    path, entry = target
+    prefix = entry[: -len(IGNORE_ENTRY)]
+    text = path.read_text("utf-8") if path.is_file() else ""
+    added = [
+        f"{prefix}{rel}"
+        for rel in rels
+        if not _ignored(root, rel) and f"{prefix}{rel}" not in text.splitlines()
+    ]
+    if added:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        sep = "" if not text or text.endswith("\n") else "\n"
+        path.write_text(text + sep + "".join(f"{line}\n" for line in added), "utf-8")
+    return added
+
+
+def _visible(root: Path, rels: list[str]) -> list[str]:
+    """The machine-local entries git would still show (a .gitignore negation)."""
+    if not _in_repo(root):
+        return []
+    return [rel for rel in rels if not _ignored(root, rel)]
+
+
+def _stale_tracked(root: Path) -> list[str]:
+    """Tracked links whose target is not the portable one (an absolute path, mostly)."""
+    return [
+        rel
+        for rel in LINKS
+        if _tracked(root, rel) and not _is_link_to(root / rel, link_target(rel))
+    ]
+
+
+def _migrate_links_hint(root: Path) -> str:
+    return (
+        f"run once bash {TOOLKIT}/install.sh {root} --migrate-links (dry-run), then with "
+        "--apply, and commit it"
+    )
+
+
+def link(root: Path, installer: bool = False) -> int:
+    """Link this clone to this toolkit: the anchor plus every link git does not track.
+    installer: install.sh's own step, which writes the ignore entries itself."""
+    what = "linking a clone to a toolkit (make harness-link)"
+    if not installer:
+        _require_human(what)
+    _check_link_dirs(root)
+    stale = _stale_tracked(root)
+    local = [rel for rel in LINKS if rel not in stale and not _tracked(root, rel)]
+    _not_links(root, [*local, ANCHOR])
+    changed = [rel for rel in local if not _is_link_to(root / rel, link_target(rel))]
+    anchor = root / ANCHOR
+    if any(os.path.lexists(root / rel) for rel in changed) or (
+        anchor.is_symlink() and anchor.resolve() != TOOLKIT.resolve()
+    ):
+        _require_human(what)  # a fresh install only creates; retargeting is the human's
+    for rel in changed:
+        _make_link(root / rel, link_target(rel))
+    anchored = (root / ANCHOR).is_symlink() and (root / ANCHOR).resolve() == TOOLKIT.resolve()
+    if not anchored:
+        _make_link(root / ANCHOR, str(TOOLKIT))
+        changed.append(ANCHOR)
+    if installer:
+        return 0
+    return _link_report(root, local, changed, stale)
+
+
+def _link_report(root: Path, local: list[str], changed: list[str], stale: list[str]) -> int:
+    excluded = _exclude_local(root, [*local, ANCHOR])
+    if excluded:
+        say("OK", f"kept out of git locally (info/exclude): {', '.join(excluded)}")
+    say(
+        "OK",
+        f"linked to {TOOLKIT}: {', '.join(changed)}" if changed else f"already linked to {TOOLKIT}",
+    )
+    visible = _visible(root, [*local, ANCHOR])
+    if visible:
+        say(
+            "FAIL",
+            f"git still shows {', '.join(visible)} (an ignore rule re-includes it): drop "
+            "that rule, then re-run",
+            sys.stderr,
+        )
+        return 1
+    broken = [rel for rel in stale if (root / rel).resolve() != (TOOLKIT / LINKS[rel]).resolve()]
+    if broken:
+        say(
+            "FAIL",
+            f"versioned with another machine's absolute path, broken here: {', '.join(broken)}"
+            f" (never rewritten by a link); {_migrate_links_hint(root)}",
+            sys.stderr,
+        )
+        return 1
+    if stale:
+        say(
+            "WARN",
+            f"versioned with this machine's absolute path: {', '.join(stale)} (they break on "
+            f"every other clone, machine or login); {_migrate_links_hint(root)}",
+        )
+    return 0
+
+
+def _raw_target(path: Path) -> str:
+    return os.readlink(path) if path.is_symlink() else "(missing)"
+
+
+def _ignores_anchor(root: Path) -> bool:
+    """The project's COMMITTED .gitignore names the anchor (what every clone gets; a
+    dir-only `x/` does not match a link)."""
+    return _names_anchor(_git(root, "show", "HEAD:./.gitignore") or "")
+
+
+def _names_anchor(text: str) -> bool:
+    return bool({ANCHOR, f"/{ANCHOR}"} & {line.strip() for line in text.splitlines()})
+
+
+def _uncommitted(root: Path, rels: list[str]) -> list[str]:
+    if not rels:
+        return []  # `git status --` with no path would list the whole tree
+    res = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=all",
+            "--ignored=matching",
+            "--",
+            *rels,
+        ],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise MigrationError(f"git status fails ({res.stderr.strip()}); nothing was changed")
+    prefix = _git(root, "rev-parse", "--show-prefix") or ""  # git prints repo-root paths
+    return [entry[3:].removeprefix(prefix) for entry in res.stdout.split("\0") if entry]
+
+
+def _undo(root: Path, undo: list[tuple[str, str | bytes | None]]) -> list[str]:
+    """Put back each changed entry, newest first: a link's old target, .gitignore's old
+    bytes, or None (it did not exist). Returns the ones that could not be restored."""
+    failed = []
+    for rel, old in reversed(undo):
+        if not _undo_one(root / rel, old):
+            failed.append(rel)
+    return failed
+
+
+def _undo_one(path: Path, old: str | bytes | None) -> bool:
+    try:
+        if old is None:
+            path.unlink(missing_ok=True)
+        elif isinstance(old, bytes):
+            path.write_bytes(old)
+        else:
+            _make_link(path, old)
+    except OSError:
+        return False
+    return True
+
+
+def _write_portable(root: Path, stale: list[str], gitignore: bool) -> None:
+    """Retarget every stale link, ignore the anchor and create it; on any error put back
+    exactly what was changed (all or nothing), naming anything that could not be."""
+    undo: list[tuple[str, str | bytes | None]] = []
+    ignore = root / ".gitignore"
+    anchor = root / ANCHOR
+    try:
+        for rel in stale:
+            old_target = os.readlink(root / rel) if (root / rel).is_symlink() else None
+            _make_link(root / rel, link_target(rel))  # atomic: recorded once it is done
+            undo.append((rel, old_target))
+        if gitignore:
+            old = ignore.read_bytes() if ignore.is_file() else None
+            undo.append((".gitignore", old))  # before: a failed write may leave it partial
+            sep = b"" if not old or old.endswith(b"\n") else b"\n"
+            ignore.write_bytes((old or b"") + sep + f"{ANCHOR}\n".encode())
+        old_anchor = os.readlink(anchor) if anchor.is_symlink() else None
+        _make_link(anchor, str(TOOLKIT))
+        undo.append((ANCHOR, old_anchor))
+    except OSError as exc:
+        raise _undone(root, undo, str(exc)) from exc
+    if not _ignored(root, ANCHOR):
+        raise _undone(root, undo, f"git still shows {ANCHOR} (an ignore rule re-includes it)")
+
+
+def _undone(root: Path, undo: list[tuple[str, str | bytes | None]], why: str) -> MigrationError:
+    """Undo every change and say how it went."""
+    failed = _undo(root, undo)
+    if failed:
+        return MigrationError(
+            f"{why}; put back all but these, fix them by hand: {', '.join(failed)}"
+        )
+    return MigrationError(f"{why}; every change put back")
+
+
+def _guard_note(root: Path) -> str | None:
+    """Every other clone is told to run `make harness-link`: unless the committed Makefile
+    carries the current harness block (whose fallback offers it), --migrate must move it
+    too, in the same commit. It runs after this one: its own check needs links that
+    resolve here, which this migration provides (a customised block is the project's)."""
+    committed = _git(root, "show", "HEAD:./Makefile")
+    if committed is None and not os.path.lexists(root / "Makefile"):
+        return None  # no Makefile at all: nothing offers harness targets to fall back from
+    if GUARD.strip("\n") in (committed or ""):
+        return None
+    path = root / "Makefile"
+    if path.is_file() and GUARD.strip("\n") in path.read_text("utf-8"):
+        return "the Makefile is migrated here but not committed: commit it together with these"
+    return (
+        "the committed Makefile lacks the current harness block, whose fallback offers make "
+        "harness-link to every other clone: after this, run bash "
+        f"{TOOLKIT}/install.sh {root} --migrate (dry-run, then --apply) and commit its files "
+        "together with these"
+    )
+
+
+class _LinksPlan(NamedTuple):  # a NamedTuple: tests load this module without sys.modules
+    stale: list[str]  # tracked links this run retargets
+    gitignore: bool  # this run appends the anchor rule to .gitignore
+    writes: list[str]  # what this run writes (checked clean first)
+    files: list[str]  # what the commit must carry
+
+
+def _links_plan(root: Path) -> _LinksPlan:
+    """Check the project and work out the migration (raises, writes nothing)."""
+    _check_link_dirs(root)
+    ignore = root / ".gitignore"
+    if ignore.is_symlink() or (os.path.lexists(ignore) and not ignore.is_file()):
+        raise MigrationError(".gitignore is not a regular file; refusing (nothing was changed)")
+    stale = _stale_tracked(root)
+    _not_links(root, [*LINKS, ANCHOR])  # the untracked ones too: link() makes them after
+    tracked = any(_tracked(root, rel) for rel in LINKS)
+    in_tree = ignore.is_file() and _names_anchor(ignore.read_text("utf-8"))
+    if tracked and in_tree and not _ignored(root, ANCHOR):
+        raise MigrationError(
+            f".gitignore names {ANCHOR} but a later rule re-includes it: drop that rule, then "
+            "re-run; nothing was changed"
+        )
+    gitignore = tracked and not in_tree
+    # The commit carries the stale links, .gitignore while HEAD's lacks the rule or this
+    # run writes it, and any link already moved here but not committed.
+    head_rule = _ignores_anchor(root)
+    writes = [*stale, *([".gitignore"] if tracked and (gitignore or not head_rule) else [])]
+    moved = [rel for rel in LINKS if rel not in stale and _retargeted_since_head(root, rel)]
+    return _LinksPlan(stale, gitignore, writes, [*writes, *moved])
+
+
+def migrate_links(root: Path, apply: bool = False, yes: bool = False) -> int:
+    """Versioned absolute links -> the portable shape (dry-run unless apply)."""
+    plan = _links_plan(root)
+    note = _guard_note(root)
+    if not plan.stale and not plan.gitignore:
+        return _nothing_to_write(root, plan.files, note, apply)
+    lines = [f"  {rel}: {_raw_target(root / rel)} -> {link_target(rel)}" for rel in plan.stale]
+    if plan.gitignore:
+        lines.append(f"  .gitignore: + {ANCHOR}")
+    lines.append(f"  {ANCHOR} -> {TOOLKIT} (this clone only, ignored by git)")
+    if not apply:
+        print("\n".join(lines))
+        say("OK", "dry-run, nothing written")
+        print(f"to write it: bash {TOOLKIT}/install.sh {root} --migrate-links --apply")
+    else:
+        _apply_links(root, plan, lines, yes)
+    if note:
+        say("WARN", note)
+    return 0
+
+
+def _link_untracked(root: Path) -> None:
+    """This clone linked too (the anchor and the links git does not track): --migrate
+    checks all five, and they must resolve here."""
+    local = [rel for rel in LINKS if not _tracked(root, rel)]
+    anchor = root / ANCHOR
+    anchored = anchor.is_symlink() and anchor.resolve() == TOOLKIT.resolve()
+    if not anchored or any(not _is_link_to(root / rel, link_target(rel)) for rel in local):
+        link(root)
+
+
+def _with_migrate(root: Path) -> list[str]:
+    """--migrate's files that belong in the same commit while HEAD's Makefile guard is
+    old: what it would write here, and what it wrote (or a hand edit changed) and nobody
+    committed. Reviewed by the human, as they may hold other edits too."""
+    if _guard_note(root) is None:
+        return []
+    written = _uncommitted(root, [*_last_migration_files(root), "Makefile"])
+    return list(dict.fromkeys([*_migrate_files(root), *written]))
+
+
+def _nothing_to_write(root: Path, pending: list[str], note: str | None, apply: bool) -> int:
+    if apply:
+        _require_human("--migrate-links --apply")
+        _link_untracked(root)
+    pending = list(dict.fromkeys([*pending, *_with_migrate(root)]))
+    if apply and pending:
+        _check_nothing_staged(root)
+    if not pending:
+        say("OK", "links already portable: nothing to change (each clone: make harness-link)")
+        return 0
+    say("OK", f"nothing to write; not committed yet: {', '.join(pending)}")
+    _print_commit(root, [], pending)
+    if note:
+        say("WARN", note)
+    return 0
+
+
+def _check_nothing_staged(root: Path) -> None:
+    """The migration is committed on its own with a plain commit: nothing else may be
+    staged anywhere in the repo (a monorepo's other dirs included)."""
+    if not _in_repo(root):
+        return
+    res = subprocess.run(
+        ["git", "-C", str(root), "diff", "--cached", "--name-only", "--no-relative", "-z"],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise MigrationError(f"git diff --cached fails ({res.stderr.strip()}); nothing was changed")
+    staged = [rel for rel in res.stdout.split("\0") if rel]
+    if staged:
+        raise MigrationError(
+            f"already staged: {', '.join(staged)}; the migration is committed on its own: "
+            "commit or unstage them first; nothing was changed"
+        )
+
+
+def _apply_links(root: Path, plan: _LinksPlan, lines: list[str], yes: bool) -> None:
+    _require_human("--migrate-links --apply")
+    dirty = _uncommitted(root, plan.writes)
+    if dirty:
+        raise MigrationError(
+            f"uncommitted changes in {', '.join(dirty)}: commit or discard them first; "
+            "nothing was changed"
+        )
+    _check_nothing_staged(root)
+    _confirm(yes, "retarget the links?\n" + "\n".join(lines) + "\n")
+    _write_portable(root, plan.stale, plan.gitignore)
+    say("OK", f"links are portable: {', '.join(plan.files)} changed, {ANCHOR} linked here")
+    _link_untracked(root)
+    review = [rel for rel in plan.files if rel not in plan.writes]  # moved before this run
+    _print_commit(root, plan.writes, list(dict.fromkeys([*review, *_with_migrate(root)])))
+
+
+def _last_migration_files(root: Path) -> list[str]:
+    """The files the last applied --migrate wrote (its manifest), [] when none."""
+    manifests = sorted((root / MIGRATIONS).glob("*/manifest.json"))
+    for path in reversed(manifests):
+        data = _read_manifest(path)
+        entries = data.get("entries", {})
+        if data.get("status") == "applied" and isinstance(entries, dict):
+            return [rel for rel in entries if rel != "__dirs__"]
+    return []
+
+
+def _read_manifest(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _migrate_files(root: Path) -> list[str]:
+    """What --migrate would write here (links resolve now), [] when it cannot tell."""
+    try:
+        return list(_plan(root))
+    except (MigrationError, OSError):
+        return []
+
+
+def _retargeted_since_head(root: Path, rel: str) -> bool:
+    """A link this migration moved and nobody committed yet: portable here, not in HEAD
+    (a deletion or an untracking is the human's own change, never reported as ours)."""
+    head = _git(root, "cat-file", "blob", f"HEAD:./{rel}")
+    portable = link_target(rel)
+    return (
+        head is not None
+        and head != portable
+        and _is_link_to(root / rel, portable)
+        and (_tracked(root, rel))
+    )
+
+
+def _print_commit(root: Path, written: list[str], review: list[str]) -> None:
+    """How to commit it on its own: `written` was clean before this run wrote it (only
+    its change goes in); `review` may hold other edits, so the human stages it by hunk.
+    A plain commit, so what is staged is exactly what is committed."""
+
+    def quoted(rels: list[str]) -> str:
+        return " ".join(shlex.quote(rel) for rel in rels)
+
+    new = [rel for rel in review if _git(root, "cat-file", "-e", f"HEAD:./{rel}") is None]
+    written = [*written, *new]  # a file new since HEAD is wholly the migration's
+    review = [rel for rel in review if rel not in new]  # `git add -p` skips new files
+    lines = [
+        "commit it on its own, on the base branch (before the next close):",
+        f"  cd {shlex.quote(str(root))}",
+    ]
+    if written:
+        lines.append(f"  git add -- {quoted(written)}")
+    if review:
+        lines.append(f"  git add -p -- {quoted(review)}   # review: stage only the harness change")
+    lines += [
+        "  git diff --cached --stat   # nothing else staged",
+        "  git commit -m 'chore: portable harness links'",
+        "then merge the base branch into open branches; every other clone or worktree runs "
+        "make harness-link once",
+    ]
+    print("\n".join(lines))
 
 
 def _claude_home() -> Path:
@@ -787,6 +1365,18 @@ def rollback(root: Path, name: str, apply: bool = False, yes: bool = False) -> i
     return 0
 
 
+def _links_command(args: list[str], apply: bool, yes: bool) -> int:
+    """link <project> [--installer] | migrate-links <project> [--apply [--yes]]; else
+    the usage (exit 2)."""
+    if args[:1] == ["migrate-links"] and len(args) == 2:
+        return migrate_links(Path(args[1]).resolve(), apply, yes)
+    installer = args[2:] == ["--installer"]
+    if args[:1] == ["link"] and (len(args) == 2 or installer) and not (apply or yes):
+        return link(Path(args[1]).resolve(), installer=installer)
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
 def main(argv: list[str]) -> int:
     flags = {a for a in argv if a in ("--apply", "--yes")}
     args = [a for a in argv if a not in flags]
@@ -801,11 +1391,10 @@ def main(argv: list[str]) -> int:
             return register(Path(args[1]).resolve(), args[2])
         if len(args) == 3 and args[0] == "rollback":
             return rollback(Path(args[1]).resolve(), args[2], apply, yes)
+        return _links_command(args, apply, yes)
     except MigrationError as exc:
         say("FAIL", f"refused: {exc}", sys.stderr)
         return 1
-    print(__doc__, file=sys.stderr)
-    return 2
 
 
 if __name__ == "__main__":

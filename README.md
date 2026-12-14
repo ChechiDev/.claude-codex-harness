@@ -114,7 +114,7 @@ Expected output, one line per step:
 
 ```
 Installing harness (python) into /path/to/project
-[symlink] .claude/agents .claude/codex .claude/skills .claude/settings.json harness
+[symlink] .claude/agents .claude/codex .claude/skills .claude/settings.json harness (via .harness/toolkit)
 [copy]    CLAUDE.md AGENTS.md Makefile CHECKPOINTS.md docs progress CHANGELOG.md changelog.d/README.md docs/releases.md .harness/changelog.json
 [python]  pyproject.toml src/my_pkg/__init__.py src/my_pkg/py.typed README.md tests/unit/
 [gen]     feature_list.json .gitignore
@@ -139,8 +139,24 @@ its dirs:
 
 In an existing repo the installer only adds files: it never overwrites one
 without `--force`, never runs `git init` or commits, and keeps the
-machine-local symlinks out of git via `.git/info/exclude`. Commit the rest
+symlinks out of git via `.git/info/exclude`. Commit the rest
 yourself. Details: [installing into an existing repo](docs/configuration.md#installing-into-an-existing-repo).
+
+**Another clone, worktree, machine or teammate:** the harness links are
+versioned relative to one machine-local anchor (`.harness/toolkit -> <toolkit>`,
+ignored by git), so a clone needs one command, with the toolkit cloned on that
+machine (step 1):
+
+```bash
+make harness-link    # toolkit elsewhere: make harness-link HARNESS_HOME=<toolkit>
+```
+
+Until then the harness targets say exactly that (`harness/ is not linked on this
+machine: run make harness-link`); the project's own targets still run. A project
+installed before this versions its links with one machine's absolute paths: move
+it once with `install.sh <project> --migrate-links` and then, if it says so,
+`install.sh <project> --migrate` (human-only, dry-runs unless `--apply`), and
+commit both together. Details: [usage, portable links](docs/usage.md#portable-links-each-clone-each-machine).
 
 **Changelog of a project installed before it** (human-only; Claude never runs
 it): `install.sh <project> --changelog` prints the plan, `--apply` does it (a

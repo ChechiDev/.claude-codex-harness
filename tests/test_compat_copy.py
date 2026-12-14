@@ -157,6 +157,65 @@ def test_relink_directory_shape_points_every_link_to_the_mount(
         assert os.readlink(copy_root / rel) == target, rel
 
 
+PORTABLE = {
+    "harness": ".harness/toolkit/lib",
+    ".claude/agents": "../.harness/toolkit/agents",
+    ".claude/codex": "../.harness/toolkit/codex",
+    ".claude/settings.json": "../.harness/toolkit/settings.json",
+    ".claude/skills": "../.harness/toolkit/skills",
+}
+
+
+def _portable(root: Path, anchor: Path) -> None:
+    """The portable shape: relative links through the local anchor .harness/toolkit."""
+    for rel, target in PORTABLE.items():
+        (root / rel).unlink()
+        (root / rel).symlink_to(target)
+    (root / ".harness").mkdir()
+    (root / ".harness" / "toolkit").symlink_to(anchor)
+
+
+def test_relink_follows_portable_links_through_the_anchor(tmp_path: Path, toolkit: Path) -> None:
+    root = _repo(tmp_path, toolkit)
+    _portable(root, toolkit)
+    copy_root = _copy(tmp_path, root)
+    res = _run("relink", str(copy_root), "--toolkit", str(toolkit), "--mount", MOUNT)
+    assert res.returncode == 0, res.stderr
+    assert os.readlink(copy_root / "harness") == f"{MOUNT}/lib"
+    assert os.readlink(copy_root / ".claude" / "settings.json") == f"{MOUNT}/settings.json"
+
+
+def test_relink_rejects_a_portable_chain_that_ends_outside_the_toolkit(
+    tmp_path: Path, toolkit: Path
+) -> None:
+    other = _fake_toolkit(tmp_path / "other-toolkit")
+    root = _repo(tmp_path, toolkit)
+    _portable(root, other)
+    copy_root = _copy(tmp_path, root)
+    before = _state(copy_root)
+    res = _run("relink", str(copy_root), "--toolkit", str(toolkit), "--mount", MOUNT)
+    assert res.returncode != 0
+    assert "points outside the toolkit" in res.stderr
+    assert _state(copy_root) == before
+
+
+def test_relink_rejects_an_absolute_hop_that_leaves_the_toolkit_later(
+    tmp_path: Path, toolkit: Path
+) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (toolkit / "skills-out").symlink_to(elsewhere)  # inside the toolkit, leading out
+    root = _repo(tmp_path, toolkit)
+    (root / ".claude" / "skills").unlink()
+    (root / ".claude" / "skills").symlink_to(toolkit / "skills-out")
+    copy_root = _copy(tmp_path, root)
+    before = _state(copy_root)
+    res = _run("relink", str(copy_root), "--toolkit", str(toolkit), "--mount", MOUNT)
+    assert res.returncode != 0
+    assert "points outside the toolkit" in res.stderr
+    assert _state(copy_root) == before
+
+
 def test_relink_per_skill_shape_keeps_the_directory_and_relinks_each_skill(
     tmp_path: Path, toolkit: Path
 ) -> None:

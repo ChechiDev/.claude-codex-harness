@@ -24,7 +24,7 @@ installs it onto a project in a **hybrid** way:
 
 | Mechanism | What | Why |
 |-----------|------|-----|
-| **Symlink** | `agents/`, `codex/`, `skills/`, `settings.json` → `.claude/`; `lib/` → `harness/` | `git pull` in the toolkit updates every installed project at once |
+| **Symlink** | `agents/`, `codex/`, `skills/`, `settings.json` → `.claude/`; `lib/` → `harness/`, relative through `.harness/toolkit` (the one machine-local link, ignored by git) | `git pull` in the toolkit updates every installed project at once; the same links work in every clone (`make harness-link` once per clone) |
 | **Copy**    | `CLAUDE.md`, `AGENTS.md`, `Makefile`, `CHECKPOINTS.md`, `docs/`, `progress/` | each project customizes them; never overwritten without `--force` |
 | **Generated** | `feature_list.json` | derived from `docs/plan/` by `make plan`; never copied or hand-edited |
 

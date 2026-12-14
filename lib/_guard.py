@@ -117,10 +117,11 @@ RE_CODEX_OWNED = re.compile(
     r"|\.harness(/.*)?)$"
 )
 
-# Harness-owned entries (I3a): the links install.sh creates plus the local settings,
-# matched lexically (links NOT followed). A fixed list: expected_links() raises in
-# the per-skill shape, so the guard never calls it.
-HARNESS_ENTRIES = (*_upgrade.LINKS, ".claude/settings.local.json")
+# Harness-owned entries (I3a): the links install.sh creates, the anchor every link goes
+# through (repointing it redirects them all) and the local settings, matched lexically
+# (links NOT followed). A fixed list: expected_links() raises in the per-skill shape,
+# so the guard never calls it.
+HARNESS_ENTRIES = (*_upgrade.LINKS, _upgrade.ANCHOR, ".claude/settings.local.json")
 HARNESS_GLOBAL = ("skills", "CLAUDE.md")  # machine-level links under $CLAUDE_HOME
 TOOLKIT = _upgrade.TOOLKIT  # the checkout that supplies the running guard
 # Codex-owned git-path dirs, outside the root in a linked worktree: the verdict slots,
@@ -184,7 +185,9 @@ MSG_SEAL = (
     "BLOCKED: sealing (acceptance tests, the approved roadmap, a phase, the release plan, "
     "the legacy inventory or the attempt ledger) is done by the Codex gate itself (or by the "
     "human in manual mode), never by Claude. The changelog activation (install.sh "
-    "--changelog) and `_changelog.py consolidate --apply` are the human's too."
+    "--changelog), linking a clone to a toolkit (install.sh --link, make harness-link), the "
+    "links migration (install.sh --migrate-links) and `_changelog.py consolidate --apply` "
+    "are the human's too."
 )
 MSG_DELEGATED = (
     "BLOCKED: '{cmd}' runs work in another terminal, pane or agent session, where neither "
@@ -1156,12 +1159,15 @@ SEALERS: dict[str, frozenset[str]] = {
     # consolidation dry-run, `due` and the release plan's ready/check stay open.
     "_changelog.py": frozenset({"activate", "install"}),
     "_releases.py": frozenset({"seal"}),
-    "install.sh": frozenset(),  # only `--changelog` (SEAL_WITH_FLAG)
+    # Only with a flag (SEAL_WITH_FLAG): the changelog activation, and --link /
+    # --migrate-links, which point every harness link (hooks included) at a toolkit.
+    "install.sh": frozenset(),
 }
-# A subcommand that seals only with a flag, anywhere after it ("" = no subcommand).
-SEAL_WITH_FLAG: dict[str, tuple[str, str]] = {
-    "_changelog.py": ("consolidate", "--apply"),
-    "install.sh": ("", "--changelog"),
+# A subcommand that seals only with one of these flags, anywhere after it ("" = no
+# subcommand).
+SEAL_WITH_FLAG: dict[str, tuple[str, frozenset[str]]] = {
+    "_changelog.py": ("consolidate", frozenset({"--apply"})),
+    "install.sh": ("", frozenset({"--changelog", "--link", "--migrate-links"})),
 }
 
 
@@ -1174,11 +1180,11 @@ def _seals(script: str, tail: list[str], unknown: frozenset[str] = frozenset()) 
     """`script tail…` is a sealing call of a SEALERS script. A word of `unknown` (a
     substitution, an operand xargs or find supplies) where the sealing subcommand or
     flag may stand counts as one: fail closed."""
-    sub, flag = SEAL_WITH_FLAG.get(script, ("\0", ""))
+    sub, flags = SEAL_WITH_FLAG.get(script, ("\0", frozenset()))
     anywhere = script in SEAL_ANYWHERE
-    if unknown.intersection(tail if anywhere or flag else tail[:1]):
+    if unknown.intersection(tail if anywhere or flags else tail[:1]):
         return True
-    if flag and flag in tail and (not sub or (sub in tail if anywhere else tail[:1] == [sub])):
+    if flags.intersection(tail) and (not sub or (sub in tail if anywhere else tail[:1] == [sub])):
         return True
     if anywhere:
         return any(arg in SEALERS[script] for arg in tail)
@@ -3394,8 +3400,8 @@ def _link_warnings() -> list[str]:
         return [
             ".claude/skills is a real directory (per-skill shape): links not checkable until T2-S"
         ]
-    fix = f"run bash {TOOLKIT}/install.sh {ROOT}"
-    found = []
+    fix = f"run make harness-link (bash {TOOLKIT}/install.sh {ROOT} --link)"
+    found = _versioned_absolute_links()
     for rel, target in _upgrade.expected_links(ROOT).items():
         path = ROOT / rel
         if rel in BASE_LINKS and not path.exists():
@@ -3406,6 +3412,26 @@ def _link_warnings() -> list[str]:
         elif path.resolve() != target.resolve():
             found.append(f"{rel}: points to {os.readlink(path)} (expected {target}); {fix}")
     return found
+
+
+def _versioned_absolute_links() -> list[str]:
+    """Links git tracks with an absolute target: one machine's path, broken in every
+    other clone (portable links: relative, through .harness/toolkit)."""
+    tracked = set(
+        filter(None, (_git_out("ls-files", "-z", "--", *_upgrade.LINKS) or "").split("\0"))
+    )
+    absolute = [
+        rel
+        for rel in _upgrade.LINKS
+        if rel in tracked and (ROOT / rel).is_symlink() and os.path.isabs(os.readlink(ROOT / rel))
+    ]
+    if not absolute:
+        return []
+    return [
+        f"harness links versioned with an absolute path ({', '.join(absolute)}): they break "
+        f"on every other clone, machine or login; run once bash {TOOLKIT}/install.sh {ROOT} "
+        "--migrate-links (dry-run), then with --apply, and commit it"
+    ]
 
 
 def _local_settings_warnings() -> list[str]:

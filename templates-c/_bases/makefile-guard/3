@@ -1,0 +1,16 @@
+# Harness targets, shared by every project (keep this block last). harness/ is a
+# link to this machine's toolkit: where it is not linked (a CI checkout, a new clone
+# or machine) only these targets fail, the project's own targets above still run,
+# and `make harness-link` links this clone (HARNESS_HOME: where the toolkit lives).
+ifneq ($(wildcard harness/harness.mk),)
+include harness/harness.mk
+else
+HARNESS_HOME ?= $(HOME)/.claude-codex-harness
+.PHONY: plan status check issue issue-start issue-new harness-link
+plan status check issue issue-start issue-new:
+	@echo "harness/ is not linked on this machine: run make harness-link (toolkit: $(HARNESS_HOME); elsewhere: make harness-link HARNESS_HOME=<toolkit>)" >&2; exit 1
+harness-link:
+	@if [ -n "$${CLAUDECODE:-}$${CLAUDE_CODE_ENTRYPOINT:-}$${CODEX_SANDBOX:-}$${CODEX_SANDBOX_NETWORK_DISABLED:-}" ]; then echo "make harness-link is the human's: refused inside an agent session" >&2; exit 1; fi
+	@[ -f "$(HARNESS_HOME)/install.sh" ] || { echo "no harness toolkit at $(HARNESS_HOME): clone it there, or run make harness-link HARNESS_HOME=<toolkit>" >&2; exit 1; }
+	@bash "$(HARNESS_HOME)/install.sh" "$(CURDIR)" --link
+endif

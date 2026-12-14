@@ -77,6 +77,40 @@ def test_retargeted_link_warns(ready: Project, tmp_path: Path, rel: str) -> None
     assert res.returncode == rc
 
 
+def _track_links(project: Project) -> None:
+    """Version the links as a pre-fix fresh install did (`git add -A` of the root)."""
+    subprocess.run(
+        ["git", "add", "-f", "--", *LINKS], cwd=project.root, check=True, capture_output=True
+    )
+    project.commit_all("chore: install harness")
+
+
+def test_versioned_absolute_links_warn_with_the_migration(ready: Project) -> None:
+    rc = _baseline_rc(ready)
+    _track_links(ready)
+    res = _integrity(ready)
+    hits = [ln for ln in res.stdout.splitlines() if "WARN" in ln and "--migrate-links" in ln]
+    assert len(hits) == 1, res.stdout
+    assert "absolute" in hits[0] and "harness" in hits[0]
+    assert res.returncode == rc
+
+
+def test_versioned_portable_links_do_not_warn(ready: Project) -> None:
+    for rel, target in LINKS.items():
+        (ready.root / rel).unlink()
+        up = "../" * rel.count("/")
+        (ready.root / rel).symlink_to(f"{up}.harness/toolkit/{target}")
+    (ready.root / ".harness").mkdir(exist_ok=True)
+    (ready.root / ".harness/toolkit").symlink_to(TOOLKIT)
+    with (ready.root / ".git/info/exclude").open("a", encoding="utf-8") as fh:
+        fh.write("/.harness/toolkit\n")
+    _track_links(ready)
+    res = _integrity(ready)
+    assert "--migrate-links" not in res.stdout
+    for rel in LINKS:
+        assert not _warns(res.stdout, rel), res.stdout
+
+
 @pytest.mark.parametrize("rel", [".claude/skills", ".claude/settings.json"])
 def test_real_file_instead_of_link_warns(ready: Project, rel: str) -> None:
     rc = _baseline_rc(ready)

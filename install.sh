@@ -5,17 +5,25 @@
 #   install.sh <project-path> --migrate [--apply] [--yes]   (existing project, see below)
 #   install.sh <project-path> --rollback <migration> [--apply] [--yes]
 #   install.sh <project-path> --changelog [--apply] [--yes]  (activate the changelog)
+#   install.sh <project-path> --link                         (link a clone: make harness-link)
+#   install.sh <project-path> --migrate-links [--apply] [--yes]  (portable links, once)
 #
 # --python delegates to lib/scaffold_python.sh (minimal Python layer) so the
 # project runs `make check` green without manual pyproject editing. install.sh
 # itself stays harness-only; the Python logic lives in its own script.
 #
-# SYMLINK (generic, updated via `git pull` in the toolkit):
-#   <target>/.claude/agents        -> <toolkit>/agents
-#   <target>/.claude/codex         -> <toolkit>/codex
-#   <target>/.claude/skills        -> <toolkit>/skills
-#   <target>/.claude/settings.json -> <toolkit>/settings.json
-#   <target>/harness               -> <toolkit>/lib
+# SYMLINK (generic, updated via `git pull` in the toolkit). Relative, so they are the
+# same in every clone, through one machine-local anchor ignored by git:
+#   <target>/.harness/toolkit      -> <toolkit>   (this machine only)
+#   <target>/.claude/agents        -> ../.harness/toolkit/agents
+#   <target>/.claude/codex         -> ../.harness/toolkit/codex
+#   <target>/.claude/skills        -> ../.harness/toolkit/skills
+#   <target>/.claude/settings.json -> ../.harness/toolkit/settings.json
+#   <target>/harness               -> .harness/toolkit/lib
+# --link (make harness-link) links one clone on this machine: the anchor and any link
+# git does not track, kept out of git; nothing else (lib/_upgrade.py link). A project
+# whose links were versioned with absolute paths (installed before) moves to this
+# shape once with --migrate-links: a dry-run unless --apply, human-only; then commit.
 #
 # COPY (customizable per project, NOT overwritten unless --force):
 #   CLAUDE.md AGENTS.md Makefile CHECKPOINTS.md docs/ progress/
@@ -45,7 +53,7 @@
 #
 # --src-dirs writes harness.toml ([scope] src_dirs) for code outside src/.
 # Inside an existing repo (history, or a monorepo subdir) nothing is committed
-# and the machine-local symlinks are excluded via .git/info/exclude.
+# and the symlinks and the anchor are excluded via .git/info/exclude.
 set -euo pipefail
 
 TOOLKIT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -54,6 +62,8 @@ DEST="${1:-}"; shift || true
 FORCE=0
 MIGRATE=0
 CHANGELOG=0
+LINK=0
+MIGRATE_LINKS=0
 ROLLBACK=""
 APPLY=()          # --apply / --yes, passed to lib/_upgrade.py
 TPL_LANG="python"   # template set (python | c). Not LANG: that is the exported locale.
@@ -65,6 +75,8 @@ while [ $# -gt 0 ]; do
     --force)  FORCE=1 ;;
     --migrate) MIGRATE=1 ;;
     --changelog) CHANGELOG=1 ;;
+    --link) LINK=1 ;;
+    --migrate-links) MIGRATE_LINKS=1 ;;
     --rollback) shift; ROLLBACK="${1:-}"
       [ -n "$ROLLBACK" ] || { echo "error: --rollback needs a migration id" >&2; exit 2; } ;;
     --apply|--yes) APPLY+=("$1") ;;
@@ -88,6 +100,10 @@ case "$TPL_LANG" in python|c) ;; *) echo "error: --lang must be python or c" >&2
 for v in "$PYPKG" "$CNAME"; do
   case "$v" in --*) echo "error: --python/--c needs a name argument" >&2; exit 2 ;; esac
 done
+# --link / --migrate-links act on a clone that exists: they never create the dir.
+if { [ "$LINK" -eq 1 ] || [ "$MIGRATE_LINKS" -eq 1 ]; } && [ ! -d "$DEST" ]; then
+  echo "error: $DEST is not a directory (--link / --migrate-links need the project's clone)" >&2; exit 2
+fi
 # Template set: Python uses templates/, C uses templates-c/.
 TPLSUB="templates"; [ "$TPL_LANG" = "c" ] && TPLSUB="templates-c"
 mkdir -p "$DEST"
@@ -98,11 +114,23 @@ if [ "$TOOLKIT" = "$DEST" ]; then
 fi
 
 # --- Migration / rollback of an existing project: no link, copy or commit step runs ---
-if [ $((MIGRATE + CHANGELOG)) -gt 1 ] || { [ -n "$ROLLBACK" ] && [ $((MIGRATE + CHANGELOG)) -gt 0 ]; }; then
-  echo "error: --migrate, --rollback and --changelog are exclusive" >&2; exit 2
+MODES=$((MIGRATE + CHANGELOG + LINK + MIGRATE_LINKS))
+if [ "$MODES" -gt 1 ] || { [ -n "$ROLLBACK" ] && [ "$MODES" -gt 0 ]; }; then
+  echo "error: --migrate, --rollback, --changelog, --link and --migrate-links are exclusive" >&2; exit 2
 fi
-if [ "${#APPLY[@]}" -gt 0 ] && [ "$MIGRATE" -eq 0 ] && [ "$CHANGELOG" -eq 0 ] && [ -z "$ROLLBACK" ]; then
-  echo "error: --apply/--yes only go with --migrate, --rollback or --changelog" >&2; exit 2
+if [ "${#APPLY[@]}" -gt 0 ] && [ $((MIGRATE + CHANGELOG + MIGRATE_LINKS)) -eq 0 ] && [ -z "$ROLLBACK" ]; then
+  echo "error: --apply/--yes only go with --migrate, --rollback, --changelog or --migrate-links" >&2; exit 2
+fi
+if [ "$LINK" -eq 1 ] || [ "$MIGRATE_LINKS" -eq 1 ]; then
+  if [ "$FORCE" -eq 1 ] || [ -n "$PYPKG$CNAME$SRC_DIRS" ] || [ "$TPL_LANG" != python ]; then
+    echo "error: --link and --migrate-links take no other option (but --apply/--yes)" >&2; exit 2
+  fi
+fi
+if [ "$LINK" -eq 1 ]; then
+  exec python3 "$TOOLKIT/lib/_upgrade.py" link "$DEST"
+fi
+if [ "$MIGRATE_LINKS" -eq 1 ]; then
+  exec python3 "$TOOLKIT/lib/_upgrade.py" migrate-links "$DEST" "${APPLY[@]}"
 fi
 if [ "$CHANGELOG" -eq 1 ]; then
   exec python3 "$TOOLKIT/lib/_changelog.py" activate "$DEST" "${APPLY[@]}"
@@ -116,14 +144,7 @@ fi
 
 . "$TOOLKIT/lib/_colors.sh"
 # Output: one line per step (items collected, printed together).
-LINKED=(); COPIED=(); KEPT=()
-
-link() {  # link <target-in-toolkit> <path-in-dest>
-  local target="$TOOLKIT/$1" dest="$DEST/$2"
-  mkdir -p "$(dirname "$dest")"
-  ln -sfn "$target" "$dest"
-  LINKED+=("$2")
-}
+COPIED=(); KEPT=()
 
 copy() {  # copy <path-in-template-set> <path-in-dest>
   local src="$TOOLKIT/$TPLSUB/$1" dest="$DEST/$2"
@@ -145,13 +166,9 @@ for f in .harness/templates.json feature_list.json harness; do
 done
 [ -e "$DEST/docs/plan/PLAN.md" ] && [ -e "$DEST/progress/current.md" ] && FRESH=0
 
-# --- Symlinks (generic) ---
-link agents        .claude/agents
-link codex         .claude/codex
-link skills        .claude/skills
-link settings.json .claude/settings.json
-link lib           harness
-row "$GREEN" "[symlink]" "${LINKED[*]}"
+# --- Symlinks (generic; relative, through the machine-local anchor) ---
+python3 "$TOOLKIT/lib/_upgrade.py" link "$DEST" --installer
+row "$GREEN" "[symlink]" ".claude/agents .claude/codex .claude/skills .claude/settings.json harness (via .harness/toolkit)"
 
 # --- Copies (customizable) ---
 copy CLAUDE.md          CLAUDE.md
@@ -194,7 +211,8 @@ fi
 ( cd "$DEST" && python3 "$TOOLKIT/lib/sync_plan.py" >/dev/null )
 
 # --- .gitignore: secrets and build artifacts never reach a commit ---
-IGNORES=(.env .harness/migrations/)  # migration backups are machine-local (M0a)
+# Migration backups and the toolkit anchor are machine-local (M0a, portable links).
+IGNORES=(.env .harness/migrations/ .harness/toolkit)
 if [ "$TPL_LANG" = "c" ]; then
   IGNORES+=("*.o" "*.bin")
 else
@@ -202,6 +220,8 @@ else
             .coverage ".coverage.*" coverage.xml htmlcov/)
 fi
 touch "$DEST/.gitignore"
+# A last line without its newline would swallow the first appended entry.
+[ -s "$DEST/.gitignore" ] && [ -n "$(tail -c 1 "$DEST/.gitignore")" ] && printf '\n' >> "$DEST/.gitignore"
 for entry in "${IGNORES[@]}"; do
   grep -qxF -- "$entry" "$DEST/.gitignore" || printf '%s\n' "$entry" >> "$DEST/.gitignore"
 done
@@ -236,7 +256,7 @@ exclude_symlinks() {  # machine-local links: kept out of a shared repo, locally 
   file="$(git -C "$DEST" rev-parse --git-path info/exclude)"
   case "$file" in /*) ;; *) file="$DEST_REAL/$file" ;; esac
   mkdir -p "$(dirname "$file")"; touch "$file"
-  for entry in .claude/agents .claude/codex .claude/skills .claude/settings.json harness; do
+  for entry in .claude/agents .claude/codex .claude/skills .claude/settings.json harness .harness/toolkit; do
     grep -qxF -- "$rel/$entry" "$file" || printf '%s\n' "$rel/$entry" >> "$file"
   done
 }
@@ -245,10 +265,15 @@ git_identity() {  # name + email from env or config; never guessed
   local email="${GIT_AUTHOR_EMAIL:-$(git -C "$DEST" config user.email || true)}"
   [ -n "$name" ] && [ -n "$email" ]
 }
+# The anchor is this machine's: git must ignore it before anything is committed.
+if ! (cd "$DEST" && git check-ignore -q .harness/toolkit); then
+  row "$RED" "[FAIL]" ".harness/toolkit is not ignored by git (an ignore rule re-includes it): drop that rule, then re-run"
+  exit 1
+fi
 if git -C "$DEST" rev-parse -q --verify HEAD >/dev/null; then
   GIT_KEPT=1
   exclude_symlinks
-  row "$ORANGE" "[git]" "existing history kept · harness symlinks excluded locally (.git/info/exclude)"
+  row "$ORANGE" "[git]" "existing history kept · harness symlinks excluded locally (.git/info/exclude; version them to share)"
 elif [ "$INNER" -eq 1 ]; then
   exclude_symlinks
   row "$ORANGE" "[git]" "inside an existing repo ($TOP) with no commits: no commit made"

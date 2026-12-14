@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import DECLARED, Project, bash_payload, write_payload
+from conftest import DECLARED, TOOLKIT, Project, bash_payload, write_payload
 from i3a_helpers import (
     BLOCKED,
     HARNESS_MSG,
@@ -32,6 +32,62 @@ def _bash(project: Project, cmd: str) -> subprocess.CompletedProcess[str]:
 
 
 # ── Acceptance 1: every "allowed" row of the issue's Context table ──────────
+
+
+def _anchored(project: Project, tmp_path: Path) -> None:
+    """Portable links: every harness link reaches the toolkit through .harness/toolkit."""
+    installed(project, tmp_path)
+    (project.root / ".harness").mkdir(exist_ok=True)
+    (project.root / ".harness/toolkit").symlink_to(TOOLKIT)
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "ln -sfn /tmp/evil .harness/toolkit",
+        "rm .harness/toolkit",
+        "mv .harness/toolkit x",
+        "echo x > .harness/toolkit/settings.json",
+        "rm -rf .harness",
+        "cd .harness && ln -sfn /tmp/evil toolkit",
+        "python3 -c \"import os; os.symlink('/tmp/e', '.harness/toolkit')\"",
+    ],
+)
+def test_the_toolkit_anchor_is_blocked_bash(project: Project, tmp_path: Path, cmd: str) -> None:
+    _anchored(project, tmp_path)
+    res = _bash(project, cmd)
+    assert res.returncode == BLOCKED, (cmd, res.stderr)
+    assert (project.root / ".harness/toolkit").resolve() == TOOLKIT.resolve()
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        f"bash {TOOLKIT}/install.sh . --link",
+        "/tmp/copy/install.sh . --link",
+        "bash /tmp/copy/install.sh . --migrate-links --apply --yes",
+        f"{TOOLKIT}/install.sh . --migrate-links",
+    ],
+)
+def test_linking_a_clone_is_the_humans(project: Project, tmp_path: Path, cmd: str) -> None:
+    _anchored(project, tmp_path)
+    res = _bash(project, cmd)
+    assert res.returncode == BLOCKED, (cmd, res.stderr)
+    assert "make harness-link" in res.stderr
+
+
+def test_a_fresh_install_stays_open_to_py_init(project: Project, tmp_path: Path) -> None:
+    installed(project, tmp_path)
+    res = _bash(project, f"bash {TOOLKIT}/install.sh {tmp_path}/new-project")
+    assert res.returncode == 0, res.stderr
+
+
+@pytest.mark.parametrize("rel", [".harness/toolkit", ".harness/toolkit/lib/_guard.py"])
+def test_the_toolkit_anchor_is_harness_owned_edit_write(
+    project: Project, tmp_path: Path, rel: str
+) -> None:
+    _anchored(project, tmp_path)
+    _blocked_as_harness(_write(project, rel), rel)
 
 
 @pytest.mark.parametrize(

@@ -28,9 +28,13 @@ When the project already has git history, or is a subdirectory of another repo
 
 - no `git init` (a monorepo subdir never gets a nested repo) and no commit;
 - the symlinks (`.claude/agents`, `.claude/codex`, `.claude/skills`,
-  `.claude/settings.json`, `harness`) point into this machine's toolkit, so they
-  are excluded **locally** in `.git/info/exclude`; shared `.gitignore` files are
-  not touched for them;
+  `.claude/settings.json`, `harness`, relative through the anchor
+  `.harness/toolkit`) and the anchor itself are excluded **locally** in
+  `.git/info/exclude`; shared `.gitignore` files are not touched for them. Every
+  other clone runs `make harness-link`, which creates them and excludes them the
+  same way. To share them instead, commit the five links and add
+  `.harness/toolkit` to the project's `.gitignore` (they are relative: the same
+  on every machine);
 - everything else (`CLAUDE.md`, `AGENTS.md`, `Makefile`, `docs/`, `progress/`,
   `harness.toml`) is meant to be committed: you commit the install yourself.
 
