@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from conftest import TOOLKIT
+from conftest import TOOLKIT, human_env
 from i0_cycle import FAKE_CODEX, PHASE_MD, PLAN_MD, SID, TASK, fake_tools, gate, git, spec
 from i0_cycle import stack_step as run_stack
 from i0_projects import Installed, install_project
@@ -284,6 +284,14 @@ def test_a_second_clone_never_moves_the_first_ones_task_back(tmp_path: Path) -> 
     subprocess.run(["git", "clone", "-q", str(origin), str(clone)], env=cycle.env, check=True)
     b = Installed(a.kind, clone / a.root.relative_to(a.repo), clone, cycle.env)
     git(b, "checkout", "-q", "-b", "feat/other-work", f"origin/{branch}")
+    res = subprocess.run(  # once per clone, and the human's: links are per machine
+        ["make", "harness-link", f"HARNESS_HOME={TOOLKIT}"],
+        cwd=b.root,
+        env=human_env(cycle.env),
+        text=True,
+        capture_output=True,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
     spec_file = b.root / SPEC
     spec_file.write_text(re.sub(r"- status: \S+", "- status: pending", spec_file.read_text()))
     res = b.make("plan")

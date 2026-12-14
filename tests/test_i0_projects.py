@@ -34,10 +34,16 @@ def installed(
 
 
 def test_harness_links_point_into_the_toolkit(installed: Installed) -> None:
+    # Portable links: relative, through the machine-local anchor .harness/toolkit.
+    anchor = installed.root / ".harness/toolkit"
+    assert anchor.is_symlink()
+    assert Path(os.readlink(anchor)) == TOOLKIT
     for rel, target in LINKS.items():
         link = installed.root / rel
         assert link.is_symlink(), rel
-        assert Path(os.readlink(link)) == TOOLKIT / target, rel
+        up = "../" * rel.count("/")
+        assert os.readlink(link) == f"{up}.harness/toolkit/{target}", rel
+        assert link.resolve() == (TOOLKIT / target).resolve(), rel
 
 
 def test_global_links_went_to_the_isolated_claude_home(installed: Installed) -> None:

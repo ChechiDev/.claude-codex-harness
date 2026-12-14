@@ -10,7 +10,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import TOOLKIT
+from conftest import TOOLKIT, human_env
 
 HARNESS_TARGETS = (
     "plan",
@@ -22,6 +22,7 @@ HARNESS_TARGETS = (
     "issue",
     "issue-start",
     "issue-new",
+    "harness-link",
 )
 OWN_TARGETS = ("lint", "type", "test", "env-check")  # verify has no recipe of its own
 TEMPLATES = ("templates", "templates-c")
@@ -121,7 +122,86 @@ def test_a_missing_harness_link_says_how_to_fix_it(tmp_path: Path) -> None:
     root = _project(tmp_path, (TOOLKIT / "templates/Makefile").read_text(), link=False)
     res = subprocess.run(["make", "status"], cwd=root, text=True, capture_output=True)
     assert res.returncode != 0
-    assert "harness/ is missing on this machine: run install.sh" in res.stderr
+    assert "harness/ is not linked on this machine: run make harness-link" in res.stderr
+    assert "HARNESS_HOME=<toolkit>" in res.stderr
+
+
+@pytest.mark.parametrize("template", TEMPLATES)
+def test_harness_link_without_a_toolkit_says_where_it_looked(tmp_path: Path, template: str) -> None:
+    root = _project(tmp_path, (TOOLKIT / template / "Makefile").read_text(), link=False)
+    res = subprocess.run(
+        ["make", "harness-link", "HARNESS_HOME=/nonexistent/toolkit"],
+        cwd=root,
+        text=True,
+        capture_output=True,
+        env=human_env(),
+    )
+    assert res.returncode != 0
+    assert "no harness toolkit at /nonexistent/toolkit" in res.stderr
+    assert not os.path.lexists(root / "harness")
+
+
+def _git_env(tmp_path: Path) -> dict[str, str]:
+    cfg = tmp_path / "empty.gitconfig"
+    cfg.touch()
+    base = {k: v for k, v in human_env().items() if not k.startswith(("GIT_", "HARNESS_"))}
+    ident = {
+        f"GIT_{who}_{what}": val
+        for who in ("AUTHOR", "COMMITTER")
+        for what, val in (("NAME", "dev"), ("EMAIL", "dev@example.com"))
+    }
+    return {**base, **ident, "GIT_CONFIG_GLOBAL": str(cfg), "GIT_CONFIG_NOSYSTEM": "1"}
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("template", TEMPLATES)
+def test_make_harness_link_links_a_fresh_clone(tmp_path: Path, template: str) -> None:
+    env = _git_env(tmp_path)
+    origin = _project(tmp_path, (TOOLKIT / template / "Makefile").read_text(), link=False)
+    (origin / "harness").symlink_to(".harness/toolkit/lib")
+    (origin / ".gitignore").write_text(".harness/toolkit\n")
+    for args in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-qm", "root"]):
+        subprocess.run(["git", *args], cwd=origin, env=env, check=True, capture_output=True)
+    clone = tmp_path / "other-machine" / "proj"
+    subprocess.run(["git", "clone", "-q", str(origin), str(clone)], env=env, check=True)
+    assert not (clone / "harness/harness.mk").exists()  # versioned, dangling here
+    res = subprocess.run(
+        ["make", "harness-link", f"HARNESS_HOME={TOOLKIT}"],
+        cwd=clone,
+        text=True,
+        capture_output=True,
+        env=env,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert (clone / "harness/harness.mk").is_file()
+    assert (clone / ".claude/settings.json").resolve() == (TOOLKIT / "settings.json").resolve()
+    status = subprocess.run(
+        ["git", "status", "--porcelain", "-uall"],
+        cwd=clone,
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+    assert status.stdout == ""
+    dry = subprocess.run(["make", "-n", "harness-link"], cwd=clone, text=True, capture_output=True)
+    assert f"{TOOLKIT}/install.sh" in dry.stdout  # linked: harness.mk relinks to its toolkit
+
+
+@pytest.mark.parametrize("template", TEMPLATES)
+@pytest.mark.parametrize("linked", [False, True])
+def test_make_harness_link_is_the_humans(tmp_path: Path, template: str, linked: bool) -> None:
+    root = _project(tmp_path, (TOOLKIT / template / "Makefile").read_text(), link=linked)
+    env = {**human_env(), "CLAUDECODE": "1"}
+    res = subprocess.run(
+        ["make", "harness-link", "HARNESS_HOME=/tmp/some-copy"],
+        cwd=root,
+        text=True,
+        capture_output=True,
+        env=env,
+    )
+    assert res.returncode != 0
+    assert "refused inside an agent session" in res.stderr
+    assert not os.path.lexists(root / ".harness")
 
 
 def test_issue_targets_call_the_issue_script(tmp_path: Path) -> None:
@@ -248,11 +328,11 @@ def test_project_targets_work_without_the_harness_link(tmp_path: Path, template:
     root = _project(tmp_path, (TOOLKIT / template / "Makefile").read_text(), link=False)
     (root / "harness").symlink_to("/nonexistent/lib")  # as in a CI checkout
     res = subprocess.run(["make", "-n", "verify"], cwd=root, text=True, capture_output=True)
-    assert "harness/ is missing" not in res.stdout + res.stderr
+    assert "harness/ is not linked" not in res.stdout + res.stderr
     assert "uv run" in res.stdout or "cc " in res.stdout or res.returncode == 0
     res = subprocess.run(["make", "check"], cwd=root, text=True, capture_output=True)
     assert res.returncode != 0
-    assert "harness/ is missing on this machine: run install.sh" in res.stderr
+    assert "harness/ is not linked on this machine: run make harness-link" in res.stderr
 
 
 @pytest.mark.e2e
@@ -277,4 +357,21 @@ def test_the_fallback_still_fails_when_a_file_has_a_target_name(tmp_path: Path) 
     (root / "check").write_text("not a target\n")
     res = subprocess.run(["make", "check"], cwd=root, text=True, capture_output=True)
     assert res.returncode != 0
-    assert "harness/ is missing on this machine" in res.stderr
+    assert "harness/ is not linked on this machine" in res.stderr
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("template", TEMPLATES)
+def test_migrate_upgrades_the_guard_to_name_make_harness_link(
+    tmp_path: Path, template: str
+) -> None:
+    current = (TOOLKIT / template / "Makefile").read_text()
+    v2 = (TOOLKIT / template / "_bases/makefile-guard/2").read_text()
+    v3 = (TOOLKIT / template / "_bases/makefile-guard/3").read_text()
+    assert v3 in current
+    root = _project(tmp_path, current.replace(v3, v2))
+    res = _migrate(root)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert (root / "Makefile").read_text() == current
+    assert _migrate(root).returncode == 0  # idempotent
+    assert (root / "Makefile").read_text() == current

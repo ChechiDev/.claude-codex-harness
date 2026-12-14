@@ -9,7 +9,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import TOOLKIT
+from conftest import TOOLKIT, human_env
 
 pytestmark = pytest.mark.e2e  # real install.sh / make check (#68)
 
@@ -26,7 +26,7 @@ def _env(tmp_path: Path, identity: bool = True) -> dict[str, str]:
     # Isolated from the machine's ~/.claude and ~/.gitconfig.
     empty_cfg = tmp_path / "empty.gitconfig"
     empty_cfg.touch()
-    base = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "HARNESS_"))}
+    base = {k: v for k, v in human_env().items() if not k.startswith(("GIT_", "HARNESS_"))}
     env = {
         **base,
         "CLAUDE_HOME": str(tmp_path / "claude-home"),
@@ -46,9 +46,9 @@ def _install(dest: Path, env: dict[str, str], *args: str) -> subprocess.Complete
     )
 
 
-def _git(dest: Path, env: dict[str, str], *args: str) -> str:
+def _git(dest: Path, env: dict[str, str], *args: str, check: bool = True) -> str:
     res = subprocess.run(
-        ["git", *args], cwd=dest, env=env, text=True, capture_output=True, check=True
+        ["git", *args], cwd=dest, env=env, text=True, capture_output=True, check=check
     )
     return res.stdout.strip()
 
@@ -94,6 +94,86 @@ def test_fresh_repo_gets_root_commit_and_setup_branch(tmp_path: Path, lang: str)
     assert message == "chore: install harness"
     assert _git(dest, env, "branch", "--show-current") == "chore/project-setup"
     assert _git(dest, env, "status", "--porcelain") == ""
+
+
+PORTABLE = {
+    ".claude/agents": "../.harness/toolkit/agents",
+    ".claude/codex": "../.harness/toolkit/codex",
+    ".claude/skills": "../.harness/toolkit/skills",
+    ".claude/settings.json": "../.harness/toolkit/settings.json",
+    "harness": ".harness/toolkit/lib",
+}
+
+
+@pytest.mark.parametrize("lang", sorted(LANG_ARGS))
+def test_root_commit_versions_portable_links_only(tmp_path: Path, lang: str) -> None:
+    # The links are relative to the local anchor: no path of this machine reaches git.
+    dest = tmp_path / "proj"
+    env = _env(tmp_path)
+    assert _install(dest, env, *LANG_ARGS[lang]).returncode == 0
+    for rel, target in PORTABLE.items():
+        assert _git(dest, env, "cat-file", "blob", f"main:{rel}") == target, rel
+    assert ".harness/toolkit" in (dest / ".gitignore").read_text().splitlines()
+    assert os.readlink(dest / ".harness/toolkit") == str(TOOLKIT)
+    tracked = _git(dest, env, "ls-files", "-z").split("\0")
+    assert ".harness/toolkit" not in tracked
+    blobs = _git(dest, env, "grep", "-I", "-l", str(tmp_path), "main", "--", ".", check=False)
+    assert blobs == ""
+
+
+def test_a_clone_elsewhere_is_ready_after_link(tmp_path: Path) -> None:
+    env = _env(tmp_path)
+    origin = tmp_path / "proj"
+    assert _install(origin, env, "--c", "demo").returncode == 0
+    clone = tmp_path / "other-machine" / "proj"
+    _git(tmp_path, env, "clone", "-q", "-b", "chore/project-setup", str(origin), str(clone))
+    assert not (clone / "harness/harness.mk").exists()
+
+    res = _install(clone, env, "--link")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert (clone / "harness/harness.mk").is_file()
+    assert _git(clone, env, "status", "--porcelain", "-uall") == ""
+    status = subprocess.run(["make", "status"], cwd=clone, env=env, text=True, capture_output=True)
+    assert status.returncode == 0, status.stdout + status.stderr
+
+
+def test_an_unterminated_gitignore_still_ignores_the_anchor(tmp_path: Path) -> None:
+    dest = tmp_path / "proj"
+    dest.mkdir()
+    (dest / ".gitignore").write_text(".env\n.harness/migrations/\nnotes.txt")  # no final \n
+    env = _env(tmp_path)
+    assert _install(dest, env, "--c", "demo").returncode == 0
+    lines = (dest / ".gitignore").read_text().splitlines()
+    assert "notes.txt" in lines and ".harness/toolkit" in lines
+    assert ".harness/toolkit" not in _git(dest, env, "ls-files").splitlines()
+
+
+def test_a_re_included_anchor_stops_the_root_commit(tmp_path: Path) -> None:
+    dest = tmp_path / "proj"
+    dest.mkdir()
+    (dest / ".gitignore").write_text(".harness/toolkit\n!.harness/toolkit\n")
+    env = _env(tmp_path)
+    res = _install(dest, env, "--c", "demo")
+    assert res.returncode == 1
+    assert ".harness/toolkit is not ignored" in res.stdout
+    log = subprocess.run(["git", "log"], cwd=dest, env=env, capture_output=True, check=False)
+    assert log.returncode != 0  # nothing committed
+
+
+def test_link_modes_never_create_the_project_dir(tmp_path: Path) -> None:
+    env = _env(tmp_path)
+    for args in (["--link"], ["--migrate-links"]):
+        res = _install(tmp_path / "nowhere", env, *args)
+        assert res.returncode == 2, args
+        assert not (tmp_path / "nowhere").exists(), args
+
+
+def test_link_and_migrate_links_take_no_other_option(tmp_path: Path) -> None:
+    env = _env(tmp_path)
+    for args in (["--link", "--force"], ["--migrate-links", "--migrate"], ["--link", "--apply"]):
+        res = _install(tmp_path / "proj", env, *args)
+        assert res.returncode == 2, args
 
 
 def test_existing_history_is_left_untouched(tmp_path: Path) -> None:
@@ -345,6 +425,8 @@ def test_existing_repo_keeps_the_harness_symlinks_out_of_git_locally(tmp_path: P
     exclude = Path(_git(root, env, "rev-parse", "--git-path", "info/exclude"))
     excluded = (root / exclude).read_text().splitlines()
     assert "/backend/harness" in excluded
+    assert "/backend/.harness/toolkit" in excluded
+    assert os.readlink(root / "backend/harness") == ".harness/toolkit/lib"
 
 
 def test_exclude_entries_are_not_duplicated(tmp_path: Path) -> None:

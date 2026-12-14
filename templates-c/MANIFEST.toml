@@ -8,7 +8,7 @@
 id = "makefile-guard"
 path = "Makefile"
 mode = "fragments"
-current = "2"
+current = "3"
 signature = [
   "# Harness targets, shared by every project (keep this block last).",
   "# Harness targets, shared by every project (keep this block last). harness/ is a",
@@ -24,6 +24,10 @@ sha256 = "85044a1f72e9421d1eb71ec0383e24741d9077cb93373f58e11f6c6afc63d369"
 [[template.version]]
 version = "2"
 sha256 = "3f378183d25ae2f4ee79e721ba635b8c0cafcf894bf02956cbd81741849d5e1f"
+
+[[template.version]]
+version = "3"
+sha256 = "ae499b9a32194ec288934736b18fe781fb1676b33c1460c08bbbd9a02ae0420a"
 
 [[template]]
 id = "claude-import"

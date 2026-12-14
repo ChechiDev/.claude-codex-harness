@@ -492,7 +492,7 @@ are **human-only**: run them from your own shell, never ask Claude to run them.
 - **Links are never touched.** The links (`.claude/agents`, `.claude/codex`,
   `.claude/skills`, `.claude/settings.json`, `harness`) must already point into
   the toolkit; a missing or wrong one stops the migration with the command to
-  fix it. A project whose `.claude/skills` is a real directory (per-skill links)
+  fix it (`make harness-link`; their shape is `--migrate-links`'s, below). A project whose `.claude/skills` is a real directory (per-skill links)
   is not supported until Track 2.
 - **Only harness-owned parts.** `docs/plan/issues/README.md` is the harness's
   whole file; in `Makefile`, `CLAUDE.md` and `AGENTS.md` only the harness
@@ -518,6 +518,56 @@ are **human-only**: run them from your own shell, never ask Claude to run them.
 - **Migration level.** `make check` reports it; below the level the toolkit
   requires it is a WARN (never a FAIL in this version) with the command to run.
 - Claude cannot write `.harness/` (guards).
+
+### Portable links (each clone, each machine)
+
+The five harness links are versioned **relative** to one machine-local anchor,
+`.harness/toolkit -> <toolkit>`, which git ignores:
+
+| Link (same in every clone) | Target |
+|---|---|
+| `harness` | `.harness/toolkit/lib` |
+| `.claude/agents`, `.claude/codex`, `.claude/skills` | `../.harness/toolkit/<agents \| codex \| skills>` |
+| `.claude/settings.json` | `../.harness/toolkit/settings.json` |
+
+- **Each clone, worktree or machine** runs `make harness-link` once (the toolkit
+  at `~/.claude-codex-harness`; elsewhere `make harness-link HARNESS_HOME=<toolkit>`;
+  the same as `install.sh <project> --link`). It creates the anchor and any link
+  git does not track, keeps them out of git (`.gitignore` or
+  `.git/info/exclude`), and changes nothing else: the tree stays clean. Until
+  then `make status`, `make check`… say `harness/ is not linked on this machine:
+  run make harness-link`, and the guards and hooks are not loaded (no
+  `.claude/settings.json`): link before opening Claude Code there.
+- **A tracked link is never rewritten by `make harness-link`.** A project
+  installed before this versions them with one machine's absolute paths
+  (`/home/<login>/.claude-codex-harness/…`): broken in every other clone. `make
+  check` WARNs about it, and `make harness-link` fails there naming the
+  migration. Move it once (**human-only**, from your own shell):
+
+  ```bash
+  ~/.claude-codex-harness/install.sh <project> --migrate-links          # dry-run: the plan
+  ~/.claude-codex-harness/install.sh <project> --migrate-links --apply  # write (asks y/N)
+  ```
+
+  It retargets the tracked links, adds
+  `.harness/toolkit` to the project's `.gitignore` and creates the anchor; it
+  refuses a tracked anchor, a linked `.gitignore`, uncommitted changes in those
+  files and an agent session, and never commits. If the committed Makefile's
+  harness block predates `make harness-link` it WARNs: run `--migrate` (above)
+  right after (it needs links that resolve, which `--migrate-links` just gave
+  this clone) and commit both together, apart from any other change, on the
+  base branch, before the next close. It refuses to run with anything else
+  staged and prints the steps: `git add` of what it wrote, `git add -p` of what
+  you review (files `--migrate` wrote or an earlier run left), a plain commit; then merge the
+  base branch into open branches (git only changes the links' targets there,
+  never deletes them) and every teammate pulls and runs `make harness-link`. To
+  undo before committing: `git checkout -- <the links> .gitignore`.
+- **CI** has no anchor: the harness targets fail as above and the project's own
+  targets (`make verify`…) run, as before.
+- Claude cannot write the anchor nor the links, nor run `install.sh --link` or
+  `--migrate-links` (guards); `make harness-link` and the Python entry points
+  also refuse an agent session. A fresh install (`install.sh <new project>`, as `py-init` runs
+  it) may create the links, never retarget existing ones.
 
 ## 11. Changelog and releases
 
