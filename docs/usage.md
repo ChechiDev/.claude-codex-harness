@@ -164,9 +164,11 @@ behaviour lists that oracle in `migrates:`:
 ```
 
 The task gate freezes the lists; the subtask's plan gate checks each entry
-(`migrates-ready`: exists, sealed, untouched), Codex rewrites exactly those files
+(exists, sealed, untouched), Codex rewrites exactly those files
 and the harness re-seals them (`progress/oracle_migrations/<id>.json`); the close
-commits exactly those paths. Never edit the oracle or run `seal` on it by hand.
+commits exactly those paths. Never edit the oracle or run `seal` on it by hand. If the
+plan gate ends in `CHANGES_REQUESTED` with those files already rewritten, relaunch it as
+they are: the next round checks them and re-seals them only with the approval.
 
 Before calling Codex the gate (like `make check`) runs the
 [plan lint](architecture.md#plan-lint-and-spec-budget): fix what it reports in the

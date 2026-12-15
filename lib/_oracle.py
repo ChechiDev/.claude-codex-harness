@@ -1355,6 +1355,18 @@ def _unaccounted(leaf: str, snap: Path, old: dict[str, str], leads: str) -> list
     return missing
 
 
+def _own_leads(leaf: str, leads: str) -> str:
+    """The leads that can account for the leaf's own oracle: not one that names only a
+    migrated oracle, whose tests often share their names (fly-in 2.7.3)."""
+    item = next((x for x in _harness.leaves() if str(x["id"]) == leaf), {})
+    migrated = [PurePosixPath(str(rel)).name for rel in item.get("migrates") or []]
+    return "\n".join(
+        lead
+        for lead in leads.splitlines()
+        if f"test_{leaf}." in lead or not any(_named(name, lead) for name in migrated)
+    )
+
+
 def _accounting(leaf: str, snap: Path, old: dict[str, str], leads: str) -> list[str] | str:
     """The unaccounted changes, or why they cannot be computed."""
     try:
@@ -1385,7 +1397,7 @@ def replan_accounted(args: list[str]) -> int:
         say("FAIL", f"replan-accounted {leaf}: refused: {found}")
         return 1
     snap, old = found
-    missing = _accounting(leaf, snap, old, _oracle_changes(text))
+    missing = _accounting(leaf, snap, old, _own_leads(leaf, _oracle_changes(text)))
     if isinstance(missing, str):
         say("FAIL", f"replan-accounted {leaf}: refused: {missing}")
         return 1

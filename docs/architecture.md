@@ -147,8 +147,10 @@ docs/plan/issues/
   done; one `in_progress` leaf across both lanes; the issue branch is enforced.
 - **Sealed oracles of other subtasks** change only through `migrates:`: frozen
   at the issue gate (or, for a task subtask, at its task gate: issue #149),
-  checked before the plan gate (`migrates-ready`), re-sealed atomically at
-  `PLAN_APPROVED` (`lib/_migrate.py`).
+  checked before the plan gate (`lib/_migrate_replan.py ready`), re-sealed atomically at
+  `PLAN_APPROVED` (`lib/_migrate.py`). A rejected round leaves them rewritten and unsealed:
+  the next one checks them assuming only those seals (`migrates:<id>`) and accounts for
+  every difference against a verified copy.
 - **Close**: one commit per `ISS-<n>.<k>`; the last one opens one PR with
   `Closes #<n>`; the claim is dropped once the PR is open.
 - **New issues**: a draft reviewed by Codex (`DRAFT_APPROVED`, sealed) is

@@ -115,13 +115,13 @@ def test_editing_the_snapshot_breaks_the_task_seal(plan: Plan) -> None:
 
 
 def test_migrates_ready_passes_for_a_task_subtask(plan: Plan) -> None:
-    _ok(_guard(_task(plan), "migrates-ready", "2.1.1"))
+    _ok(_task(plan).run_py("_migrate_replan.py", "ready", "2.1.1"))
 
 
 def test_migrates_ready_refuses_a_list_not_approved_by_the_task_gate(plan: Plan) -> None:
     _task(plan)
     _declare(plan, [ORACLE, OTHER])
-    res = _guard(plan, "migrates-ready", "2.1.1")
+    res = plan.run_py("_migrate_replan.py", "ready", "2.1.1")
     assert res.returncode == 1
     assert "2.1.1: migrates: differs from the list approved at its task gate" in _out(res)
 
@@ -129,7 +129,7 @@ def test_migrates_ready_refuses_a_list_not_approved_by_the_task_gate(plan: Plan)
 def test_migrates_ready_refuses_migrates_without_a_task_gate_snapshot(plan: Plan) -> None:
     _task(plan, migrates=[])
     _declare(plan, [ORACLE])
-    res = _guard(plan, "migrates-ready", "2.1.1")
+    res = plan.run_py("_migrate_replan.py", "ready", "2.1.1")
     assert res.returncode == 1
     assert "2.1.1: migrates: without a list approved at its task gate" in _out(res)
 
@@ -137,7 +137,7 @@ def test_migrates_ready_refuses_migrates_without_a_task_gate_snapshot(plan: Plan
 def test_migrates_ready_refuses_a_stale_entry(plan: Plan) -> None:
     _task(plan)
     (plan.root / ORACLE).write_text("tampered\n")
-    res = _guard(plan, "migrates-ready", "2.1.1")
+    res = plan.run_py("_migrate_replan.py", "ready", "2.1.1")
     assert res.returncode == 1
     assert f"{ORACLE} no longer matches its seal" in _out(res)
 
@@ -146,7 +146,7 @@ def test_migrates_ready_refuses_an_ineligible_entry(plan: Plan) -> None:
     rel = "tests/acceptance/test_1.9.9.py"
     _task(plan, migrates=[rel])
     (plan.root / rel).write_text("def test_x(): ...\n")
-    res = _guard(plan, "migrates-ready", "2.1.1")
+    res = plan.run_py("_migrate_replan.py", "ready", "2.1.1")
     assert res.returncode == 1
     assert f"{rel} is not sealed by any acceptance manifest" in _out(res)
 
@@ -309,7 +309,7 @@ def test_a_snapshot_that_does_not_match_the_task_seal_authorizes_nothing(plan: P
     _task(plan, migrates=[])
     _declare(plan, [ORACLE])
     (plan.root / SNAPSHOT).write_text(json.dumps({"2.1.1": [ORACLE]}))
-    res = _guard(plan, "migrates-ready", "2.1.1")
+    res = plan.run_py("_migrate_replan.py", "ready", "2.1.1")
     assert res.returncode == 1
     assert f"{SNAPSHOT} does not match its seal" in _out(res)
     _codex_plan_gate(plan)
@@ -325,7 +325,7 @@ def test_a_task_subtask_migrates_only_oracles_of_done_subtasks(plan: Plan) -> No
     spec = plan.root / "docs/plan/phase-01-p01/1.1.2-s.md"
     spec.write_text(spec.read_text().replace("- status: done", "- status: pending"))
     _ok(plan.run_py("sync_plan.py"))
-    res = _guard(plan, "migrates-ready", "2.1.1")
+    res = plan.run_py("_migrate_replan.py", "ready", "2.1.1")
     assert res.returncode == 1
     assert f"2.1.1: {OTHER} is sealed by 1.1.2, which is not done" in _out(res)
 

@@ -558,6 +558,7 @@ NOT_IN_CLAUDES_SANDBOX: dict[str, str] = {
     "_guard.py": "a hook (hooks run outside the sandbox); make check only reads",
     "_legacy.py": "human-run (legacy_inventory.sh create/review/seal are denied)",
     "_migrate.py": "human-run install.sh --migrate",
+    "_migrate_replan.py": "run by the plan gate (excluded); its history retry is the human's",
     "_pr.py": "run by review_with_codex.sh pr / close (excluded)",
     # Claude also runs `python3 harness/_resume.py` (WORKFLOW.md): that only reads; the
     # attempt ledger it keeps is written under .git/harness-*, by the excluded gates.

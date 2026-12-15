@@ -20,7 +20,8 @@ and computes the cascade of the counterfactual run (_plan_seal.cascade).
 
 Usage: _expect_red.py <ISS-n>   (cwd = project root)
        _expect_red.py leaf      T of the open subtasks (same exit codes)
-       _expect_red.py own <id>  T of a re-plan's plan gate: the subtask's own oracle files
+       _expect_red.py own <id>  T of a plan gate's later round: the subtask's own oracle
+          files and the oracles of its approved `migrates:`
        _expect_red.py cascade <target>  the other pending re-gates, none above <target>,
           comma separated on one line (possibly empty); exit 2 for a malformed target
        _expect_red.py sealed <target>  exit 0 when <target> was sealed before (a
@@ -123,13 +124,15 @@ def tolerated(root: Path, iid: str | None) -> tuple[list[str], list[str]]:
 
 
 def own(root: Path, leaf: str) -> tuple[list[str], list[str]]:
-    """(T, problems) of the re-plan's third run (fly-in 2.3.1): the leaf's own oracle
-    files only, never a `migrates:` entry (those must still match their seals)."""
+    """(T, problems) of the plan gate's third run (fly-in 2.3.1, 2.7.3): the leaf's own
+    oracle files and those of its approved `migrates:`, all rewritten to the behaviour it
+    has yet to build. A list that is not the approved one gives no T."""
     paths = _harness.acceptance_files(root, leaf)
     skip = _ignored(root, paths)
-    files = sorted(p.relative_to(root).as_posix() for p in paths if p not in skip)
-    problems = [f"{rel}: path the gate cannot exclude exactly" for rel in files
-                if not SAFE_PATH.match(rel)]  # fmt: skip
+    migrated, problems = _migrate._declared(root, leaf)
+    files = sorted({p.relative_to(root).as_posix() for p in paths if p not in skip} | {*migrated})
+    problems += [f"{rel}: path the gate cannot exclude exactly" for rel in files
+                 if not SAFE_PATH.match(rel)]  # fmt: skip
     return ([], problems) if problems else (files, [])
 
 
