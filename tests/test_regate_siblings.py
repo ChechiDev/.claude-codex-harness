@@ -212,7 +212,7 @@ def test_a_phase_subtask_cannot_migrate_an_oracle_its_task_gate_did_not_freeze(
         _spec("1.2.1", "in_progress", extra="- migrates:\n  - tests/acceptance/test_1.1.1.py\n"),
     )
     _sh(project, "make", "-s", "plan")
-    res = project.run("python3", "harness/_guard.py", "migrates-ready", "1.2.1")
+    res = project.run("python3", "harness/_migrate_replan.py", "ready", "1.2.1")
     assert res.returncode == 1
     assert "migrates: without a list approved at its task gate" in res.stdout + res.stderr
 

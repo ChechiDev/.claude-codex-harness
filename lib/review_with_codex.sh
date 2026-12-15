@@ -888,6 +888,7 @@ case "$PHASE" in
 esac
 [ -z "$MODE_FILE" ] || [ -f "$MODE_FILE" ] || { echo "mode prompt not found: $MODE_FILE" >&2; exit 1; }
 
+MIGRATE_PY="$HARNESS_DIR/_migrate_replan.py"
 REPLAN_SNAP=""; REPAIR=""; DOC_FAILS=""; FRAG_FAILS=""; REPAIR_DOC=""; REPAIR_FRAG=""
 # Preconditions: never review a step whose prerequisite is not approved yet.
 case "$PHASE" in
@@ -924,7 +925,7 @@ case "$PHASE" in
              exit 1
            fi ;;
   plan)    python3 "$HARNESS_PY" subtask-ready "$ID" || exit 1
-           python3 "$HARNESS_DIR/_guard.py" migrates-ready "$ID" || exit 1
+           python3 "$MIGRATE_PY" ready "$ID" || exit 1
            if [ -f "progress/acceptance_$ID.sha256" ]; then  # a re-plan (issue #125)
              REPLAN_SNAP="$(python3 "$HARNESS_DIR/_oracle.py" replan-snapshot "$ID")" ||
                { printf '%s\n' "$REPLAN_SNAP" >&2; exit 1; }
@@ -1153,14 +1154,27 @@ run's FAIL lines in your verdict."
     fi
   fi
 fi
-# Re-plan counterfactual run (fly-in 2.3.1): a rejected round of this re-plan may have
-# rewritten the oracle, which then no longer matches its seal, so the first run fails
-# integrity and only an approval re-seals it. Run the check again assuming exactly that
-# one seal matching (oracle:<id>: every other seal, the spec and the plan still checked);
-# if red, a third time without the subtask's own oracle tests (red by design while it is
+# Plan-gate counterfactual run (fly-in 2.3.1, 2.7.3): a rejected round of this gate may
+# have rewritten sealed oracles (a re-plan's own one, those of its `migrates:`), which then
+# no longer match their seals, so the first run fails integrity and only an approval
+# re-seals them. Run the check again assuming exactly those seals matching (oracle:<id>,
+# migrates:<id>: every other seal, the spec and the plan still checked); if red, a third
+# time without the subtask's own and migrated oracle tests (red by design while it is
 # built). An approval stands only with one run green and every oracle change accounted
 # for: both are enforced after the reviewer, before its verdict counts (fail closed).
-REPLAN_DRIFT=""; REPLAN_GREEN=""; REPLAN_FP=""
+REPLAN_DRIFT=""; REPLAN_GREEN=""; REPLAN_FP=""; REPLAN_TARGET=""
+# One digest of the oracles a green run vouches for: the migrated ones and the own one (a
+# first plan whose earlier round wrote none may still write it in this round).
+OWN_WRITTEN=""
+[ "$PHASE" != "plan" ] || ! compgen -G "tests/acceptance/test_$ID.*" >/dev/null || OWN_WRITTEN=1
+oracles_digest() {
+  local own="" migrated
+  if [ -n "$REPLAN_SNAP$OWN_WRITTEN" ]; then
+    own="$(python3 "$HARNESS_DIR/_oracle.py" replan-digest "$ID" 2>/dev/null)" || return 1
+  fi
+  migrated="$(python3 "$MIGRATE_PY" digest "$ID" 2>/dev/null)" || return 1
+  printf '%s %s' "$own" "$migrated"
+}
 replan_third_run() {
   local files rc log
   files="$(python3 "$HARNESS_DIR/_expect_red.py" own "$ID" 2>&1)"; rc=$?
@@ -1170,7 +1184,7 @@ No third run: the oracle files of $ID cannot be excluded exactly."
     return 0
   fi
   log="$(new_log "$PHASE-expect-red")"
-  run_check_tolerating "$log" "oracle:$ID" "$files"; rc=$?
+  run_check_tolerating "$log" "$REPLAN_TARGET" "$files"; rc=$?
   if [ "$rc" -eq 99 ]; then
     rm -f "$log"
     ASSUME_STEP="$ASSUME_STEP
@@ -1180,10 +1194,10 @@ changed (the counterfactual run decides alone)."
   fi
   [ "$rc" -ne 0 ] || REPLAN_GREEN=1
   ASSUME_STEP="$ASSUME_STEP
-Third run (re-plan): \`$CHECK_CMD\` again with HARNESS_ASSUME_APPROVED=oracle:$ID and
-HARNESS_EXPECT_RED=$(printf '%s' "$files" | paste -sd, -) (the gate excluded these oracle files of $ID
-from the tests, and in a C project from their build and format too; the counterfactual run
-above still linted, built and collected them):
+Third run (re-plan): \`$CHECK_CMD\` again with HARNESS_ASSUME_APPROVED=$REPLAN_TARGET and
+HARNESS_EXPECT_RED=$(printf '%s' "$files" | paste -sd, -) (the gate excluded these oracle files of $ID,
+its own and the migrated ones, from the tests, and in a C project from their build and format
+too; the counterfactual run above still linted, built and collected them):
 $(printf '%s\n' "$files" | sed 's/^/  - /')
 exit code $rc, full output in $log.
 With this run green, read the counterfactual run's log: each of its failures must be a test of
@@ -1196,31 +1210,43 @@ each diff and confirm it changes no test collection or selection:
 $(printf '%s\n' "$TOLERATED_CFG" | sed 's/^/  - /')"
   fi
 }
-REPLAN_DRC=1
+REPLAN_DRC=1; MIGRATE_DRC=1
 [ -z "$REPLAN_SNAP" ] || { python3 "$HARNESS_DIR/_oracle.py" replan-drift "$ID" 2>/dev/null; REPLAN_DRC=$?; }
+[ "$PHASE" != "plan" ] || { python3 "$MIGRATE_PY" drift "$ID" 2>/dev/null; MIGRATE_DRC=$?; }
 # Exit 1 is the only "no drift"; an error counts as drift with no green run (fail closed).
-[ "$REPLAN_DRC" -eq 1 ] || REPLAN_DRIFT=1
-if [ "$REPLAN_DRC" -eq 0 ]; then
-  # The green evidence is bound to the oracle these runs check (and the first run is
+[ "$REPLAN_DRC$MIGRATE_DRC" = "11" ] || REPLAN_DRIFT=1
+REPLAN_SEALS=""
+case "$REPLAN_DRC$MIGRATE_DRC" in
+  00|01) REPLAN_TARGET="oracle:$ID"
+         REPLAN_SEALS="
+  - oracle:$ID: the seal of this subtask's own oracle, progress/acceptance_$ID.sha256" ;;
+esac
+case "$REPLAN_DRC$MIGRATE_DRC" in
+  00|10) REPLAN_TARGET="${REPLAN_TARGET:+$REPLAN_TARGET,}migrates:$ID"
+         REPLAN_SEALS="$REPLAN_SEALS
+  - migrates:$ID: the seals of the oracles in its approved migrates:, and only for those files" ;;
+esac
+if [ -n "$REPLAN_TARGET" ]; then
+  # The green evidence is bound to the oracles these runs check (and the first run is
   # never it: with a drifted oracle only a HARNESS_CHECK_CMD override can be green).
-  REPLAN_FP="$(python3 "$HARNESS_DIR/_oracle.py" replan-digest "$ID")" || REPLAN_FP=""
+  REPLAN_FP="$(oracles_digest)" || REPLAN_FP=""
   if [ "$CHECK_RC" -ne 0 ] && [ -z "${HARNESS_CHECK_CMD+set}" ] && [ -n "$REPLAN_FP" ]; then
     REPLAN_LOG="$(new_log "$PHASE-assumed")"
-    run_check_assuming "$REPLAN_LOG" "oracle:$ID"
+    run_check_assuming "$REPLAN_LOG" "$REPLAN_TARGET"
     REPLAN_RC=$?
     [ "$REPLAN_RC" -ne 0 ] || REPLAN_GREEN=1
     ASSUME_STEP="
-Counterfactual run (re-plan): \`$CHECK_CMD\` again with HARNESS_ASSUME_APPROVED=oracle:$ID
-(only the seal of this subtask's own oracle, progress/acceptance_$ID.sha256, reads matching
-its current files; every other seal, the spec and the plan are checked as usual):
+Counterfactual run (re-plan): \`$CHECK_CMD\` again with HARNESS_ASSUME_APPROVED=$REPLAN_TARGET
+(only these seals read matching their current files; every other seal, the spec and the plan
+are checked as usual):$REPLAN_SEALS
 exit code $REPLAN_RC, full output in $REPLAN_LOG.
-The first run fails integrity because a rejected round of this re-plan rewrote the oracle,
-and only an approval re-seals it. You may approve only if this run is green, or the third
+The first run fails integrity because a rejected round of this gate rewrote these oracles,
+and only an approval re-seals them. You may approve only if this run is green, or the third
 run below is green; and your \`## Oracle changes\` must account, test by test, for every
-difference between the oracle and your read-only copy of the sealed oracle (list the first
-run's FAIL lines too). The oracle these runs checked is the one to approve: if you change it
-again, request changes (the next round checks it). The gate checks all of this before your
-verdict counts and refuses an approval otherwise."
+difference between each oracle and your read-only copy of the version it replaces (list the
+first run's FAIL lines too). The oracles these runs checked are the ones to approve: if you
+change one again, request changes (the next round checks it). The gate checks all of this
+before your verdict counts and refuses an approval otherwise."
     [ "$REPLAN_RC" -eq 0 ] || replan_third_run
   fi
 fi
@@ -1256,6 +1282,24 @@ spec, account for every test you change, add or remove, and never weaken one wit
 criterion change the upstream gates approved. An approval re-seals the oracle and voids any
 earlier code approval of $ID (its code gate runs again).
 Your read-only copy of the sealed oracle: $REPLAN_SNAP/oracle"
+fi
+# The migrated oracles once a round has sealed or rewritten them (fly-in 2.7.3): the
+# reviewer gets a verified copy of each and what differs now; a first round of a first
+# plan migrates them from the spec as always.
+if [ "$PHASE" = "plan" ] && [ -n "$REPLAN_SNAP$REPLAN_DRIFT" ]; then
+  if ! MIGRATED="$(python3 "$MIGRATE_PY" describe "$ID")"; then
+    attempt_end "$STEP" "$ID" fail "no verified copy of a migrated oracle"
+    exit 1
+  fi
+  [ -z "$MIGRATED" ] || REPLAN_STEP="$REPLAN_STEP
+
+Migrated oracles (the approved migrates: of $ID), each with your read-only copy of the version
+it replaces and the names whose code differs from it now:
+$MIGRATED
+The same rules hold for them: never weaken a test without a criterion change the upstream
+gates approved. Your \`## Oracle changes\` needs an entry for every name that differs when you
+approve, and for these files its lead names the file too, before the colon:
+\`- test_<id>.py::<name>: <cause> → <why it still proves its criterion>\`."
 fi
 
 # What Codex reads. The close gates (issue #62) read only their specs, reports and
@@ -1368,9 +1412,13 @@ if [ "$MODE_EXEC" = "manual" ]; then
   if [ -n "$REPLAN_SNAP" ]; then
     echo "--- before sealing a re-plan's approval: every oracle change accounted for ---"
     echo "python3 harness/_oracle.py replan-accounted $ID $REPLAN_SNAP $VERDICT_FILE"
-    if [ -n "$REPLAN_DRIFT" ] && [ -z "$REPLAN_GREEN" ]; then
-      echo "--- and the oracle drifted from its seal with no green run: do not seal an approval ---"
-    fi
+  fi
+  if [ -n "${MIGRATED:-}" ]; then
+    echo "--- before sealing an approval: every migrated oracle change accounted for ---"
+    echo "python3 harness/_migrate_replan.py accounted $ID $VERDICT_FILE"
+  fi
+  if [ -n "$REPLAN_DRIFT" ] && [ -z "$REPLAN_GREEN" ]; then
+    echo "--- and the oracle drifted from its seal with no green run: do not seal an approval ---"
   fi
   if [ -n "$SEAL_ON" ]; then
     echo "--- after $SEAL_ON, seal what was approved (human only) ---"
@@ -1379,6 +1427,7 @@ if [ "$MODE_EXEC" = "manual" ]; then
   if [ -n "$REPLAN_SNAP" ]; then
     echo "--- after the re-plan's seal, record the superseded oracle ---"
     echo "python3 harness/_oracle.py replan-history $ID $REPLAN_SNAP"
+    [ -z "${MIGRATED:-}" ] || echo "python3 harness/_migrate_replan.py history $ID"
   fi
   if [ "$PHASE" = "doc" ]; then
     if [ -n "$REPAIR" ]; then
@@ -1452,21 +1501,27 @@ if [ $RC -ne 0 ]; then
   attempt_end "$STEP" "$ID" fail "reviewer exited $RC"
   exit $RC
 fi
-# A re-plan's approval (fly-in 2.3.1) counts only with a green run when its oracle had
-# drifted from its seal, and with every oracle change named in its `## Oracle changes`;
+# An approval of a re-plan, or of any plan whose sealed oracles a rejected round rewrote
+# (fly-in 2.3.1, 2.7.3), counts only with a green run when an oracle had drifted from its
+# seal, and with every oracle change named in its `## Oracle changes`;
 # otherwise the EXIT trap restores the previous verdict and nothing is sealed.
 # Only a verdict read as CHANGES_REQUESTED skips this: an unreadable one is checked too.
 REPLAN_TOKEN="$(python3 "$HARNESS_PY" verdict "$VERDICT_FILE" 2>/dev/null)" || REPLAN_TOKEN=""
-if [ -n "$REPLAN_SNAP" ] && [ "$REPLAN_TOKEN" != "CHANGES_REQUESTED" ]; then
+if [ -n "$REPLAN_SNAP$REPLAN_DRIFT" ] && [ "$REPLAN_TOKEN" != "CHANGES_REQUESTED" ]; then
   if [ -n "$REPLAN_DRIFT" ] && { [ -z "$REPLAN_GREEN" ] || [ -z "$REPLAN_FP" ] ||
-      [ "$(python3 "$HARNESS_DIR/_oracle.py" replan-digest "$ID" 2>/dev/null)" != "$REPLAN_FP" ]; }; then
-    fail "re-plan of $ID: its oracle differs from its seal, and no counterfactual or third" \
+      [ "$(oracles_digest)" != "$REPLAN_FP" ]; }; then
+    fail "re-plan of $ID: an oracle differs from its seal, and no counterfactual or third" \
       "run was green on the oracle now under approval: the approval is refused, the previous" \
       "verdict restored (request changes; the next round checks the oracle)" >&2
     attempt_end "$STEP" "$ID" fail "re-plan approved without a green run on its oracle"
     exit 1
   fi
-  if ! python3 "$HARNESS_DIR/_oracle.py" replan-accounted "$ID" "$REPLAN_SNAP" "$VERDICT_FILE"; then
+  REPLAN_NAMED=1
+  [ -z "$REPLAN_SNAP" ] ||
+    python3 "$HARNESS_DIR/_oracle.py" replan-accounted "$ID" "$REPLAN_SNAP" "$VERDICT_FILE" ||
+    REPLAN_NAMED=""
+  python3 "$MIGRATE_PY" accounted "$ID" "$VERDICT_FILE" || REPLAN_NAMED=""
+  if [ -z "$REPLAN_NAMED" ]; then
     fail "re-plan of $ID: the approval does not account for every oracle change: refused," \
       "the previous verdict restored" >&2
     attempt_end "$STEP" "$ID" fail "re-plan oracle changes not accounted for"
@@ -1506,6 +1561,16 @@ if [ -n "$SEAL_ON" ] && [ "$TOKEN" = "$SEAL_ON" ]; then
       fail "the superseded oracle of $ID is not in its review history; retry:" \
         "python3 harness/_oracle.py replan-history $ID $REPLAN_SNAP" >&2
       attempt_end "$STEP" "$ID" fail "superseded oracle not recorded"
+      exit 1
+    fi
+    # A re-plan's superseded migrated oracles too (an approved one may be in no commit); a
+    # first plan replaces committed versions: only the copies go.
+    if [ -z "$REPLAN_SNAP" ]; then
+      python3 "$MIGRATE_PY" drop "$ID" || true
+    elif ! python3 "$MIGRATE_PY" history "$ID"; then
+      fail "the superseded migrated oracles of $ID are not in its review history; the" \
+        "human retries: python3 harness/_migrate_replan.py history $ID" >&2
+      attempt_end "$STEP" "$ID" fail "superseded migrated oracles not recorded"
       exit 1
     fi
   fi

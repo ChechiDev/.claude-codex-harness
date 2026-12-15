@@ -81,6 +81,16 @@ constant or import) whose code differs from the read-only copy, each at the star
 own entry (`- test_ac1_<slug>: ...`, before the colon); a reformatting alone needs no line. The gate checks both before your verdict counts and refuses the approval
 otherwise. Any other changed seal or file keeps the runs red: request changes.
 
+**Migrated oracles in a later round** — the same two rounds hold for the oracles of
+`migrates:`, in a re-plan or a first plan: a rewrite no run has checked, after a red run
+it was meant to fix, is a `CHANGES_REQUESTED`. In the next round the prompt assumes
+`HARNESS_ASSUME_APPROVED=migrates:<id>` (only the seals of those files read matching),
+leaves them out of the third run with your own oracle, and lists each one with a
+read-only copy of the version it replaces and the names that differ. Your `## Oracle
+changes` accounts for each of those names, with the file in the entry's lead
+(`- test_1.5.4.py::test_ac6_<slug>: ...`): a name alone does not count for a migrated
+file. When the copy is the last committed version, account for the whole migration.
+
 Verdict in `progress/plan_review_<N.M.K>.md`:
 
 ```markdown
@@ -100,8 +110,9 @@ Verdict in `progress/plan_review_<N.M.K>.md`:
 ## Requested changes (if CHANGES_REQUESTED)
 1. ...
 
-## Oracle changes (re-plan only)
+## Oracle changes (re-plan, or when the prompt lists migrated oracles)
 - test_ac1_<slug>: <cause: defect at <copy file:line> | criterion added/changed> → <why it proves ACn>
+- test_<migrated id>.<ext>::test_acN_<slug>: <cause> → <why> (migrated oracles: file and name)
 
 ## Finding → fix (re-review only)
 - <finding of the previous round> → fixed at <file:line> | still open

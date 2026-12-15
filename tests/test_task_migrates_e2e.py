@@ -76,15 +76,23 @@ REFERENCE = (
 )
 # The fake Codex: a task gate, and a plan gate that also rewrites I0_MIGRATE (and,
 # for the negative case, I0_ROGUE: an oracle the spec does not declare).
-MIGRATING_CODEX = FAKE_CODEX.replace(
-    '  phase)   verdict "progress/phase_review_$id.md" PHASE_APPROVED ;;\n',
-    '  phase)   verdict "progress/phase_review_$id.md" PHASE_APPROVED ;;\n'
-    '  task)    verdict "progress/task_review_$id.md" TASK_APPROVED ;;\n',
-).replace(
-    'printf \'%s\' "$I0_ACCEPTANCE_BODY" > "$I0_ACCEPTANCE"\n',
-    'printf \'%s\' "$I0_ACCEPTANCE_BODY" > "$I0_ACCEPTANCE"\n'
-    '           [ -z "${I0_MIGRATE:-}" ] || printf \'%s\' "$I0_MIGRATE_BODY" > "$I0_MIGRATE"\n'
-    '           [ -z "${I0_ROGUE:-}" ] || printf \'# rogue\\n\' >> "$I0_ROGUE"\n',
+MIGRATING_CODEX = (
+    FAKE_CODEX.replace(
+        '  phase)   verdict "progress/phase_review_$id.md" PHASE_APPROVED ;;\n',
+        '  phase)   verdict "progress/phase_review_$id.md" PHASE_APPROVED ;;\n'
+        '  task)    verdict "progress/task_review_$id.md" TASK_APPROVED ;;\n',
+    )
+    .replace(
+        'printf \'%s\' "$I0_ACCEPTANCE_BODY" > "$I0_ACCEPTANCE"\n',
+        'printf \'%s\' "$I0_ACCEPTANCE_BODY" > "$I0_ACCEPTANCE"\n'
+        '           [ -z "${I0_MIGRATE:-}" ] || printf \'%s\' "$I0_MIGRATE_BODY" > "$I0_MIGRATE"\n'
+        '           [ -z "${I0_ROGUE:-}" ] || printf \'# rogue\\n\' >> "$I0_ROGUE"\n',
+    )
+    .replace(
+        'verdict "progress/plan_review_$id.md" PLAN_APPROVED ;;\n',
+        'verdict "progress/plan_review_$id.md" PLAN_APPROVED\n'
+        '           printf \'\\n%s\\n\' "${I0_CHANGES:-}" >> "progress/plan_review_$id.md" ;;\n',
+    )
 )
 
 
@@ -190,7 +198,8 @@ def test_task_subtask_migrates_a_done_oracle_and_closes_in_one_commit(
     first = json.loads((project.root / RECORD).read_text())["paths"][ORACLE]
     if replan:
         body = _oracle("1.1.1", "Hi").replace("by name", "by name, informally")
-        env = {**env, "I0_MIGRATE_BODY": body}
+        changes = "## Oracle changes\n- test_1.1.1.py::test_ac1_greets: criterion changed → AC1."
+        env = {**env, "I0_MIGRATE_BODY": body, "I0_CHANGES": changes}
         _ok(gate(project, env, "plan", "2.1.1"), "re-plan 2.1.1 (migrates again)")
         assert (project.root / ORACLE).read_text() == body
         again = json.loads((project.root / RECORD).read_text())["paths"][ORACLE]

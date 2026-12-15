@@ -77,7 +77,7 @@ def test_changing_migrates_after_the_issue_gate_breaks_the_issue_seal(plan: Plan
     assert plan.run_py("sync_plan.py").returncode == 0
     res = _guard(plan, "integrity")
     assert res.returncode == 0  # the spec is in its open plan gate: a warning only
-    res = _guard(plan, "migrates-ready", "ISS-14.1")
+    res = plan.run_py("_migrate_replan.py", "ready", "ISS-14.1")
     assert res.returncode == 1
     assert "ISS-14.1: migrates: differs from the list approved at the issue gate" in (
         res.stdout + res.stderr
@@ -88,7 +88,7 @@ def test_changing_migrates_after_the_issue_gate_breaks_the_issue_seal(plan: Plan
 
 
 def test_migrates_ready_passes_for_sealed_untouched_oracles(plan: Plan) -> None:
-    res = _guard(_issue_with_migration(plan), "migrates-ready", "ISS-14.1")
+    res = _issue_with_migration(plan).run_py("_migrate_replan.py", "ready", "ISS-14.1")
     assert res.returncode == 0, res.stdout + res.stderr
 
 
@@ -96,7 +96,7 @@ def test_migrates_ready_refuses_an_ownerless_oracle(plan: Plan) -> None:
     rel = "tests/acceptance/test_9.9.9.py"
     _issue_with_migration(plan, [rel])
     (plan.root / rel).write_text("def test_x(): ...\n")
-    res = _guard(plan, "migrates-ready", "ISS-14.1")
+    res = plan.run_py("_migrate_replan.py", "ready", "ISS-14.1")
     assert res.returncode == 1
     assert f"{rel} is not sealed by any acceptance manifest" in res.stdout + res.stderr
 
@@ -105,7 +105,7 @@ def test_migrates_ready_refuses_an_ownerless_oracle(plan: Plan) -> None:
 def test_migrates_ready_refuses_an_absent_oracle(plan: Plan) -> None:
     _issue_with_migration(plan)
     (plan.root / ORACLE).unlink()
-    res = _guard(plan, "migrates-ready", "ISS-14.1")
+    res = plan.run_py("_migrate_replan.py", "ready", "ISS-14.1")
     assert res.returncode == 1
     assert f"{ORACLE} does not exist" in res.stdout + res.stderr
 
@@ -113,14 +113,14 @@ def test_migrates_ready_refuses_an_absent_oracle(plan: Plan) -> None:
 def test_migrates_ready_refuses_an_already_modified_oracle(plan: Plan) -> None:
     _issue_with_migration(plan)
     (plan.root / ORACLE).write_text("tampered\n")
-    res = _guard(plan, "migrates-ready", "ISS-14.1")
+    res = plan.run_py("_migrate_replan.py", "ready", "ISS-14.1")
     assert res.returncode == 1
     assert f"{ORACLE} no longer matches its seal" in res.stdout + res.stderr
 
 
 def test_migrates_ready_without_migrates_is_a_no_op(plan: Plan) -> None:
     plan.phase("01", "1.1").sub("1.1.1", "done").sub("1.1.2").sync()
-    assert _guard(plan, "migrates-ready", "1.1.2").returncode == 0
+    assert plan.run_py("_migrate_replan.py", "ready", "1.1.2").returncode == 0
 
 
 # ── seal at PLAN_APPROVED ────────────────────────────────────────────────────

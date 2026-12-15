@@ -21,9 +21,6 @@ Commands:
                check (ignored or not) and the toolkit: the green-record key
   setup-pending  exit 1 if the setup branch (harness.toml [git] setup_branch) has
                  changes main does not contain yet (squash merges count as merged)
-  migrates-ready <id>  exit 1 unless every oracle in <id>'s `migrates:` exists, is
-                 sealed and untouched, and the list is the one frozen at its issue or
-                 task gate
   commit-message <file> <N.M.K>  exit 1 unless <file> is a close-commit message for
                  subtask <N.M.K>: subject ending in [N.M.K], no agent attribution
 
@@ -3278,13 +3275,16 @@ def _assumed_oracle(leaf: str, rel: str, target: Path) -> bool:
     matching, and only while they exist as regular files. Every other entry, and every
     other manifest, is checked as usual."""
     path = Path(rel)
-    if not (
+    return (
         _harness.assumed("oracle", leaf)
         and path.parent.as_posix() == "tests/acceptance"
         and path.stem == f"test_{leaf}"
         and target.is_file()
-    ):
-        return False
+        and _unlinked(path)
+    )
+
+
+def _unlinked(path: Path) -> bool:
     here = ROOT
     for part in path.parts:  # no link anywhere below the root: no aliased read
         here = here / part
@@ -3293,8 +3293,26 @@ def _assumed_oracle(leaf: str, rel: str, target: Path) -> bool:
     return True
 
 
+def _assumed_migrations() -> dict[str, str]:
+    """path -> leaf of the oracles a plan gate's counterfactual run assumes sealed
+    (HARNESS_ASSUME_APPROVED=migrates:<leaf>, fly-in 2.7.3): the approved `migrates:` of
+    that in-progress subtask, while they exist as regular files. Any other seal is
+    checked as usual."""
+    if "migrates:" not in os.environ.get(_harness.ASSUME_VAR, ""):
+        return {}
+    ids = [str(x["id"]) for x in _harness.leaves() if x["status"] == "in_progress"]
+    return {
+        rel: leaf
+        for leaf in ids
+        if _harness.assumed("migrates", leaf)
+        for rel in _migrate.assumable(ROOT, leaf)
+        if (ROOT / rel).is_file() and _unlinked(Path(rel))
+    }
+
+
 def check_seals() -> int:
     rc = 0
+    migrated = _assumed_migrations()
     manifests = sorted((ROOT / "progress").glob("acceptance_*.sha256"))
     for manifest in manifests:
         leaf = manifest.name.removeprefix("acceptance_").removesuffix(".sha256")
@@ -3306,6 +3324,9 @@ def check_seals() -> int:
             target = ROOT / rel
             if _assumed_oracle(leaf, rel, target):
                 say("OK", f"[ASSUMED] {rel} reads matching its seal (oracle:{leaf})")
+                continue
+            if rel in migrated:
+                say("OK", f"[ASSUMED] {rel} reads matching its seal (migrates:{migrated[rel]})")
                 continue
             if not target.is_file() or _sha256(target) != digest:
                 say(
@@ -3998,14 +4019,6 @@ def _run_guard(kind: str) -> int:
     return 0
 
 
-def migrates_ready(leaf: str) -> int:
-    """Plan-gate precondition of a subtask that declares `migrates:` (see _migrate.py)."""
-    problems = _migrate.ready_problems(ROOT, leaf)
-    for problem in problems:
-        say("FAIL", problem, sys.stderr)
-    return 1 if problems else 0
-
-
 def commit_message(path: str, leaf: str) -> int:
     """Validate the documenter's close message before the harness commits it."""
     try:
@@ -4032,7 +4045,6 @@ COMMANDS: dict[str, Callable[[list[str]], int]] = {
     "fingerprint": lambda _: fingerprint(),
     "setup-pending": lambda _: setup_pending(),
     "commit-message": lambda rest: commit_message(*rest) if len(rest) == 2 else _usage(),
-    "migrates-ready": lambda rest: migrates_ready(rest[0]) if len(rest) == 1 else _usage(),
 }
 
 

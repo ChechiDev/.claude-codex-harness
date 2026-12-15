@@ -12,7 +12,9 @@ has one sanctioned path, enforced here:
                  an earlier approval froze a list); a task re-gate whose lists
                  contradict a migration record fails closed (`stale_records`)
   plan gate      before Codex runs: every declared file exists, is sealed by at least
-                 one manifest and still matches it (`migrates-ready`)
+                 one manifest and still matches it, unless a rejected round of this gate
+                 rewrote it and a verified copy of the sealed version exists
+                 (`_migrate_replan.py ready`)
   PLAN_APPROVED  the changed sealed files must be exactly the declared ones; the
                  complete record progress/oracle_migrations/<leaf>.json (old and new
                  hash of each file) is written atomically first, then every owner
@@ -193,8 +195,29 @@ def _not_done_owners(root: Path, leaf: str, declared: list[str]) -> Problems:
     return problems
 
 
-def ready_problems(root: Path, leaf: str) -> Problems:
-    """Plan-gate precondition: the declared oracles exist, are sealed and untouched."""
+def assumable(root: Path, leaf: str) -> list[str]:
+    """The oracles the plan gate's counterfactual run may read as sealed
+    (HARNESS_ASSUME_APPROVED=migrates:<leaf>): the approved `migrates:`, or none at all
+    when the list is not exactly the approved one."""
+    declared, problems = _declared(root, leaf)
+    return [] if problems else declared
+
+
+def replaced(root: Path, leaf: str, rel: str, sealed: str) -> set[str]:
+    """The digests `rel` had before <leaf> migrated it to `sealed`, as its migration
+    record (or a superseded one) names them."""
+    found: set[str] = set()
+    for path in (record_path(root, leaf), *(p for _, p in archives(root, leaf))):
+        record = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        entry = record.get("paths", {}).get(rel) if record.get("complete") else None
+        if entry and entry["new"] == sealed:
+            found.add(str(entry["old"]))
+    return found
+
+
+def ready_problems(root: Path, leaf: str, kept: set[str]) -> Problems:
+    """Plan-gate precondition: the declared oracles exist, are sealed and untouched; one
+    in `kept` (a verified copy of its sealed version exists) may differ from its seal."""
     declared, problems = _declared(root, leaf)
     manifests = _manifests(root)
     for rel in declared:
@@ -204,8 +227,11 @@ def ready_problems(root: Path, leaf: str) -> Problems:
             problems.append(f"{leaf}: {rel} does not exist")
         elif not owners:
             problems.append(f"{leaf}: {rel} is not sealed by any acceptance manifest")
-        elif any(manifests[m][rel] != _sha256(target) for m in owners):
-            problems.append(f"{leaf}: {rel} no longer matches its seal")
+        elif rel not in kept and any(manifests[m][rel] != _sha256(target) for m in owners):
+            problems.append(
+                f"{leaf}: {rel} no longer matches its seal, and no rejected round of its plan "
+                "gate left a verified copy of the sealed version (the human decides)"
+            )
     return problems
 
 

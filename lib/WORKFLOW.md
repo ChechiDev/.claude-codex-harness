@@ -211,16 +211,26 @@ refuses the approval (the previous verdict stays) unless one is green and the ve
 verified copy of the sealed oracle (formatting alone does not count). Just relaunch the
 plan gate; never restore or edit the oracle by hand.
 
+The oracles of `migrates:` get the same second round, in a re-plan or a first plan: the
+gate keeps a verified copy of each before Codex runs, adds
+`HARNESS_ASSUME_APPROVED=migrates:<id>` (only the seals of those files read matching),
+leaves them out of the third run too, and refuses an approval whose `## Oracle changes`
+does not name the file and every name that differs. If a round of an older toolkit kept no
+copy, the last committed version stands in, when the migration record names it. A drift
+with neither an earlier round's copy nor a rejected verdict still stops the gate, and so
+does any other changed seal.
+
 **Migrating a done subtask's oracle (task lane).** When an approved change makes a
 criterion of a done subtask obsolete: (1) claude-planner lists that oracle in the
 `migrates:` of the spec that changes the behaviour (kickoff of the task); (2) `make
 plan` → **task gate** (`TASK_APPROVED` freezes the lists in
 `progress/task_migrations_N.M.json`, inside the task seal) → user OK; (3) start the
-subtask → **plan gate**: `migrates-ready` checks every entry first, Codex rewrites
+subtask → **plan gate**: `_migrate_replan.py ready` checks every entry first, Codex rewrites
 exactly those oracles, `PLAN_APPROVED` re-seals their manifests with a migration
 record; (4) implement → code gate → close, which commits exactly the migrated
 oracles, their manifests and the record. A list changed after the task gate, a
-stale entry (the oracle no longer matches its seal), an unsealed one, or any other
+stale entry (the oracle no longer matches its seal and no earlier round of this plan
+gate explains it), an unsealed one, or any other
 sealed file changed: the gate fails closed. Never edit or re-seal the oracle by hand.
 Never revert, edit or seal a verdict or a seal by hand to get out of it. Mind the
 round cap (`[review] max_rounds`): rejections caused by the coupling count too.
