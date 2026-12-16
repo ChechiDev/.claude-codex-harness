@@ -11,6 +11,8 @@ Checks: the two slots of the repository (C1), the shape of the pair (C2), the is
 lane (C3) and shared services (C9). Every refusal is one [FAIL] line with what to do.
 `footprint` is the effective footprint of the running line, as data (no command yet):
 the `files:` its leaves declare plus everything changed in this clone.
+`clash_problems` are the clash rules C4-C7 between two lines, pure; `line_data`,
+`plan_facts` and `sealed_among` collect what it needs, read-only (no command yet).
 
 The registry in origin does not exist yet: finding its tag refuses the check.
 Anything that cannot be read (origin, gh, harness.toml) refuses too. Without an
@@ -25,13 +27,17 @@ import posixpath
 import re
 import subprocess
 import sys
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
 import _close_scope
 import _config
+import _contract
 import _harness
 import _issue
+import _oracle
+import _plan_lint
 import sync_plan
 from _status import say
 
@@ -44,6 +50,35 @@ RE_CLAIM = re.compile(r"^(?:(ISS-\d+)|task-(\d+\.\d+))$")  # other claim/* tags:
 PR_LIMIT = 1000
 # Harness records: each line writes its own, and `update` rebuilds the shared ones.
 RE_BOOKKEEPING = re.compile(r"^(progress/.*|feature_list\.json|docs/plan/PLAN\.md)\Z", re.DOTALL)
+RE_PATHLIKE = re.compile(r"\w[./]|[./]\w")  # "a/b", "x.py", ".flake8"; not "." or "test"
+RE_COMMIT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+# C7: files every line depends on. The first ones by path, the others wherever they are.
+GLOBAL_PATHS = (
+    "harness.toml",
+    "docs/stack.md",
+    "docs/releases.md",
+    "progress/parallel.json",
+)
+GLOBAL_NAMES = frozenset(
+    {
+        "pyproject.toml",
+        ".gitattributes",
+        "uv.lock",
+        "poetry.lock",
+        "pdm.lock",
+        "Pipfile.lock",
+        "package-lock.json",
+        "npm-shrinkwrap.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "bun.lock",
+        "bun.lockb",
+        "Cargo.lock",
+        "go.sum",
+        "composer.lock",
+        "Gemfile.lock",
+    }
+)
 
 
 class ParallelError(Exception):
@@ -136,9 +171,11 @@ def _git_out(*args: str) -> str:
 
 def _merged_plan() -> _harness.Item:
     try:
-        data: _harness.Item = json.loads(_git_out("show", f"{_issue.BASE}:./{_issue.FEATURES}"))
+        data = json.loads(_git_out("show", f"{_issue.BASE}:./{_issue.FEATURES}"))
     except ValueError as exc:
         raise ParallelError(f"{_issue.FEATURES} of origin/main is not valid JSON") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("features"), list):
+        raise ParallelError(f"{_issue.FEATURES} of origin/main is not a plan")
     return data
 
 
@@ -393,7 +430,7 @@ class Footprint:
         return self.declared | self.changed
 
 
-def _declared_files(line: str) -> frozenset[str]:
+def _line_leaves(line: str) -> list[_harness.Item]:
     """Read from the specs themselves: feature_list.json may not be synced yet."""
     parser = sync_plan.PlanParser(sync_plan.PLAN_DIR)
     parser.parse()
@@ -403,11 +440,12 @@ def _declared_files(line: str) -> frozenset[str]:
     owners = [*data["features"], *_harness.issues(data)]
     if not any(str(owner["id"]) == line for owner in owners):
         raise ParallelError(f"{line} does not exist in docs/plan/")
+    return [leaf for leaf in _harness.leaves(data) if _harness.parse_id(str(leaf["id"]))[1] == line]
+
+
+def _declared_files(line: str) -> frozenset[str]:
     return frozenset(
-        _harness._normalize(str(path))
-        for leaf in _harness.leaves(data)
-        if _harness.parse_id(str(leaf["id"]))[1] == line
-        for path in leaf["files"]
+        _harness._normalize(str(path)) for leaf in _line_leaves(line) for path in leaf["files"]
     )
 
 
@@ -484,6 +522,274 @@ def footprint(line: str, base: str = f"refs/remotes/{_issue.BASE}") -> Footprint
     except (OSError, ValueError, KeyError, TypeError, _config.ConfigError) as exc:
         raise ParallelError(f"cannot read the footprint of {line}: {exc!r}") from exc
     return Footprint(line, fork, declared, changed)
+
+
+# ── C4-C7: clashes between the two lines ─────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class LineData:
+    """What one line brings to the clash rules. Paths are relative to the project."""
+
+    line: str
+    footprint: frozenset[str]  # effective: declared and changed
+    context: frozenset[str]  # `## Context` paths of its specs
+    depends: frozenset[str]  # leaves of other owners its leaves depend on
+    migrates: frozenset[str]  # sealed acceptance tests it rewrites
+
+
+@dataclass(frozen=True)
+class PlanFacts:
+    """What the rules need to know outside the two lines."""
+
+    complete: frozenset[str]  # leaves done or baseline in origin/main
+    skipped: frozenset[str]  # pending tasks the pair jumps over
+    sealed: frozenset[str]  # I4/I5 sealed inputs that the footprints could touch
+
+
+def _path(rel: str) -> str:
+    """Comparable form of a path; "" is the whole project."""
+    norm = posixpath.normpath(rel)
+    return "" if norm == "." else norm
+
+
+def _overlap(one: str, other: str) -> bool:
+    """The same path, or one inside the other (git gives a nested repository as `x/`)."""
+    a, b = _path(one), _path(other)
+    return a == b or not a or not b or a.startswith(f"{b}/") or b.startswith(f"{a}/")
+
+
+def _touching(paths: frozenset[str], others: frozenset[str]) -> list[str]:
+    return sorted(p for p in paths if any(_overlap(p, o) for o in others))
+
+
+def _is_global(rel: str) -> bool:
+    return not GLOBAL_NAMES.isdisjoint(_path(rel).split("/")) or any(
+        _overlap(rel, known) for known in GLOBAL_PATHS
+    )
+
+
+def _shared_files(first: LineData, second: LineData) -> list[Refusal]:
+    one, two = sorted((first, second), key=lambda data: data.line)
+    paths = sorted(
+        {*_touching(one.footprint, two.footprint), *_touching(two.footprint, one.footprint)}
+    )
+    if not paths:
+        return []
+    return [
+        Refusal(
+            f"{one.line} and {two.line} both touch {', '.join(paths)}",
+            "re-plan one so their files do not overlap, or run them one at a time",
+        )
+    ]
+
+
+def _open_dependency(data: LineData, other: LineData, dep: str, facts: PlanFacts) -> str:
+    """Why <dep> is not closed for this line, "" when it is."""
+    owner = _harness.parse_id(dep)[1]
+    if owner == other.line:
+        return "is in the other line"
+    if owner in facts.skipped:
+        return "is in a skipped task"
+    return "" if dep in facts.complete else "is not complete in origin/main"
+
+
+def _needs(data: LineData, other: LineData, facts: PlanFacts) -> list[Refusal]:
+    """C5, one direction: what <data> reads or waits for."""
+    problems = [
+        Refusal(
+            f"{data.line} depends on {dep}, which {why}",
+            "merge it first, or pick another line",
+        )
+        for dep in sorted(data.depends)
+        if (why := _open_dependency(data, other, dep, facts))
+    ]
+    read = _touching(data.context, other.footprint)
+    if read:
+        problems.append(
+            Refusal(
+                f"## Context of {data.line} reads {', '.join(read)}, which {other.line} changes",
+                "run them one at a time, or re-plan so it is not needed",
+            )
+        )
+    return problems
+
+
+def _sealed_and_global(data: LineData, facts: PlanFacts) -> list[Refusal]:
+    """C6 and C7: what a line may not touch while there is another one."""
+    problems = []
+    if data.migrates:
+        problems.append(
+            Refusal(
+                f"{data.line} has migrates: ({', '.join(sorted(data.migrates))})",
+                "run it alone: it rewrites sealed tests",
+            )
+        )
+    sealed = _touching(data.footprint, facts.sealed)
+    if sealed:
+        problems.append(
+            Refusal(
+                f"{data.line} touches sealed inputs: {', '.join(sealed)}",
+                "take them out of its files (undo the change), or run it alone",
+            )
+        )
+    shared = sorted(p for p in data.footprint if _is_global(p))
+    if shared:
+        problems.append(
+            Refusal(
+                f"{data.line} touches global paths: {', '.join(shared)}",
+                "take them out of its files (undo the change), or run it alone",
+            )
+        )
+    return problems
+
+
+def clash_problems(first: LineData, second: LineData, facts: PlanFacts) -> list[Refusal]:
+    """Rules C4-C7, always in both directions. Pure: it reads and writes nothing."""
+    return [
+        *_shared_files(first, second),
+        *_needs(first, second, facts),
+        *_needs(second, first, facts),
+        *_sealed_and_global(first, facts),
+        *_sealed_and_global(second, facts),
+    ]
+
+
+def _link_hop(path: str, root: str) -> tuple[str, str] | None:
+    """(the first symlink on <path>, the path it leads to), None when there is none."""
+    parts = path.split("/")
+    for i in range(1, len(parts) + 1):
+        link = "/".join(parts[:i])
+        if link != ".." and os.path.islink(link):
+            target = os.path.join(os.path.dirname(link), os.readlink(link), *parts[i:])
+            return link, os.path.relpath(os.path.abspath(target), root)
+    return None
+
+
+def _real_names(path: str, every_link: bool) -> set[str]:
+    """<path> and what it is when symlinks lead to it. <every_link> adds the links on the
+    way (retargeting one changes what is read); without it, only those it is itself."""
+    root = os.path.realpath(os.curdir)
+    names, current = {path}, _path(path)
+    for _ in range(40):
+        hop = _link_hop(current, root)
+        if hop is None:
+            return names | {current or "."}
+        if every_link or hop[0] == current:
+            names.add(hop[0])
+        current = hop[1]
+    raise ParallelError(f"{path} goes through too many symlinks")
+
+
+def _with_link_targets(paths: Iterable[str], every_link: bool = False) -> frozenset[str]:
+    return frozenset(name for path in paths for name in _real_names(path, every_link))
+
+
+def _context_paths(text: str) -> list[str]:
+    """What the plan lint reads as paths, plus what exists here that it skips (no
+    extension, no trailing slash): backticked spans, and prose words with a `/`."""
+    found = _plan_lint.context_paths(text)
+    for raw in _plan_lint._context_lines(text):
+        ticked = _plan_lint.RE_TICKED.findall(raw)
+        prose = _plan_lint.RE_TICKED.sub(" ", raw).split()
+        words = [*ticked, *(w for w in prose if "/" in w)]
+        cleaned = (_plan_lint._clean(word) for word in words)
+        found += [w for w in cleaned if _path(w) and not w.startswith("/") and os.path.exists(w)]
+    return found
+
+
+def line_data(line: str) -> LineData:
+    """The data of <line>, from its own clone (the current directory). The other line's
+    comes from what it published: its worktree is never read."""
+    found = footprint(line)
+    try:
+        leaves = _line_leaves(line)
+        context = _with_link_targets(
+            (
+                path
+                for leaf in leaves
+                for path in _context_paths(Path(leaf["spec"]).read_text(encoding="utf-8"))
+            ),
+            every_link=True,
+        )
+        touched = _with_link_targets(found.paths)
+        depends = frozenset(
+            str(dep)
+            for leaf in leaves
+            for dep in leaf["depends"]
+            if _harness.parse_id(str(dep))[1] != line
+        )
+        migrates = frozenset(str(path) for leaf in leaves for path in leaf["migrates"])
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ParallelError(f"cannot read the specs of {line}: {exc!r}") from exc
+    return LineData(line, touched, context, depends, migrates)
+
+
+def complete_in_main() -> frozenset[str]:
+    """Leaves done or baseline in origin/main (the caller checks that it is fresh)."""
+    try:
+        return frozenset(
+            str(leaf["id"])
+            for leaf in _harness.leaves(_merged_plan())
+            if leaf["status"] in sync_plan.COMPLETE
+        )
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ParallelError(f"cannot read the plan of origin/main: {exc!r}") from exc
+
+
+def plan_facts(running: str, new: str, sealed: frozenset[str]) -> PlanFacts:
+    """<sealed> is `sealed_among` both footprints."""
+    try:
+        skipped = frozenset(_skipped(Pair(running, new)))
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ParallelError(f"cannot read the skipped tasks: {exc!r}") from exc
+    return PlanFacts(complete_in_main(), skipped, sealed)
+
+
+def _baseline_inputs() -> tuple[_oracle.Inventory, _contract.Inventory]:
+    """The sealed inventories of I4 and I5, empty when there is no baseline."""
+    i4, i4_intact = _oracle.baseline()
+    i5, i5_intact = _contract.baseline()
+    if i4 is None and (_oracle.ROOT / _oracle.BASELINE_SEAL).is_file():
+        raise ParallelError(f"{_oracle.BASELINE} is sealed but missing")
+    for data, intact, name in ((i4, i4_intact, "I4"), (i5, i5_intact, "I5")):
+        if data is not None and not intact:
+            raise ParallelError(f"the {name} baseline does not match its seal")
+    if i5 and i5.get("version") != _contract.VERSION and isinstance(i5.get("from"), str):
+        # a version-1 baseline reads its flake8 side from git, and gives nothing on failure
+        if not RE_COMMIT_ID.fullmatch(i5["from"]):
+            raise ParallelError(f"{_contract.BASELINE} is not from a commit id")
+        _git_out("ls-tree", "-r", "--name-only", i5["from"])
+    selection = dict((i4 or {}).get("selection") or {})
+    return selection, _contract.sealed_inputs(i5) if i5 else {}
+
+
+def _named_files(inventory: dict[str, str]) -> set[str]:
+    """The files a sealed inventory names, in its keys or its values: what exists here,
+    and what only looks like a path (it may exist in the other line's clone)."""
+    words = {key.split("[", 1)[0].split(":", 1)[-1] for key in inventory}
+    words.update(word for value in inventory.values() for word in str(value).split())
+    return {w for w in words if w and (RE_PATHLIKE.search(w) or (_oracle.ROOT / w).is_file())}
+
+
+def sealed_among(paths: frozenset[str]) -> frozenset[str]:
+    """The I4/I5 inputs among <paths>, plus the files the sealed baselines name (so that a
+    directory among <paths> meets them)."""
+    if Path.cwd().resolve() != _oracle.ROOT:
+        raise ParallelError("run this from the project root")
+    try:
+        selection, contract = _baseline_inputs()
+        hits = {
+            path
+            for path in paths
+            if _oracle.selection_input(path, selection)
+            or _contract.config_input(path, contract)
+            or posixpath.basename(_path(path)) == "tox.ini"  # its content may be elsewhere
+        }
+        inputs = hits | _named_files(selection) | _named_files(contract)
+        return _with_link_targets(inputs, every_link=True)  # editing a target edits them
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise ParallelError(f"cannot read the sealed inputs: {exc!r}") from exc
 
 
 # ── check ────────────────────────────────────────────────────────────────────
