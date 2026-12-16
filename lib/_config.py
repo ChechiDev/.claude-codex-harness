@@ -39,6 +39,11 @@
   auto = true                            false: no push/PR at the last close (with [git] auto_pr)
   gh = "gh"                              the GitHub CLI the gates use
 
+  [parallel]                             two lines in one repository (_parallel.py, opt-in)
+  tests = "shared"                       shared (default) | isolated (testcontainers, DB and
+                                         ports per worktree): only isolated tests let both
+                                         lines run on one machine. Unknown keys fail closed.
+
   [sessions]                             parallel Claude sessions (harness/session_launch.sh)
   model = "sonnet"                       model of a session that executes a task/subtask
   effort = "medium"                      its effort: low | medium | high | xhigh | max
@@ -97,6 +102,7 @@ RE_BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 RE_TICKET = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 # A model alias or id (sonnet, claude-opus-5-5, opus[1m]): no spaces, no leading dash.
 RE_MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9]+\])?$")
+PARALLEL_TESTS = ("shared", "isolated")  # [parallel] tests; the first is the default
 SESSION_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 SESSION_KEYS = frozenset({"model", "effort", "high_risk_paths"})
 # No automatic escalation anymore: still accepted, so existing files keep loading.
@@ -189,6 +195,7 @@ class Config:
         default_factory=lambda: dict(DEFAULT_SURFACE_RULES)
     )
     areas: tuple[Area, ...] = ()  # [[areas]], in order; () = off
+    parallel_tests: str = "shared"  # isolated: both lines of a pair may share a machine
 
     @property
     def needs_ticket(self) -> bool:
@@ -297,6 +304,13 @@ def _codex(section: dict[str, Any]) -> dict[str, Any]:
         "codex_sandbox": _choice(section, "codex", "sandbox", CODEX_SANDBOXES),
         "codex_network": _flag(section, "codex", "network", False),
     }
+
+
+def _parallel(section: dict[str, Any]) -> dict[str, Any]:
+    unknown = set(section) - {"tests"}
+    if unknown:
+        raise ConfigError(f"{CONFIG_FILE}: [parallel] unknown key(s) {sorted(unknown)}")
+    return {"parallel_tests": _choice(section, "parallel", "tests", PARALLEL_TESTS)}
 
 
 def _gh(section: dict[str, Any]) -> str:
@@ -571,6 +585,7 @@ def load(root: Path) -> Config:
         **_codex(_section(data, "codex") or {}),
         **_sessions(_section(data, "sessions") or {}),
         areas=_areas(data),
+        **_parallel(_section(data, "parallel") or {}),
         **git_values,
     )
 
