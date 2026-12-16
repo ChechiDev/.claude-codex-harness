@@ -14,7 +14,7 @@ the `files:` its leaves declare plus everything changed in this clone.
 `clash_problems` are the clash rules C4-C7 between two lines, pure; `line_data`,
 `plan_facts` and `sealed_among` collect what it needs, read-only (no command yet).
 
-The registry in origin does not exist yet: finding its tag refuses the check.
+Nothing writes the registry (`_parallel_registry`) yet: finding its tag refuses the check.
 Anything that cannot be read (origin, gh, harness.toml) refuses too. Without an
 `origin` remote there is no pair, so there is nothing to check.
 """
@@ -37,11 +37,12 @@ import _contract
 import _harness
 import _issue
 import _oracle
+import _parallel_registry
 import _plan_lint
 import sync_plan
 from _status import say
 
-REGISTRY_REF = "refs/tags/harness/parallel"
+REGISTRY_REF = _parallel_registry.REF
 CLAIM_PREFIX = "refs/tags/claim/"
 HEADS_PREFIX = "refs/heads/"
 RE_LINE = re.compile(r"^(\d+\.\d+|ISS-\d+)$")
