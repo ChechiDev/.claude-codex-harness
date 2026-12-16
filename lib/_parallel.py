@@ -9,6 +9,9 @@ Usage: python3 _parallel.py check <running> <new> [--for <login>]
 
 Checks: the two slots of the repository (C1), the shape of the pair (C2), the issues
 lane (C3) and shared services (C9). Every refusal is one [FAIL] line with what to do.
+`footprint` is the effective footprint of the running line, as data (no command yet):
+the `files:` its leaves declare plus everything changed in this clone.
+
 The registry in origin does not exist yet: finding its tag refuses the check.
 Anything that cannot be read (origin, gh, harness.toml) refuses too. Without an
 `origin` remote there is no pair, so there is nothing to check.
@@ -17,14 +20,19 @@ Anything that cannot be read (origin, gh, harness.toml) refuses too. Without an
 from __future__ import annotations
 
 import json
+import os
+import posixpath
 import re
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+import _close_scope
 import _config
 import _harness
 import _issue
+import sync_plan
 from _status import say
 
 REGISTRY_REF = "refs/tags/harness/parallel"
@@ -34,10 +42,12 @@ RE_LINE = re.compile(r"^(\d+\.\d+|ISS-\d+)$")
 RE_ISSUE_BRANCH = re.compile(rf"^(?:{'|'.join(_issue.TYPE_LABELS.values())})/(ISS-\d+)-")
 RE_CLAIM = re.compile(r"^(?:(ISS-\d+)|task-(\d+\.\d+))$")  # other claim/* tags: ignored
 PR_LIMIT = 1000
+# Harness records: each line writes its own, and `update` rebuilds the shared ones.
+RE_BOOKKEEPING = re.compile(r"^(progress/.*|feature_list\.json|docs/plan/PLAN\.md)\Z", re.DOTALL)
 
 
 class ParallelError(Exception):
-    """Something the check needs cannot be read: it refuses."""
+    """Something that has to be read cannot be: refuse, never assume it is empty."""
 
 
 @dataclass(frozen=True)
@@ -111,16 +121,22 @@ def _require_fresh_main(origin: Origin) -> None:
 
 
 def _git_out(*args: str) -> str:
-    """Output of a git read that must work: a failure is never read as "nothing"."""
-    out = _issue.git(*args)
-    if out is None:
-        raise ParallelError(f"git {' '.join(args)} failed")
-    return out
+    """Output of a git read that must work: a failure is never read as "nothing", and
+    neither is anything it complains about while exiting 0 (a path it could not read, a
+    ref name it had to guess, a hook it could not run). File names keep their bytes."""
+    res = subprocess.run(
+        ["git", *args], capture_output=True, check=False, env={**os.environ, "LC_ALL": "C"}
+    )
+    complaints = (b"warning:", b"error:", b"fatal:")
+    if res.returncode != 0 or any(word in res.stderr for word in complaints):
+        detail = res.stderr.decode("utf-8", "replace").strip()
+        raise ParallelError(f"git {' '.join(args)} failed: {detail}")
+    return res.stdout.decode("utf-8", "surrogateescape")
 
 
 def _merged_plan() -> _harness.Item:
     try:
-        data: _harness.Item = json.loads(_git_out("show", f"{_issue.BASE}:{_issue.FEATURES}"))
+        data: _harness.Item = json.loads(_git_out("show", f"{_issue.BASE}:./{_issue.FEATURES}"))
     except ValueError as exc:
         raise ParallelError(f"{_issue.FEATURES} of origin/main is not valid JSON") from exc
     return data
@@ -358,6 +374,116 @@ def check_services(pair: Pair, cfg: _config.Config) -> list[Refusal]:
             "or give the new line to another machine (--for)",
         )
     ]
+
+
+# ── effective footprint ──────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class Footprint:
+    """What a line touches. Paths are relative to the project ("../x" is outside it)."""
+
+    line: str
+    base: str  # the commit the changes are measured from
+    declared: frozenset[str]  # `files:` of all its leaves
+    changed: frozenset[str]  # committed since base, staged, unstaged and untracked
+
+    @property
+    def paths(self) -> frozenset[str]:
+        return self.declared | self.changed
+
+
+def _declared_files(line: str) -> frozenset[str]:
+    """Read from the specs themselves: feature_list.json may not be synced yet."""
+    parser = sync_plan.PlanParser(sync_plan.PLAN_DIR)
+    parser.parse()
+    if parser.errors:
+        raise ParallelError(f"docs/plan cannot be read: {parser.errors[0]}")
+    data = sync_plan.build(parser)
+    owners = [*data["features"], *_harness.issues(data)]
+    if not any(str(owner["id"]) == line for owner in owners):
+        raise ParallelError(f"{line} does not exist in docs/plan/")
+    return frozenset(
+        _harness._normalize(str(path))
+        for leaf in _harness.leaves(data)
+        if _harness.parse_id(str(leaf["id"]))[1] == line
+        for path in leaf["files"]
+    )
+
+
+def _require_branch_of(line: str) -> None:
+    """The changes of another branch are not the line's: they would leave its own out."""
+    branch = _git_out("rev-parse", "--abbrev-ref", "HEAD").strip()
+    if Branches(_config.load(Path.cwd())).owner(branch) != line:
+        raise ParallelError(f"branch {branch} is not the branch of {line}")
+
+
+def _require_nothing_hidden() -> None:
+    """`git status` says nothing about assume-unchanged and skip-worktree files."""
+    entries = _git_out("ls-files", "-v", "-z", "--full-name", "--", ":/").split("\0")
+    hidden = [e[2:] for e in entries if e and (e[0].islower() or e[0] == "S")]
+    if hidden:
+        raise ParallelError(
+            f"git status cannot see changes of {hidden[0]} (assume-unchanged or skip-worktree)"
+        )
+
+
+def _commit_id(ref: str) -> str:
+    return _git_out("rev-parse", "--verify", f"{ref}^{{commit}}").strip()
+
+
+def _committed_paths(base: str, head: str) -> tuple[list[str], str]:
+    """Paths the commits since <base> changed, and the fork commit: each commit (a later
+    one may undo it; a merge only where it differs from every parent) and the net diff."""
+    forks = _git_out("merge-base", "--all", head, base).split()
+    diff = ("diff-tree", "-r", "-z", "--no-renames", "--name-only", "--ignore-submodules=none")
+    paths: list[str] = []
+    for fork in forks:
+        paths += _git_out(*diff, fork, head).split("\0")
+    for commit in _git_out("rev-list", head, f"^{base}").split():
+        paths += _git_out(*diff, "--root", "-c", "--no-commit-id", commit).split("\0")
+    return paths, forks[0]
+
+
+def _tree_paths() -> list[str]:
+    """Staged, unstaged and untracked, without refreshing (writing) the index."""
+    status = _git_out(
+        "--no-optional-locks",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--no-renames",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
+    )
+    changes = _close_scope.parse_porcelain(status.encode("utf-8", "surrogateescape"))
+    return [path for change in changes for path in change.paths()]
+
+
+def _changed_files(base: str) -> tuple[frozenset[str], str]:
+    _require_nothing_hidden()
+    prefix = _git_out("rev-parse", "--show-prefix").rstrip("\n")
+    # Both ends are pinned once: a fetch in the background must not move them. A commit
+    # landing before the tree is read would be in neither read.
+    head = _commit_id("HEAD")
+    committed, fork = _committed_paths(_commit_id(base), head)
+    paths = committed + _tree_paths()
+    if _commit_id("HEAD") != head:
+        raise ParallelError("HEAD moved while its changes were being read: retry")
+    found = (posixpath.relpath(path, prefix) if prefix else path for path in paths if path)
+    return frozenset(p for p in found if not RE_BOOKKEEPING.match(p)), fork
+
+
+def footprint(line: str, base: str = f"refs/remotes/{_issue.BASE}") -> Footprint:
+    """The effective footprint of <line>, from its own clone (the current directory).
+    Raises ParallelError when anything cannot be read: there is no partial answer."""
+    try:
+        declared = _declared_files(line)
+        _require_branch_of(line)
+        changed, fork = _changed_files(base)
+    except (OSError, ValueError, KeyError, TypeError, _config.ConfigError) as exc:
+        raise ParallelError(f"cannot read the footprint of {line}: {exc!r}") from exc
+    return Footprint(line, fork, declared, changed)
 
 
 # ── check ────────────────────────────────────────────────────────────────────
