@@ -323,9 +323,9 @@ def test_python_install_syncs_then_runs_make_check(tmp_path: Path) -> None:
     assert res.returncode == 0, res.stdout + res.stderr
     calls = log.read_text().splitlines()
     assert calls[0] == "sync --all-groups --quiet"
-    # make test runs pytest under coverage (Python profile v4).
+    # make test runs pytest in parallel (xdist) under coverage (Python profile v4).
     assert any(
-        call.startswith("run coverage run --rcfile=pyproject.toml -m pytest") for call in calls[1:]
+        call.startswith("run pytest -n ") and "--cov" in call.split() for call in calls[1:]
     ), calls
     rows = [line.split()[0] for line in res.stdout.splitlines()]
     assert "[uv]" in rows
