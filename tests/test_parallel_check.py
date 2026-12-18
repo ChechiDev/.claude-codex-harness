@@ -6,6 +6,7 @@ refs and the project files are exactly as before.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -16,7 +17,9 @@ from pathlib import Path
 from typing import Any
 
 import _config
+import _parallel_registry
 import pytest
+from _parallel_registry import Line, Registry
 from conftest import TOOLKIT, Plan
 
 MATRIX_OK = (
@@ -25,6 +28,7 @@ MATRIX_OK = (
 )
 ISOLATED = '[parallel]\ntests = "isolated"\n'
 RUNNING_BRANCH = "feat/1.3-task-1-3"
+TOKENS = ("11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222")
 
 FAKE_GH = """#!/usr/bin/env python3
 import json, os, sys
@@ -114,7 +118,8 @@ class Repo:
         local = "\n".join(
             line
             for line in self.git("for-each-ref").splitlines()
-            if "\trefs/harness/claim/" not in line  # the claim reader's cache
+            if "\trefs/harness/claim/" not in line  # the caches of the claim and pair readers
+            and "\trefs/harness/cache/" not in line
         )
         files = {
             p.relative_to(self.root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
@@ -218,11 +223,37 @@ def test_open_prs_and_tags_that_are_no_line_are_ignored(repo: Repo) -> None:
 # ── C1: the two slots ────────────────────────────────────────────────────────
 
 
-def test_c1_an_existing_registry_is_refused(repo: Repo) -> None:
+def _register(repo: Repo, *lines: str) -> None:
+    """A pair in origin, as another clone would leave it."""
+    entries = tuple(
+        Line("issue" if name.startswith("ISS") else "task", name, f"x/{name}-x", owner, "a" * 12, t)
+        for name, owner, t in zip(lines, ("ana", "bea"), TOKENS, strict=True)
+    )
+    first, second = entries
+    found = Registry("01", repo.git("rev-parse", "origin/main"), (first, second))
+    with contextlib.chdir(repo.root):
+        made = _parallel_registry._make_tag(found)
+        assert _parallel_registry._push("", made.oid).returncode == 0
+
+
+@pytest.mark.parametrize("lines", [("1.2", "1.4"), ("1.3", "1.4"), ("ISS-7", "1.5")])
+def test_c1_another_registered_pair_is_refused(repo: Repo, lines: tuple[str, str]) -> None:
+    _register(repo, *lines)
+    out = repo.refused("1.3", "1.5")
+    for line in set(lines) - {"1.3", "1.5"}:
+        assert f"at most 2 lines per repository: {line} is already open (pair)" in out
+
+
+def test_c1_the_registered_pair_itself_is_no_third_line(repo: Repo) -> None:
+    _register(repo, "1.3", "1.5")
+    repo.allowed("1.3", "1.5")
+
+
+def test_c1_an_unreadable_registry_is_refused(repo: Repo) -> None:
     repo.git("tag", "-a", "harness/parallel", "-m", "{}", "origin/main")
-    repo.git("push", "-q", "origin", "refs/tags/harness/parallel")
+    repo.git("push", "-q", "origin", "refs/tags/harness/parallel:refs/harness/parallel")
     repo.git("tag", "-d", "harness/parallel")
-    assert "a pair is already registered in origin" in repo.refused("1.3", "1.5")
+    assert "the registry in origin cannot be read" in repo.refused("1.3", "1.5")
 
 
 @pytest.mark.parametrize(("claim", "line"), [("ISS-9", "ISS-9"), ("task-1.4", "1.4")])
@@ -247,6 +278,11 @@ def test_c1_a_claim_and_a_pr_of_one_issue_are_one_line(repo: Repo) -> None:
     out = repo.refused("1.3", "1.5")
     assert out.count("ISS-9") == 1
     assert "(claim, open PR)" in out
+
+
+def test_c2_a_new_task_that_somebody_claimed_is_refused(repo: Repo) -> None:
+    repo.claim("task-1.5")
+    assert "task 1.5 is already claimed" in repo.refused("1.3", "1.5")
 
 
 def test_c1_claims_of_the_pair_itself_do_not_count(repo: Repo) -> None:

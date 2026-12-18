@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """The registry of the pair of parallel lines in origin (docs: parallel design, §1).
 
-A library: no command and no gate uses it yet. The registry is one annotated tag,
-`refs/tags/harness/parallel`, whose message is a JSON object (`Registry`). What origin
-has is the truth: `refs/harness/parallel` is only this clone's last copy, and a local tag
-of that name means nothing.
+A library: `_parallel.py check` and `_parallel_pair.py` use it. The registry is one ref of
+origin, `refs/harness/parallel`, that names an annotated tag object whose message is a JSON
+object (`Registry`). It is outside `refs/tags/` so that no ordinary fetch copies it and no
+`git push --tags` can bring a released pair back. What origin has is the truth: a clone
+keeps its last copy under another name (CACHE), which nothing decides on.
 
   read()                        what origin has now; None only when origin says there is none
+  is_mine(entry)                whether this worktree has the token of <entry>
+  taken_over(line)              the state of the entry this worktree took with its token
+  forget_old(entry, step)       whether an unanswered <step> was about another attempt
   begin(line)                   the token of this clone for <line>, saved before it is used
   create(line, registry)        register a pair; refused when there is one
   update(line, step, change)    change the entry of <line>, or delete the registry
@@ -38,14 +42,17 @@ from pathlib import Path
 from typing import IO, Any
 
 NAME = "harness/parallel"
-REF = f"refs/tags/{NAME}"
-CACHE = "refs/harness/parallel"
+REF = f"refs/{NAME}"
+CACHE = "refs/harness/cache/parallel"
 MAIN = "refs/heads/main"
 VERSION = 2
 ATTEMPTS = 3
 # An annotated tag always names a tagger: never the person, whose git identity has an email.
 TAGGER = "harness <harness@localhost>"
-MACHINE_ID_FILES = (Path("/etc/machine-id"), Path("/var/lib/dbus/machine-id"))
+MACHINE_ID_FILES: tuple[Path, ...] = (
+    Path("/etc/machine-id"),
+    Path("/var/lib/dbus/machine-id"),
+)
 
 STATES = ("provisional", "active", "reserved", "abandoned")
 HOSTLESS = ("reserved", "abandoned")  # a reserved line has no machine until its join
@@ -328,7 +335,7 @@ def _require_one_origin() -> None:
 
 
 def _fetch() -> subprocess.CompletedProcess[str]:
-    """Bring the tag to CACHE, and nothing else."""
+    """Bring the registry to CACHE, and nothing else."""
     quiet = ("--quiet", "--no-tags", "--no-prune", "--no-write-fetch-head")
     return _git("fetch", *quiet, "--no-recurse-submodules", "origin", f"+{REF}:{CACHE}")
 
@@ -387,7 +394,7 @@ def _require_in_main(base: str) -> None:
 
 
 def _make_tag(registry: Registry) -> Snapshot:
-    """A tag object in this clone, under no ref. Only what `read` accepts is written."""
+    """A tag object in this clone, under no ref yet. Only what `read` accepts is written."""
     now = datetime.now(UTC)
     text = json.dumps(_payload(replace(registry, at=now.isoformat(timespec="seconds"))))
     try:
@@ -419,6 +426,8 @@ class Pending:
     target: str  # "" deletes it
     pair: str  # Registry.pair of what it deletes or writes
     took: str  # the token it replaces, "" when it leaves the token as it is
+    seen: str  # the token its line had in <lease>: which attempt it was about
+    state: str  # and the state it had
 
 
 @dataclass(frozen=True)
@@ -426,6 +435,7 @@ class Intent:
     token: str = ""  # "" when this clone acts on a line that is not its own
     pending: Pending | None = None
     published: bool = False  # origin is known to have had the token
+    over: str = ""  # the state of the entry it took with the token, "" if it created it
 
 
 def _intent_path(line: str) -> Path:
@@ -442,12 +452,13 @@ def _parse_intent(text: str) -> Intent:
     token = "" if data["token"] == "" else _text(data, "token", RE_TOKEN)
     if not isinstance(data["published"], bool):
         raise ValueError(f"bad published: {data['published']!r}")
+    over = _choice(data, "over", ("", *STATES))
     if data["pending"] is None:
-        return Intent(token, None, data["published"])
+        return Intent(token, None, data["published"], over)
     raw = _object(data["pending"], list(Pending.__dataclass_fields__), "pending")
     if not all(isinstance(value, str) for value in raw.values()):
         raise ValueError("pending is not made of texts")
-    return Intent(token, Pending(**raw), data["published"])
+    return Intent(token, Pending(**raw), data["published"], over)
 
 
 def _load(line: str) -> Intent:
@@ -461,6 +472,31 @@ def _load(line: str) -> Intent:
             f"cannot read {path}, with the token of {line}: {exc}",
             "restore it; delete it only if the registry in origin does not have this line",
         ) from exc
+
+
+def is_mine(entry: Line) -> bool:
+    """This worktree has the token that <entry> has in origin."""
+    return _load(entry.id).token == entry.token
+
+
+def taken_over(line: str) -> str:
+    """The state that the entry of <line> had when this worktree took it, "" when it did
+    not take it: it created the pair."""
+    return _load(line).over
+
+
+def forget_old(entry: Line, step: str, done: str) -> bool:
+    """Whether the last <step> of this worktree on that line never got its answer and was
+    about another attempt or another state, not about <entry> as it is. (<done> is the
+    state it leads to: then it landed.) It is forgotten: asked again, it is new."""
+    with _lock(entry.id):
+        pending = _load(entry.id).pending
+        if pending is None or pending.step != step:
+            return False
+        if entry.token == pending.seen and entry.state in (pending.state, done):
+            return False
+        _settle(entry.id)
+        return True
 
 
 def _lock(line: str) -> IO[str]:
@@ -497,7 +533,7 @@ def _settle(line: str, gone: bool = False) -> None:
     if gone or not intent.token:
         _intent_path(line).unlink(missing_ok=True)
     elif intent.pending or not intent.published:
-        _save(line, Intent(intent.token, published=True))
+        _save(line, replace(intent, pending=None, published=True))
 
 
 def begin(line: str) -> str:
@@ -575,12 +611,13 @@ def _delete_landed(line: str, step: str, current: Registry | None, seen: str) ->
     return current.pair != pending.pair and not (entry and entry.token == seen)
 
 
-def _about(line: str, before: Snapshot | None, made: Snapshot | None) -> tuple[str, str]:
-    """`pair` and `took` of the push from <before> to <made>."""
+def _about(line: str, before: Snapshot | None, made: Snapshot | None) -> tuple[str, str, str, str]:
+    """`pair`, `took`, `seen` and `state` of the push from <before> to <made>."""
     old, new = (found.registry.line(line) if found else None for found in (before, made))
     took = old.token if old and new and old.token != new.token else ""
     found = made or before
-    return found.registry.pair if found else "", took
+    seen, state = (old.token, old.state) if old else ("", "")
+    return found.registry.pair if found else "", took, seen, state
 
 
 def _try(
@@ -593,7 +630,9 @@ def _try(
     made = _make_tag(after) if after else None
     lease, target = before.oid if before else "", made.oid if made else ""
     pending = Pending(step, lease, target, *_about(line, before, made))
-    _save(line, replace(_load(line), pending=pending))
+    intent = _load(line)
+    over = pending.state if pending.took and intent.token else intent.over
+    _save(line, replace(intent, pending=pending, over=over))
     res = _push(lease, target)
     if res.returncode != 0:
         return made, res.stderr.strip() or f"git push ended with {res.returncode}"
