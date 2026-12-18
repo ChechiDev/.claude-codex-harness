@@ -1,0 +1,569 @@
+#!/usr/bin/env python3
+"""Register, join and release the pair of parallel lines (docs: parallel design, §1, §3).
+
+Usage: python3 _parallel_pair.py register <running> <new> [--for <login>]
+       python3 _parallel_pair.py join <line>
+       python3 _parallel_pair.py release [--abandon <line>]
+  register  from the worktree of <running>, on its branch: check the pair, reserve both
+            places in origin and commit the ledger. <new> stays reserved until its join
+  join      from the worktree of <line>, on its branch: take the reserved place, or do an
+            abandoned line again
+  release   from anywhere: delete the registry once every line is closed in origin/main or
+            abandoned. --abandon gives up one line, whose branch, worktree and PR a person
+            has already deleted. While another line is open the pair stays registered: the
+            higher task still waits for the lower one, abandoned or not
+
+Whoever takes a place writes first and looks afterwards: its entry is born `provisional`,
+the live lines of origin are listed again, and if there are more than two it is taken
+back. Only then is the ledger committed and the entry `active`. Every command can be run
+again after a crash or a lost answer: it goes on from what origin has.
+
+No gate calls this yet. Every refusal is one line: `[FAIL] parallel: <reason> → <action>`.
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+import uuid
+from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path
+
+import _config
+import _harness
+import _issue
+import _parallel
+import _parallel_ledger
+import _parallel_registry as registry
+from _parallel import Pair, Refusal, Refused
+from _parallel_registry import Line, Registry, RegistryError
+from _status import say
+
+TAKEN = ("provisional", "active")  # somebody's clone has its token and may work on it
+NO_PAIR = "no pair is registered in origin"
+
+
+def _require_project() -> None:
+    if not _harness.FEATURES_FILE.is_file():  # the proofs are read from the same place
+        raise Refused(
+            Refusal(f"{_harness.FEATURES_FILE} is not here", "run it in the project root")
+        )
+    if not _parallel._has_origin():
+        raise Refused(
+            Refusal("no origin remote, so there is no pair", "add it (git remote add origin)")
+        )
+
+
+def _fetch() -> None:
+    """Without the tags: a claim copied here could go back to origin after its release."""
+    res = registry._git("fetch", "--quiet", "--no-tags", "origin")
+    if res.returncode != 0:
+        raise RegistryError(
+            f"cannot reach origin: {res.stderr}", "check the connection and run it again"
+        )
+
+
+def _refresh_main() -> _parallel.Origin:
+    """The proofs are read from the origin/main of this clone: bring it up to origin.
+    Returns the refs of origin, without the PRs: most commands do not need GitHub."""
+    _fetch()
+    origin = _parallel.Origin(_parallel._origin_refs(), ())
+    _parallel._require_fresh_main(origin)
+    return origin
+
+
+def _other(found: Registry, line: str) -> Line:
+    first, second = found.lines
+    return second if first.id == line else first
+
+
+def _entry(found: Registry, line: str) -> Line:
+    entry = found.line(line)
+    if entry is None:
+        raise RegistryError(f"{line} is not in the pair ({found})", "name one of its lines")
+    return entry
+
+
+def _as_pair(found: Registry) -> Pair:
+    first, second = found.lines
+    return Pair(first.id, second.id)
+
+
+def _branches() -> _parallel.Branches:
+    return _parallel.Branches(_config.load(Path.cwd()))
+
+
+# ── write, then look, then go active ─────────────────────────────────────────
+
+
+def _unconfirmed(found: Registry, line: str) -> bool:
+    """<line> is provisional and nobody is in the other place: no work hangs on the pair."""
+    return _entry(found, line).state == "provisional" and (
+        _other(found, line).state in registry.HOSTLESS
+    )
+
+
+def _given_back(line: str, state: str) -> registry.Change:
+    """Undo a place that was just taken: the whole pair when nobody else is in it, or the
+    entry back in the <state> it had."""
+
+    def change(found: Registry) -> Registry | None:
+        entry = _entry(found, line)
+        if entry.state in registry.HOSTLESS:
+            return found  # already given back
+        if entry.state == "active":
+            raise RegistryError(f"{line} is active now", "look at the pair again")
+        if _unconfirmed(found, line):
+            return None
+        return found.with_line(_emptied(entry, state))
+
+    return change
+
+
+def _emptied(entry: Line, state: str) -> Line:
+    return replace(entry, state=state, host=None, files=(), context=(), depends=())
+
+
+def _with_data(entry: Line, data: _parallel.LineData) -> Line:
+    return replace(
+        entry,
+        files=tuple(data.footprint),
+        context=tuple(data.context),
+        depends=tuple(data.depends),
+    )
+
+
+def _activated(data: _parallel.LineData) -> registry.Change:
+    line = data.line
+
+    def change(found: Registry) -> Registry:
+        entry = _entry(found, line)
+        if entry.state not in TAKEN:
+            raise RegistryError(f"{line} is {entry.state} now", "look at the pair again")
+        return found.with_line(replace(_with_data(entry, data), state="active"))
+
+    return change
+
+
+def _issue_problems(
+    line: str, origin: _parallel.Origin, running: bool, who: str = ""
+) -> list[Refusal]:
+    """C3: a claimed issue is of the clone that has its claim, a <running> one is claimed,
+    and any other one can still be started by <who> (by default, whoever runs this)."""
+    if not _harness.RE_ISSUE_ID.match(line):
+        return []
+    n = int(line.removeprefix("ISS-"))
+    if running or line in origin.claimed_lines():
+        return _parallel._check_running_issue(n, origin)
+    return _parallel._check_new_issue(n, origin, who or _issue._me())
+
+
+def _shared_host() -> str:
+    """This machine if two lines cannot be on it (C9), "" when its tests are isolated."""
+    isolated = _config.load(Path.cwd()).parallel_tests == "isolated"
+    return "" if isolated else registry.host_id()
+
+
+def _services_problems(other: Line, shared_host: str) -> list[Refusal]:
+    return [_parallel.SHARED_SERVICES] if shared_host and other.host == shared_host else []
+
+
+def _in_the_way(found: Registry, line: str, over: str) -> list[Refusal]:
+    """What the place of <line> cannot live with, as everything is now that it is written:
+    a third line, somebody who started the reserved line by another way meanwhile, and the
+    rules that were right when an earlier run took the place, <over> an entry of that
+    state ("": it registered the pair, so the line was running before)."""
+    origin, branches, other = _parallel.read_origin(), _branches(), _other(found, line)
+    problems = _parallel.check_slots(_as_pair(found), origin, branches)
+    problems += _issue_problems(line, origin, running=not over)
+    problems += _services_problems(other, _shared_host())
+    live = _parallel.live_lines(origin, branches)
+    if "open PR" in live.get(line, []):
+        problems.append(Refusal(f"{line} already has an open PR", "merge or close it first"))
+    proofs = [proof for proof in live.get(other.id, []) if proof != "pair"]
+    if other.state == "reserved" and proofs:
+        problems.append(
+            Refusal(
+                f"somebody else has started {other.id} ({', '.join(proofs)})",
+                "pick another line, or wait for its release",
+            )
+        )
+    elif other.state == "reserved" and not over:
+        problems += _issue_problems(other.id, origin, running=False, who=other.owner)
+    return problems
+
+
+def _give_back(line: str, state: str, problems: list[Refusal]) -> None:
+    """Always raises: <problems>, and why the place could not be given back, if so."""
+    try:
+        registry.update(line, "give back", _given_back(line, state))
+    except RegistryError as exc:
+        again = Refusal(
+            f"the place of {line} could not be given back: {exc.reason}",
+            "run the same command again",
+        )
+        raise Refused(*problems, again) from exc
+    raise Refused(*problems)
+
+
+def _confirm(found: Registry, line: str) -> str:
+    """The place of <line> is ours in origin: finish taking it, maybe after a crash.
+    Returns what to say."""
+    entry = _entry(found, line)
+    current = _parallel._git_out("branch", "--show-current").strip()
+    if current != entry.branch:
+        raise Refused(
+            Refusal(f"{line} is registered on branch {entry.branch}, not {current}", "switch to it")
+        )
+    data = None
+    if entry.state == "provisional":
+        over = registry.taken_over(line)
+        data = _parallel.published_data(line)  # an earlier run may have read older specs
+        problems = [*_parallel.migrates_problems(data), *_in_the_way(found, line, over)]
+        if problems:
+            _give_back(line, over or "reserved", problems)
+    skipped = tuple(_parallel._skipped(_as_pair(found)))
+    _parallel_ledger.commit(
+        _parallel_ledger.Record(line, _other(found, line).id, entry.branch, entry.token, skipped)
+    )
+    if data:
+        registry.update(line, "activate", _activated(data))
+    note = f"skipped: {', '.join(skipped)}; " if skipped else ""
+    return f"({found}; {note}ledger committed in {entry.branch})"
+
+
+# ── register ─────────────────────────────────────────────────────────────────
+
+
+def _branch_of_new(line: str) -> str:
+    """The branch the new line will have. Its join publishes the one it really has."""
+    if not _harness.RE_ISSUE_ID.match(line):
+        return _harness.task_branch(line, _config.load(Path.cwd()))
+    issue = _issue._view(int(line.removeprefix("ISS-")))
+    return _issue._names(issue, _issue.issue_type(issue["labels"]))[0]
+
+
+def _phase(pair: Pair) -> str:
+    tasks = [task for line in pair.lines if (task := _harness._task(line))]
+    return str(tasks[0]["phase"])
+
+
+def _kind(line: str) -> str:
+    return "issue" if _harness.RE_ISSUE_ID.match(line) else "task"
+
+
+def _first_entry(data: _parallel.LineData, owner: str) -> Line:
+    """The entry of the line of this worktree, with no token yet."""
+    entry = Line(
+        kind=_kind(data.line),
+        id=data.line,
+        branch=_parallel._git_out("branch", "--show-current").strip(),
+        owner=owner,
+        host=registry.host_id(),
+        token="",
+        state="provisional",
+    )
+    return _with_data(entry, data)
+
+
+def _create(pair: Pair) -> Registry:
+    _fetch()
+    problems = _parallel.problems_of(pair)
+    if problems:
+        raise Refused(*problems)
+    data = _parallel.published_data(pair.running)  # only from its own branch (D8)
+    problems = _parallel.migrates_problems(data)
+    if problems:
+        raise Refused(*problems)
+    me = _issue._me()
+    mine = _first_entry(data, me)
+    other = Line(
+        kind=_kind(pair.new),
+        id=pair.new,
+        branch=_branch_of_new(pair.new),
+        owner=pair.owner or me,
+        host=None,
+        token=str(uuid.uuid4()),  # nobody has it: the join changes it for its own
+        state="reserved",
+    )
+    base = _parallel._commit_id(f"refs/remotes/{_issue.BASE}")
+    mine = replace(mine, token=registry.begin(pair.running))
+    made = registry.create(pair.running, Registry(_phase(pair), base, (mine, other)))
+    return made.registry
+
+
+def register(pair: Pair) -> int:
+    _require_project()
+    before = registry.read()
+    found = before.registry if before else None
+    entry = found.line(pair.running) if found else None
+    if found is None or set(_as_pair(found).lines) != set(pair.lines) or entry is None:
+        found = _create(pair)
+    elif not (registry.is_mine(entry) and entry.state in TAKEN):
+        raise Refused(
+            Refusal(
+                f"the pair is already registered in origin ({found})",
+                f"run it in the worktree that has {pair.running}, or release the pair",
+            )
+        )
+    say("OK", f"parallel: {pair.new} goes with {pair.running} {_confirm(found, pair.running)}")
+    return 0
+
+
+# ── join ─────────────────────────────────────────────────────────────────────
+
+
+def _join_problems(found: Registry, line: str, me: str, shared_host: str) -> list[Refusal]:
+    """Why <me> cannot take the place of <line> as the registry is now."""
+    entry, other = _entry(found, line), _other(found, line)
+    problems = []
+    if entry.state in TAKEN:
+        problems.append(
+            Refusal(
+                f"{line} is already taken by {entry.owner} ({entry.state})",
+                f"work in the clone that has it, or give it up: release --abandon {line}",
+            )
+        )
+    elif entry.state == "reserved" and entry.owner.casefold() != me.casefold():
+        problems.append(Refusal(f"{line} is reserved for {entry.owner}", f"{entry.owner} joins it"))
+    if other.state == "provisional":
+        problems.append(
+            Refusal(
+                f"{other.owner} has not finished taking {other.id}",
+                f"{other.owner} runs the same command again in its worktree",
+            )
+        )
+    return problems + _services_problems(other, shared_host)
+
+
+def _take(found: Registry, line: str) -> Registry:
+    """Put this clone in the place of <line>, provisionally."""
+    origin = _refresh_main()
+    me, shared_host = _issue._me(), _shared_host()
+    problems = _join_problems(found, line, me, shared_host)
+    if _parallel.closed_in_main(line):
+        problems.append(Refusal(f"{line} is closed in origin/main", "there is nothing left to do"))
+    problems += _issue_problems(line, origin, running=False)
+    if problems:
+        raise Refused(*problems)
+    data = _parallel.published_data(line)  # only from its own branch
+    problems = _parallel.migrates_problems(data)
+    if problems:
+        raise Refused(*problems)
+    mine = replace(_first_entry(data, me), token=registry.begin(line))
+
+    def change(current: Registry) -> Registry:
+        entry = _entry(current, line)
+        if entry.token == mine.token and entry.state in TAKEN:
+            return current  # an earlier push of this join did land
+        problems = _join_problems(current, line, me, shared_host)
+        if problems:
+            raise Refused(*problems)
+        return current.with_line(mine)
+
+    made = registry.update(line, "join", change, seen=_entry(found, line).token)
+    if made is None:
+        raise RegistryError(NO_PAIR, "run it again")
+    return made.registry
+
+
+def join(line: str) -> int:
+    _require_project()
+    before = registry.read()
+    if before is None:
+        raise RegistryError(NO_PAIR, "whoever runs the other line registers the pair first")
+    found = before.registry
+    entry = _entry(found, line)
+    if not (entry.state in TAKEN and registry.is_mine(entry)):
+        found = _take(found, line)
+    say("OK", f"parallel: {line} is yours {_confirm(found, line)}")
+    return 0
+
+
+# ── release ──────────────────────────────────────────────────────────────────
+
+
+def _open_lines(found: Registry) -> list[Line]:
+    """The lines that still hold the pair: neither abandoned nor closed in origin/main."""
+    return [
+        line
+        for line in found.lines
+        if line.state != "abandoned" and not _parallel.closed_in_main(line.id)
+    ]
+
+
+def _update_or_gone(line: Line, step: str, change: registry.Change) -> Registry | None:
+    """The update of the entry that was seen, None when there is no registry any more:
+    whoever deleted it meanwhile did it by the same rules."""
+    try:
+        made = registry.update(line.id, step, change, seen=line.token)
+    except RegistryError:
+        if registry.read() is not None:
+            raise
+        return None
+    return made.registry if made else None
+
+
+def release() -> int:
+    _require_project()
+    _refresh_main()
+    before = registry.read()
+    if before is None:
+        say("OK", f"parallel: {NO_PAIR}, so there is nothing to release")
+        return 0
+    found = before.registry
+    seen = next((line for line in found.lines if registry.is_mine(line)), found.lines[0])
+
+    def change(current: Registry) -> None:
+        waiting = [
+            Refusal(
+                f"{line.id} ({line.owner}) is not closed in origin/main",
+                f"merge it, or give it up: release --abandon {line.id}",
+            )
+            for line in _open_lines(current)
+        ]
+        if waiting:
+            raise Refused(*waiting)
+
+    _update_or_gone(seen, "release", change)
+    say("OK", f"parallel: the pair is released ({found})")
+    return 0
+
+
+# ── release --abandon ────────────────────────────────────────────────────────
+
+
+def _worktrees_of(entry: Line) -> list[str]:
+    """Linked worktrees of this clone that have the token of <entry>. Their branch may be
+    gone, so the branch does not show them. Git also remembers worktrees that were deleted
+    by hand: those do not count."""
+    common = Path(_parallel._git_out("rev-parse", "--git-common-dir").rstrip("\n"))
+    found = []
+    for intent in common.glob(f"worktrees/*/harness-parallel-{entry.id}"):
+        dot_git = intent.parent / (intent.parent / "gitdir").read_text("utf-8").rstrip("\n")
+        if entry.token in intent.read_text("utf-8") and dot_git.exists():
+            found.append(str(dot_git.parent))
+    return found
+
+
+def _left_behind(entry: Line) -> list[Refusal]:
+    """What a person has to delete before the line can be given up."""
+    origin, branches = _parallel.read_origin(), _branches()
+    local = _parallel._git_out("for-each-ref", "refs/heads", "--format=%(refname:short)").split()
+
+    def of_line(names: list[str]) -> list[str]:
+        return [n for n in names if n == entry.branch or branches.of_task(entry.id, [n])]
+
+    problems = [
+        Refusal(f"worktree {path} is still here", f"git worktree remove {path}")
+        for path in _worktrees_of(entry)
+    ]
+    problems += [
+        Refusal(f"branch {name} is still here", f"git branch -D {name}") for name in of_line(local)
+    ]
+    problems += [
+        Refusal(f"branch {name} is still in origin", f"git push origin --delete {name}")
+        for name in of_line(origin.branches())
+    ]
+    problems += [
+        Refusal(f"{entry.id} has an open PR ({name})", "close it")
+        for name in of_line(list(origin.pr_heads))
+    ]
+    if _parallel.closed_in_main(entry.id):
+        problems.append(Refusal(f"{entry.id} is closed in origin/main", "use release alone"))
+    return problems
+
+
+def _abandoned(seen: Line) -> Callable[[Registry], Registry | None]:
+    def change(found: Registry) -> Registry | None:
+        entry = _entry(found, seen.id)
+        if entry.state not in (seen.state, "abandoned"):
+            raise RegistryError(f"{seen.id} is {entry.state} now", "look at the pair again")
+        if _unconfirmed(found, seen.id):
+            return None
+        after = found.with_line(_emptied(entry, "abandoned"))
+        if after.pr and after.pr.id == seen.id:
+            after = replace(after, pr=None)
+        return after if _open_lines(after) else None
+
+    return change
+
+
+def abandon(line: str) -> int:
+    _require_project()
+    _refresh_main()
+    before = registry.read()
+    if before is None:
+        say("OK", f"parallel: {NO_PAIR}, so there is nothing to abandon")
+        return 0
+    found = before.registry
+    entry = _entry(found, line)
+    if registry.forget_old(entry, "abandon", "abandoned"):
+        raise Refused(
+            Refusal(
+                f"an earlier --abandon of {line} was about another attempt: {entry.owner} "
+                f"has it now ({entry.state})",
+                "leave it, or run it again to give up this one",
+            )
+        )
+    problems = [] if _unconfirmed(found, line) else _left_behind(entry)
+    if problems:
+        raise Refused(*problems)
+    after = _update_or_gone(entry, "abandon", _abandoned(entry))
+    if after is None:
+        say("OK", f"parallel: {line} is abandoned and the pair is released ({found})")
+        return 0
+    say("OK", f"parallel: {line} is abandoned{_elsewhere(entry)}")
+    for other in _open_lines(after):
+        say(
+            "OK",
+            f"parallel: {other.id} ({other.owner}) is still open, so the pair stays in origin; "
+            f"to do {line} again: join {line}, on a new branch from {_issue.BASE}",
+        )
+    return 0
+
+
+def _elsewhere(entry: Line) -> str:
+    if entry.host in (None, registry.host_id()):
+        return ""
+    return f"; it was on another machine ({entry.owner}): its worktree there is not checked"
+
+
+# ── command line ─────────────────────────────────────────────────────────────
+
+_LINE = r"(?:\d+\.\d+|ISS-\d+)"
+RE_REGISTER = re.compile(rf"register ({_LINE}) ({_LINE})(?: --for (\S+))?")
+RE_JOIN = re.compile(rf"join ({_LINE})")
+RE_RELEASE = re.compile(rf"release(?: --abandon ({_LINE}))?")
+
+
+def _command(argv: list[str]) -> Callable[[], int] | None:
+    text = " ".join(argv)
+    if found := RE_REGISTER.fullmatch(text):
+        pair = Pair(found[1], found[2], found[3] or "")
+        return lambda: register(pair)
+    if found := RE_JOIN.fullmatch(text):
+        line = found[1]
+        return lambda: join(line)
+    if found := RE_RELEASE.fullmatch(text):
+        given_up = found[1]
+        return (lambda: abandon(given_up)) if given_up else release
+    return None
+
+
+def main(argv: list[str]) -> int:
+    command = _command(argv)
+    if command is None:
+        print(
+            "usage: _parallel_pair.py register <N.M|ISS-n> <N.M|ISS-n> [--for LOGIN]\n"
+            "       _parallel_pair.py join <N.M|ISS-n>\n"
+            "       _parallel_pair.py release [--abandon <N.M|ISS-n>]",
+            file=sys.stderr,
+        )
+        return 2
+    return _parallel.refusing(command)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

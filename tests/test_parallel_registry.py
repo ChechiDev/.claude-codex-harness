@@ -1,5 +1,5 @@
-"""The registry of the pair in origin (step 7a of the parallel design): one annotated tag,
-`refs/tags/harness/parallel`, changed only by compare-and-swap.
+"""The registry of the pair in origin (step 7a of the parallel design): one annotated
+tag object under `refs/harness/parallel`, changed only by compare-and-swap.
 
 Two clones (ana, bea) against a bare origin. Every test that writes ends in `World.holds`,
 which checks origin and what each clone reads from it.
@@ -27,8 +27,9 @@ import pytest
 from _parallel_registry import Line, PullRequest, Registry, RegistryError
 from conftest import TOOLKIT
 
-REF = "refs/tags/harness/parallel"
-CACHE = "refs/harness/parallel"
+REF = "refs/harness/parallel"
+CACHE = "refs/harness/cache/parallel"
+TAG = "refs/tags/harness/parallel"  # where `git tag` makes it: never the registry
 TOKENS = {
     "1.3": "11111111-1111-4111-8111-111111111111",
     "1.5": "22222222-2222-4222-8222-222222222222",
@@ -92,7 +93,7 @@ class World:
     def put(self, message: str) -> str:
         """Any tag message in origin, as another program would leave it."""
         self.git(self.bea, "tag", "-a", "-f", "harness/parallel", "-m", message, "origin/main")
-        self.git(self.bea, "push", "-q", "-f", "origin", REF)
+        self.git(self.bea, "push", "-q", "-f", "origin", f"{TAG}:{REF}")
         self.git(self.bea, "tag", "-d", "harness/parallel")
         return self.oid
 
@@ -100,7 +101,7 @@ class World:
         """Origin has the pair with these files per line (none given: no registry), both
         clones read exactly that, and nothing else changed in origin."""
         refs = self.git(self.origin, "for-each-ref", "--format=%(refname)").splitlines()
-        assert refs == (["refs/heads/main", REF] if files else ["refs/heads/main"])
+        assert refs == ([REF, "refs/heads/main"] if files else ["refs/heads/main"])
         if files:
             assert tuple(tuple(line["files"]) for line in self.body()["lines"]) == files
         for clone in (self.ana, self.bea):
@@ -128,14 +129,14 @@ def intent(clone: Path, line: str) -> dict[str, Any]:
     return data
 
 
-def settled(token: str) -> dict[str, Any]:
+def settled(token: str, over: str = "") -> dict[str, Any]:
     """The intent of a line whose entry in origin is the one of this clone."""
-    return {"token": token, "pending": None, "published": True}
+    return {"token": token, "pending": None, "published": True, "over": over}
 
 
 def give_token(clone: Path, line: str, token: str) -> None:
     intent_file(clone, line).write_text(
-        json.dumps({"token": token, "pending": None, "published": False})
+        json.dumps({"token": token, "pending": None, "published": False, "over": ""})
     )
 
 
@@ -358,7 +359,7 @@ def test_a_message_with_undecodable_bytes_is_an_error(paired: World) -> None:
     note.write_bytes(raw)
     where = ("-c", "i18n.commitEncoding=latin-1")
     paired.git(paired.bea, *where, "tag", "-a", "harness/parallel", "-F", str(note), "origin/main")
-    paired.git(paired.bea, "push", "-q", "-f", "origin", REF)
+    paired.git(paired.bea, "push", "-q", "-f", "origin", f"{TAG}:{REF}")
     everything_refuses(paired, paired.oid)
 
 
@@ -950,7 +951,7 @@ def test_a_line_is_taken_over_with_the_token_that_was_seen(paired: World, fault:
         paired.fault(fault)
     token = take_over(paired.bea, "1.5", TOKENS["1.5"])
     assert paired.body()["lines"][1]["token"] == token != TOKENS["1.5"]
-    assert intent(paired.bea, "1.5") == settled(token)
+    assert intent(paired.bea, "1.5") == settled(token, "active")
     paired.holds(("a0",), ("b0",))
     stale = updating("1.5", with_files("1.5"), "abandon", seen=TOKENS["1.5"])
     refused(paired.ana, stale, "token")  # an old abandon does not match any more
@@ -965,7 +966,7 @@ def test_a_join_goes_on_after_a_crash(paired: World, monkeypatch: pytest.MonkeyP
     token = take_over(paired.bea, "1.5", TOKENS["1.5"])
     assert paired.pushes() == 1
     assert paired.body()["lines"][1]["token"] == token
-    assert intent(paired.bea, "1.5") == settled(token)
+    assert intent(paired.bea, "1.5") == settled(token, "active")
 
 
 def test_a_pending_step_does_not_open_the_door_to_an_old_token(paired: World) -> None:
@@ -1205,6 +1206,34 @@ def test_a_lost_delete_does_not_take_the_next_pair(
     paired.holds(("c0",), ("d0",))
 
 
+def test_no_push_of_a_clone_brings_a_released_pair_back(paired: World) -> None:
+    """Under refs/tags/ an ordinary fetch copied the registry, and `git push --tags` from
+    that clone registered the released pair again."""
+    paired.holds(("a0",), ("b0",))
+    paired.git(paired.bea, "fetch", "-q", "--tags", "origin")
+    assert paired.git(paired.bea, "for-each-ref", "refs/tags") == ""
+    assert paired.git(paired.bea, "for-each-ref", CACHE) != ""  # its copy has another name
+    on(paired.ana, updating("1.3", release, "release"))
+    paired.git(paired.bea, "fetch", "-q", "origin")
+    paired.git(paired.bea, "push", "-q", "--tags", "origin")
+    paired.git(paired.bea, "push", "-q", "--all", "origin")
+    paired.holds()
+
+
+def test_pushing_the_harness_refs_of_a_clone_does_not_write_the_registry(paired: World) -> None:
+    """Each one goes to origin under its own name, and the copy of the registry is not REF."""
+    paired.holds(("a0",), ("b0",))
+    on(paired.ana, updating("1.3", release, "release"))
+    paired.git(paired.bea, "push", "-q", "origin", "refs/harness/*:refs/harness/*")
+    assert paired.oid == "" and on(paired.ana, registry.read) is None
+
+
+def test_a_tag_of_that_name_in_origin_is_not_the_registry(world: World) -> None:
+    world.git(world.bea, "tag", "-a", "harness/parallel", "-m", "{}", "origin/main")
+    world.git(world.bea, "push", "-q", "origin", TAG)
+    assert on(world.ana, registry.read) is None
+
+
 def test_deleting_what_is_gone_is_refused(world: World) -> None:
     refused(world.ana, lambda: registry.update("1.3", "release", release), "no pair")
 
@@ -1287,6 +1316,7 @@ def test_the_check_looks_at_the_same_ref() -> None:
 
 
 def test_nothing_is_connected_to_it_yet() -> None:
-    users = [p.name for p in (TOOLKIT / "lib").iterdir() if p.is_file() and p.suffix != ".pyc"]
-    named = {n for n in users if "_parallel_registry" in (TOOLKIT / "lib" / n).read_text()}
-    assert named <= {"_parallel.py", "_parallel_registry.py"}
+    files = [p for p in (TOOLKIT / "lib").iterdir() if p.is_file() and p.suffix != ".pyc"]
+    named = {p.name for p in files if "_parallel_" in p.read_text()}
+    names = ("", "_ledger", "_pair", "_registry")
+    assert named <= {f"_parallel{name}.py" for name in names}

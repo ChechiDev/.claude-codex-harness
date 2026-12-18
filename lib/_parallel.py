@@ -14,8 +14,10 @@ the `files:` its leaves declare plus everything changed in this clone.
 `clash_problems` are the clash rules C4-C7 between two lines, pure; `line_data`,
 `plan_facts` and `sealed_among` collect what it needs, read-only (no command yet).
 
-Nothing writes the registry (`_parallel_registry`) yet: finding its tag refuses the check.
-Anything that cannot be read (origin, gh, harness.toml) refuses too. Without an
+`read_origin` and `live_lines` say which lines are open in origin now, `closed_in_main`
+whether one is over. The pair is registered, joined and released by `_parallel_pair`.
+
+Anything that cannot be read (origin, gh, harness.toml, the registry) refuses. Without an
 `origin` remote there is no pair, so there is nothing to check.
 """
 
@@ -27,7 +29,7 @@ import posixpath
 import re
 import subprocess
 import sys
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -95,12 +97,21 @@ class Refusal:
         return f"parallel: {self.reason} → {self.action}"
 
 
+class Refused(Exception):
+    """What a command says no to, one [FAIL] line per problem."""
+
+    def __init__(self, *problems: Refusal) -> None:
+        self.problems = problems
+        super().__init__("; ".join(str(problem) for problem in problems))
+
+
 @dataclass(frozen=True)
 class Origin:
-    """One snapshot of origin: its refs and its open PRs (by head branch)."""
+    """One snapshot of origin: its refs, its open PRs (by head branch) and its pair."""
 
     refs: dict[str, str]
     pr_heads: tuple[str, ...]
+    pair: _parallel_registry.Registry | None = None
 
     def branches(self) -> list[str]:
         return [r.removeprefix(HEADS_PREFIX) for r in self.refs if r.startswith(HEADS_PREFIX)]
@@ -146,6 +157,12 @@ def _open_pr_heads() -> tuple[str, ...]:
     if len(heads) >= PR_LIMIT:
         raise ParallelError(f"gh lists {PR_LIMIT} or more open PRs: they cannot all be checked")
     return heads
+
+
+def read_origin() -> Origin:
+    refs = _origin_refs()
+    found = _parallel_registry.read() if REGISTRY_REF in refs else None
+    return Origin(refs, _open_pr_heads(), found.registry if found else None)
 
 
 def _require_fresh_main(origin: Origin) -> None:
@@ -232,42 +249,67 @@ class Branches:
 # ── C1: the two slots ────────────────────────────────────────────────────────
 
 
-def check_slots(pair: Pair, origin: Origin, branches: Branches) -> list[Refusal]:
-    problems = []
-    if REGISTRY_REF in origin.refs:
-        problems.append(
-            Refusal("a pair is already registered in origin", "wait until both lines are released")
-        )
-    others: dict[str, list[str]] = {}
-    found = [(line, "claim") for line in origin.claimed_lines()]
+def live_lines(origin: Origin, branches: Branches) -> dict[str, list[str]]:
+    """Every line open in origin, with what shows it. By identity: the claim and the PR of
+    a line of the pair are that line. Whoever takes a place (a pair, a join, a claim)
+    writes its own ref first and then looks here: if there are more than two, it takes its
+    ref back. Of two that write at once, at least one sees the other."""
+    found = [(line.id, "pair") for line in origin.pair.lines] if origin.pair else []
+    found += [(line, "claim") for line in origin.claimed_lines()]
     found += [(owner, "open PR") for head in origin.pr_heads if (owner := branches.owner(head))]
+    lines: dict[str, list[str]] = {}
     for line, proof in found:
-        if line not in pair.lines and proof not in others.setdefault(line, []):
-            others[line].append(proof)
-    problems += [
+        if proof not in lines.setdefault(line, []):
+            lines[line].append(proof)
+    return lines
+
+
+def check_slots(pair: Pair, origin: Origin, branches: Branches) -> list[Refusal]:
+    return [
         Refusal(
             f"at most 2 lines per repository: {line} is already open ({', '.join(proofs)})",
             "merge or release it first",
         )
-        for line, proofs in sorted(others.items())
+        for line, proofs in sorted(live_lines(origin, branches).items())
+        if line not in pair.lines
     ]
-    return problems
 
 
 # ── C2: shape of the pair ────────────────────────────────────────────────────
 
 
+def _task_closed_in_main(tid: str) -> bool:
+    close = _harness.task_close(tid).as_posix()
+    listed = _git_out("ls-tree", "--name-only", _issue.BASE, "--", close).strip()
+    merged = _git_out("show", f"{_issue.BASE}:./{close}") if listed else ""
+    verdict = _harness.RE_VERDICT.search(merged)
+    return verdict is not None and verdict.group(1) == "TASK_CLOSE_APPROVED"
+
+
+def _issue_closed_in_main(iid: str) -> bool:
+    """Issues have no close gate and no baseline: every leaf is done."""
+    try:
+        leaves = [leaf for leaf in _harness.leaves(_merged_plan()) if leaf["issue"] == iid]
+        return bool(leaves) and all(leaf["status"] == "done" for leaf in leaves)
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ParallelError(f"cannot read the plan of origin/main: {exc!r}") from exc
+
+
+def closed_in_main(line: str) -> bool:
+    """The proof that <line> is over, whatever happened to its branch: what origin/main
+    says (the caller checks that it is fresh, _require_fresh_main)."""
+    if _harness.RE_ISSUE_ID.match(line):
+        return _issue_closed_in_main(line)
+    return _task_closed_in_main(line)
+
+
 def _closed(tid: str, pid: str) -> bool:
     """Closed in this tree or in origin/main, or with every leaf already complete as
     baseline (nothing left to run)."""
-    close = _harness.task_close(tid).as_posix()
-    listed = _git_out("ls-tree", "--name-only", _issue.BASE, "--", close).strip()
-    merged = _git_out("show", f"{_issue.BASE}:{close}") if listed else ""
-    verdict = _harness.RE_VERDICT.search(merged)
     leaves = _harness._task_leaves(tid)
     return (
         _harness.task_closed(tid, pid)
-        or (verdict is not None and verdict.group(1) == "TASK_CLOSE_APPROVED")
+        or _task_closed_in_main(tid)
         or (bool(leaves) and all(leaf["status"] == "baseline" for leaf in leaves))
     )
 
@@ -288,6 +330,10 @@ def _has_specs(tid: str) -> bool:
 
 def _check_new_task(tid: str, origin: Origin, branches: Branches) -> list[Refusal]:
     problems = []
+    if tid in origin.claimed_lines():
+        problems.append(
+            Refusal(f"task {tid} is already claimed", "pick another task or wait for its release")
+        )
     if _has_specs(tid):
         problems.append(
             Refusal(f"task {tid} already has subtask specs", "it was started: pick another task")
@@ -402,16 +448,15 @@ def check_issues(pair: Pair, origin: Origin) -> list[Refusal]:
 # ── C9: shared services ──────────────────────────────────────────────────────
 
 
+SHARED_SERVICES = Refusal(
+    "both lines on this machine would share databases and ports",
+    'make the tests isolated and set [parallel] tests = "isolated" in harness.toml, '
+    "or give the new line to another machine (--for)",
+)
+
+
 def check_services(pair: Pair, cfg: _config.Config) -> list[Refusal]:
-    if pair.owner or cfg.parallel_tests == "isolated":
-        return []
-    return [
-        Refusal(
-            "both lines on this machine would share databases and ports",
-            'make the tests isolated and set [parallel] tests = "isolated" in harness.toml, '
-            "or give the new line to another machine (--for)",
-        )
-    ]
+    return [] if pair.owner or cfg.parallel_tests == "isolated" else [SHARED_SERVICES]
 
 
 # ── effective footprint ──────────────────────────────────────────────────────
@@ -431,15 +476,23 @@ class Footprint:
         return self.declared | self.changed
 
 
-def _line_leaves(line: str) -> list[_harness.Item]:
+def _specs_plan() -> _harness.Item:
     """Read from the specs themselves: feature_list.json may not be synced yet."""
     parser = sync_plan.PlanParser(sync_plan.PLAN_DIR)
     parser.parse()
     if parser.errors:
         raise ParallelError(f"docs/plan cannot be read: {parser.errors[0]}")
-    data = sync_plan.build(parser)
-    owners = [*data["features"], *_harness.issues(data)]
-    if not any(str(owner["id"]) == line for owner in owners):
+    data: _harness.Item = sync_plan.build(parser)
+    return data
+
+
+def _in_plan(line: str, data: _harness.Item) -> bool:
+    return any(str(i["id"]) == line for i in (*data["features"], *_harness.issues(data)))
+
+
+def _line_leaves(line: str) -> list[_harness.Item]:
+    data = _specs_plan()
+    if not _in_plan(line, data):
         raise ParallelError(f"{line} does not exist in docs/plan/")
     return [leaf for leaf in _harness.leaves(data) if _harness.parse_id(str(leaf["id"]))[1] == line]
 
@@ -618,14 +671,7 @@ def _needs(data: LineData, other: LineData, facts: PlanFacts) -> list[Refusal]:
 
 def _sealed_and_global(data: LineData, facts: PlanFacts) -> list[Refusal]:
     """C6 and C7: what a line may not touch while there is another one."""
-    problems = []
-    if data.migrates:
-        problems.append(
-            Refusal(
-                f"{data.line} has migrates: ({', '.join(sorted(data.migrates))})",
-                "run it alone: it rewrites sealed tests",
-            )
-        )
+    problems = migrates_problems(data)
     sealed = _touching(data.footprint, facts.sealed)
     if sealed:
         problems.append(
@@ -726,6 +772,29 @@ def line_data(line: str) -> LineData:
     return LineData(line, touched, context, depends, migrates)
 
 
+def published_data(line: str) -> LineData:
+    """What the registry says of <line>: `line_data`, or only what it has changed while it
+    is an issue that has no header in the plan yet."""
+    if not _harness.RE_ISSUE_ID.match(line) or _in_plan(line, _specs_plan()):
+        return line_data(line)
+    _require_branch_of(line)
+    changed, _ = _changed_files(f"refs/remotes/{_issue.BASE}")
+    nothing: frozenset[str] = frozenset()
+    return LineData(line, _with_link_targets(changed), nothing, nothing, nothing)
+
+
+def migrates_problems(data: LineData) -> list[Refusal]:
+    """C6: the registry has no field for it, so such a line is never in a pair."""
+    if not data.migrates:
+        return []
+    return [
+        Refusal(
+            f"{data.line} has migrates: ({', '.join(sorted(data.migrates))})",
+            "run it alone: it rewrites sealed tests",
+        )
+    ]
+
+
 def complete_in_main() -> frozenset[str]:
     """Leaves done or baseline in origin/main (the caller checks that it is fresh)."""
     try:
@@ -798,7 +867,7 @@ def sealed_among(paths: frozenset[str]) -> frozenset[str]:
 
 def problems_of(pair: Pair) -> list[Refusal]:
     cfg = _config.load(Path.cwd())
-    origin = Origin(_origin_refs(), _open_pr_heads())
+    origin = read_origin()
     _require_fresh_main(origin)
     branches = Branches(cfg)
     shape = check_shape(pair, origin, branches)
@@ -828,14 +897,36 @@ def check(pair: Pair) -> int:
         say("SKIP", "parallel: no origin remote, so there is no pair to check")
         return 0
     problems = problems_of(pair)
-    for problem in problems:
-        say("FAIL", str(problem))
     if problems:
-        return 1
+        raise Refused(*problems)
     skipped = _skipped(pair)
     note = f" (skipped: {', '.join(skipped)})" if skipped else ""
     say("OK", f"parallel: {pair.new} can go with {pair.running}{note}")
     return 0
+
+
+def _problems_in(exc: Exception) -> tuple[Refusal, ...]:
+    if isinstance(exc, Refused):
+        return exc.problems
+    if isinstance(exc, _parallel_registry.RegistryError):
+        return (Refusal(exc.reason, exc.action),)
+    if isinstance(exc, ParallelError | _issue.IssueError | _config.ConfigError):
+        return (Refusal(" ".join(str(exc).split()), "fix it and retry"),)
+    return (Refusal(f"cannot read the project state: {exc!r}", "fix it and retry"),)
+
+
+def refusing(command: Callable[[], int]) -> int:
+    """Run <command>: whatever it refuses or cannot read is one [FAIL] line each, rc 1."""
+    try:
+        return command()
+    except (
+        *(Refused, _parallel_registry.RegistryError, ParallelError),
+        *(_issue.IssueError, _config.ConfigError),
+        *(OSError, ValueError, KeyError, TypeError),  # unreadable plan or gh answer
+    ) as exc:
+        for problem in _problems_in(exc):
+            say("FAIL", str(problem))
+    return 1
 
 
 def _parse(argv: list[str]) -> Pair | None:
@@ -852,13 +943,7 @@ def main(argv: list[str]) -> int:
     if pair is None:
         print("usage: _parallel.py check <N.M|ISS-n> <N.M|ISS-n> [--for LOGIN]", file=sys.stderr)
         return 2
-    try:
-        return check(pair)
-    except (ParallelError, _issue.IssueError, _config.ConfigError) as exc:
-        say("FAIL", str(Refusal(str(exc), "fix it and retry")))
-    except (OSError, ValueError, KeyError, TypeError) as exc:  # unreadable plan or gh answer
-        say("FAIL", str(Refusal(f"cannot read the project state: {exc!r}", "fix it and retry")))
-    return 1
+    return refusing(lambda: check(pair))
 
 
 if __name__ == "__main__":
