@@ -42,9 +42,10 @@ C projects (`--c`) get none of them.
 
 ### Tools
 
-`dev` group: ruff (pinned), mypy, pytest, pytest-cov, pytest-mock, deptry, hypothesis,
-pre-commit. Runtime dependencies: `pydantic` and `pydantic-settings` (every project
-validates at its boundaries with Pydantic); the rest are the project's (`uv add <pkg>`).
+`dev` group: ruff (pinned), mypy, pytest, pytest-cov, pytest-mock, pytest-xdist, deptry,
+hypothesis, pre-commit. Runtime dependencies: `pydantic` and `pydantic-settings` (every
+project validates at its boundaries with Pydantic); the rest are the project's (`uv add
+<pkg>`).
 
 `make deps` (deptry) is strict, with one exception: while `src/` holds no module (only
 `__init__.py` files), the declared pydantic/pydantic-settings are unused yet, so their
@@ -70,13 +71,25 @@ Not in the base, documented as opt-in:
   `TEST_SELECT` in the Makefile, the only place it is written; CI runs `make test`),
   with branch coverage of `src/` and `[tool.coverage.report] fail_under = 80` as the
   single threshold.
+- **In parallel**: `make test`, `make test-integration` and `make test-e2e` run pytest
+  with `-n $(TEST_JOBS)` (pytest-xdist; `TEST_JOBS ?= auto`, one worker per CPU).
+  `make test TEST_JOBS=0` runs serially, in process (for a suite with shared state, or
+  integration tests sharing one database). Only `auto`, `logical` or a number is
+  accepted: the value reaches pytest's command line, so anything else (an inherited
+  `TEST_JOBS="auto -k x"`) fails before pytest runs.
+- Coverage is measured with pytest-cov (`--cov --cov-config=pyproject.toml`), which
+  follows the xdist workers: `coverage run -m pytest -n …` measures only the
+  controller (0%). pytest-cov's own copy of the threshold is set to 0; the threshold is
+  still `[tool.coverage.report]`, applied by `coverage report` after the run.
 - Markers are the only criterion: `make test-integration` (CI `integration` job, inside
   `ci.yml`, with Postgres/Redis service containers) and `make test-e2e` (by hand). The
   root `conftest.py` fails a test under `tests/integration/` or `tests/e2e/` that lacks
   its marker.
 - Contract: no test selected (empty scaffold, or only integration/e2e tests) is green;
   a suite under 80% is red; a collection error is red; a suite emptied by any other
-  deselection (`-k` typo, wrong `-m`) is red.
+  deselection (`-k` typo, wrong `-m`) is red. The root `conftest.py` keeps both rules
+  under xdist: the workers collect and deselect, and hand what they found to the
+  controller, which judges the run.
 - `HARNESS_NO_COV_THRESHOLD=1` drops the threshold only (coverage is still measured and
   printed). The harness sets it in one place: the issue gate's third run, which re-runs
   `make check` without the expected-red tests (`lib/review_with_codex.sh`). Every other
@@ -129,6 +142,10 @@ Steps, on a branch, each verified with `make verify`:
    flake8 job and any `needs` on it; integration selects by marker). Update the branch
    protection checks (`skills/github/branch/SKILL.md`).
 7. Optional: `.pre-commit-config.yaml` + `make hooks`.
+8. Parallel tests: the `test*` recipes of step 2 run under pytest-xdist. They need
+   `pytest-xdist` (step 1, part of the profile's dev group) and the current root
+   `conftest.py` (step 3): an older copy turns a `-k` typo under xdist into a green
+   "no tests selected". To stay serial, set `TEST_JOBS ?= 0` in the project Makefile.
 
 ## What remains outside the profile
 

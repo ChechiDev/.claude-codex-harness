@@ -20,22 +20,43 @@ lint:
 type:
 	uv run mypy src
 
+# Tests run in parallel (pytest-xdist): TEST_JOBS workers, `auto` = one per CPU.
+# Serial run: `make test TEST_JOBS=0` (also test-integration/test-e2e, e.g. when
+# integration tests share one database). Only auto, logical or a number is
+# accepted: the value reaches pytest's command line, so nothing else may.
+TEST_JOBS ?= auto
+# Read unexpanded ($(value)): an inherited TEST_JOBS never runs make functions.
+TEST_JOBS_RAW := $(value TEST_JOBS)
+TEST_JOBS_N := $(if $(filter 1,$(words $(TEST_JOBS_RAW))),$(or $(filter auto logical,$(TEST_JOBS_RAW)),$(if $(subst 0,,$(subst 1,,$(subst 2,,$(subst 3,,$(subst 4,,$(subst 5,,$(subst 6,,$(subst 7,,$(subst 8,,$(subst 9,,$(TEST_JOBS_RAW))))))))))),,$(TEST_JOBS_RAW))))
+CHECK_TEST_JOBS := $(if $(TEST_JOBS_N),:,$(STATUS) fail "TEST_JOBS must be auto, logical or a number (0 = serial)"; exit 2)
+
 # Test selection, the one place it is defined (CI runs `make test` too): every test
 # except the integration and e2e markers, which run in their own jobs below. The
 # markers are the only criterion (conftest.py enforces them).
 TEST_SELECT := not integration and not e2e
-# Coverage of that selection; the threshold is [tool.coverage.report] fail_under.
+# Coverage of that selection (pytest-cov: it follows the xdist workers, which
+# `coverage run` would miss); the threshold is [tool.coverage.report] fail_under,
+# applied by `coverage report` below (pytest-cov's own copy of it is set to 0).
 # - exit 5 (nothing collected, or only integration/e2e tests) is green; conftest.py
 #   turns a run emptied by any other deselection red.
 # - HARNESS_NO_COV_THRESHOLD=1 keeps the measure and drops only the threshold: the
 #   harness issue gate sets it when it re-runs the check without some tests.
 # - COVERAGE_XML=<file> also writes the XML report (the CI's coverage comment).
-# - --rcfile: the configuration is pyproject.toml, never an inherited COVERAGE_RCFILE.
+# - --rcfile/--cov-config: the configuration is pyproject.toml, never an inherited
+#   COVERAGE_RCFILE.
+# - erase first (also the workers' fragments): the report reads this run's data only,
+#   never a previous run's (--no-cov or --cov-append would otherwise reuse it).
 COVERAGE_XML ?=
 COVERAGE := uv run coverage
+# `coverage erase` leaves the workers' .coverage.* fragments unless the configuration
+# is parallel: erase them too (pyproject.toml's data file, as the report reads it).
+COVERAGE_ERASE := uv run python -c 'import coverage; c = coverage.Coverage(config_file="pyproject.toml"); c.config.parallel = True; c.erase()'
 
 test:
-	@rc=0; REQUIRE_SELECTED_TESTS=1 $(COVERAGE) run --rcfile=pyproject.toml -m pytest -m "$(TEST_SELECT)" || rc=$$?; \
+	@$(CHECK_TEST_JOBS)
+	@rc=0; erased=1; $(COVERAGE_ERASE) || erased=0; \
+	REQUIRE_SELECTED_TESTS=1 uv run pytest -n $(TEST_JOBS_N) --cov --cov-config=pyproject.toml --cov-report= --cov-fail-under=0 -m "$(TEST_SELECT)" || rc=$$?; \
+	[ $$erased = 1 ] || { $(STATUS) fail "coverage erase failed: the report could show a previous run's data"; exit 1; }; \
 	if [ $$rc -eq 5 ]; then $(STATUS) ok "no tests selected (none yet, or only integration/e2e)"; exit 0; fi; \
 	[ $$rc -eq 0 ] || exit $$rc; \
 	[ -z "$(COVERAGE_XML)" ] || $(COVERAGE) xml --rcfile=pyproject.toml --fail-under=0 -q -o "$(COVERAGE_XML)" || exit 1; \
@@ -49,11 +70,13 @@ test:
 # Integration (real services: the CI job provides them) and e2e (by hand). No
 # coverage threshold; exit 5 (none yet) is green.
 test-integration:
-	@rc=0; uv run pytest -m integration || rc=$$?; \
+	@$(CHECK_TEST_JOBS)
+	@rc=0; uv run pytest -n $(TEST_JOBS_N) -m integration || rc=$$?; \
 	if [ $$rc -eq 5 ]; then $(STATUS) ok "no integration tests yet"; exit 0; fi; exit $$rc
 
 test-e2e:
-	@rc=0; uv run pytest -m e2e || rc=$$?; \
+	@$(CHECK_TEST_JOBS)
+	@rc=0; uv run pytest -n $(TEST_JOBS_N) -m e2e || rc=$$?; \
 	if [ $$rc -eq 5 ]; then $(STATUS) ok "no e2e tests yet"; exit 0; fi; exit $$rc
 
 # Declared vs imported dependencies (missing, unused, transitive, misplaced dev).

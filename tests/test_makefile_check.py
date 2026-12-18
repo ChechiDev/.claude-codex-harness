@@ -12,8 +12,12 @@ import pytest
 from conftest import TOOLKIT
 
 CHECK_SH = '#!/usr/bin/env bash\necho CHECK_SH_RAN\nexit "${CHECK_RC:-0}"\n'
-# uv shim: logs each toolchain call; fails when UV_RC is set (python verify red).
-UV_SHIM = '#!/usr/bin/env bash\necho "uv $*"\nexit "${UV_RC:-0}"\n'
+# uv shim: logs each toolchain call; fails when UV_RC is set (python verify red),
+# except the coverage erase before pytest (its failure is red on its own).
+UV_SHIM = (
+    '#!/usr/bin/env bash\necho "uv $*"\n'
+    'case "$*" in "run python -c import coverage"*) exit 0 ;; esac\nexit "${UV_RC:-0}"\n'
+)
 
 
 def _project(tmp_path: Path, template: str, verify_red: bool) -> tuple[Path, dict[str, str]]:
@@ -100,8 +104,8 @@ def test_python_verify_runs_every_tool_even_after_a_failure(tmp_path: Path) -> N
     out = _check(root, env, check_rc=0).stdout
     for tool in ("uv run ruff check", "uv run mypy"):
         assert tool in out, out
-    # v4 profile runs pytest under coverage; check must still execute pytest.
-    assert re.search(r"uv run coverage run .*-m pytest", out), out
+    # v4 profile runs pytest under coverage (pytest-cov); check must still execute pytest.
+    assert re.search(r"uv run pytest -n \S+ --cov", out), out
 
 
 def test_python_test_without_tests_is_ok(tmp_path: Path) -> None:

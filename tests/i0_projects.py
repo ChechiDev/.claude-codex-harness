@@ -62,7 +62,7 @@ class Installed:
 
 # PYTEST_*: the outer run's PYTEST_ADDOPTS (e.g. CI's -rs) must not reach the
 # throwaway project's own pytest, or it changes what `make check` prints (#123).
-LEAKY = ("GIT_", "HARNESS_", "UV_", "VIRTUAL_ENV", "CLAUDE_", "PYTEST_")
+LEAKY = ("GIT_", "HARNESS_", "UV_", "VIRTUAL_ENV", "CLAUDE_", "PYTEST_", "TEST_JOBS")
 
 
 def uv_cache() -> str:
@@ -100,14 +100,24 @@ def _relax_coverage(root: Path) -> None:
     import src/, so the profile's 80% coverage threshold is off here (fail_under = 0;
     still measured). Likewise their modules never import the profile's pydantic, so
     deptry (strict once src/ has a module) ignores its DEP002 here, and only here.
-    test_python_profile_v4_e2e.py restores both to test the profile."""
+    Their `make test` runs 2 xdist workers, not one per CPU: the outer suite already
+    runs in parallel, so `auto` here would nest pools of workers.
+    test_python_profile_v4_e2e.py restores all three to test the profile."""
     pyproject = root / "pyproject.toml"
     text = pyproject.read_text()
     assert "fail_under = 80" in text, "the Python profile's coverage threshold moved"
     assert "[tool.deptry" not in text, "the Python profile now configures deptry"
     text = text.replace("fail_under = 80", "fail_under = 0", 1)
     pyproject.write_text(text + FIXTURE_DEPTRY)
+    makefile = root / "Makefile"
+    mk = makefile.read_text()
+    assert mk.count(SHIPPED_JOBS) == 1, "the Python Makefile's TEST_JOBS default moved"
+    makefile.write_text(mk.replace(SHIPPED_JOBS, FIXTURE_JOBS))
 
+
+# The template's parallel default, and the fixtures' bounded one (_relax_coverage).
+SHIPPED_JOBS = "\nTEST_JOBS ?= auto\n"
+FIXTURE_JOBS = "\nTEST_JOBS ?= 2\n"
 
 # Appended last by _relax_coverage (a tool table: uv.lock is unaffected).
 FIXTURE_DEPTRY = (
