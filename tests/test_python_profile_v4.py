@@ -189,8 +189,8 @@ def test_the_root_conftest_passes_the_profile_lint(tmp_path: Path) -> None:
 def test_dev_group_has_the_profile_tools_and_nothing_async() -> None:
     names = {re.split(r"[=<>!~\[;]", d, maxsplit=1)[0] for d in _dev()}
     assert names == {
-        "ruff", "mypy", "pytest", "pytest-cov", "pytest-mock", "deptry", "hypothesis",
-        "pre-commit",
+        "ruff", "mypy", "pytest", "pytest-cov", "pytest-mock", "pytest-xdist", "deptry",
+        "hypothesis", "pre-commit",
     }  # fmt: skip
     groups = _profile()["dependency-groups"]
     assert set(groups) == {"dev"}
@@ -233,14 +233,19 @@ def test_coverage_threshold_has_a_single_source() -> None:
     cov = _profile()["tool"]["coverage"]
     assert cov["run"]["branch"] is True
     assert cov["report"]["fail_under"] == 80
-    for path in [MAKEFILE, CI, E2E, *GH.rglob("*.md")]:
+    for path in [CI, E2E, *GH.rglob("*.md")]:
         assert "--cov-fail-under" not in path.read_text(encoding="utf-8"), path
+    # The Makefile only turns pytest-cov's copy of the threshold off (it reads
+    # fail_under too): `coverage report` applies the one in pyproject.toml.
+    flags = re.findall(r"--cov-fail-under=\S*", MAKEFILE.read_text(encoding="utf-8"))
+    assert flags == ["--cov-fail-under=0"]
 
 
 def _make(*args: str, root: Path | None = None) -> list[str]:
     res = subprocess.run(
         ["make", "-n", "--no-print-directory", "-f", str(MAKEFILE), *args],
         cwd=root or TOOLKIT, capture_output=True, text=True, check=True,
+        env={k: v for k, v in os.environ.items() if k != "TEST_JOBS"},
     )  # fmt: skip
     return res.stdout.splitlines()
 
@@ -252,7 +257,7 @@ def test_the_test_selection_is_defined_once_in_the_makefile() -> None:
     assert SELECTION not in CI.read_text(encoding="utf-8")
     recipe = "\n".join(_make("test"))
     assert f'-m "{SELECTION}"' in recipe
-    assert "coverage run --rcfile=pyproject.toml -m pytest" in recipe
+    assert "uv run pytest -n auto --cov --cov-config=pyproject.toml" in recipe
 
 
 def test_the_threshold_switch_disables_only_the_threshold() -> None:

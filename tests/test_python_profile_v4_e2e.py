@@ -16,7 +16,15 @@ from pathlib import Path
 
 import pytest
 from conftest import DECLARED, LEAF_ID, TOOLKIT, Project, bind_code_approval
-from i0_projects import FIXTURE_DEPTRY, Installed, install_project, isolated_env, uv_cache
+from i0_projects import (
+    FIXTURE_DEPTRY,
+    FIXTURE_JOBS,
+    SHIPPED_JOBS,
+    Installed,
+    install_project,
+    isolated_env,
+    uv_cache,
+)
 from test_regate_deadlock import IID, _prompt
 from test_regate_deadlock import _commit as _commit_all
 from test_regate_inflight import ORACLE1, OWN, _break_oracle, _declare_migrates, _inflight, _third
@@ -40,14 +48,20 @@ MARKED = (
 
 def _project(tmp: Path) -> Installed:
     """An installed Python project with the profile exactly as shipped (80%, deptry
-    with no ignores): the shared fixtures relax both for the gate tests."""
+    with no ignores, TEST_JOBS ?= auto): the shared fixtures relax all three for the
+    gate tests."""
     project = install_project(tmp, "python")
     pyproject = project.root / "pyproject.toml"
     text = pyproject.read_text()
     shipped = re.sub(r"fail_under = \d+", "fail_under = 80", text).replace(FIXTURE_DEPTRY, "")
     assert "[tool.deptry" not in shipped
-    if shipped != text:
+    makefile = project.root / "Makefile"
+    mk = makefile.read_text()
+    shipped_mk = mk.replace(FIXTURE_JOBS, SHIPPED_JOBS)
+    assert shipped_mk.count(SHIPPED_JOBS) == 1  # the real default: one worker per CPU
+    if shipped != text or shipped_mk != mk:
         pyproject.write_text(shipped)
+        makefile.write_text(shipped_mk)
         _git(project, "commit", "-qam", "profile: as shipped")
     return project
 
@@ -180,12 +194,18 @@ def test_a_marked_test_outside_its_dir_goes_to_its_own_job(tmp_path: Path) -> No
     _write(project, "src/demo/greet.py", COVERED)
     _write(project, "tests/unit/test_greet.py", TEST_GREET)
     _write(project, "tests/unit/test_db.py", MARKED.format(marker="integration"))
+    # Under xdist the workers deselect: the controller shows what is left to run.
     res = _make(project, "test")
     assert res.returncode == 0, _out(res)
-    assert "1 passed, 1 deselected" in _out(res)
+    assert re.search(r"workers? \[1 item\]", _out(res)), _out(res)
+    assert "1 passed" in _out(res)
     integration = _make(project, "test-integration")
     assert integration.returncode == 0, _out(integration)
-    assert "1 passed, 1 deselected" in _out(integration)
+    assert re.search(r"workers? \[1 item\]", _out(integration)), _out(integration)
+    assert "1 passed" in _out(integration)
+    serial = _make(project, "test", "TEST_JOBS=0")
+    assert serial.returncode == 0, _out(serial)
+    assert "1 passed, 1 deselected" in _out(serial)
 
 
 def test_e_the_switch_measures_without_enforcing(tmp_path: Path) -> None:
@@ -205,6 +225,111 @@ def test_ci_xml_report_is_written(tmp_path: Path) -> None:
     res = _make(project, "test", "COVERAGE_XML=coverage.xml")
     assert res.returncode == 0, _out(res)
     assert (project.root / "coverage.xml").is_file()
+
+
+# ── tests in parallel (pytest-xdist) ─────────────────────────────────────────
+
+# Runs only inside an xdist worker: its coverage is the workers' or nothing.
+TEST_IN_A_WORKER = (
+    "import os\n\nfrom demo.greet import greet\n\n\ndef test_greet() -> None:\n"
+    '    assert os.environ.get("PYTEST_XDIST_WORKER", "").startswith("gw")\n'
+    '    assert greet() == "hi"\n'
+)
+
+
+def test_make_test_runs_in_workers_and_measures_their_coverage(tmp_path: Path) -> None:
+    """`coverage run -m pytest -n auto` would measure the controller only (0%, red):
+    the code below runs in a worker and must still count."""
+    project = _project(tmp_path)
+    _write(project, "src/demo/greet.py", COVERED)
+    _write(project, "tests/unit/test_greet.py", TEST_IN_A_WORKER)
+    res = _make(project, "test")
+    assert res.returncode == 0, _out(res)
+    assert re.search(r"TOTAL\s.*100%", res.stdout), res.stdout
+
+
+def test_test_jobs_zero_runs_serially_and_still_measures(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    _write(project, "src/demo/greet.py", COVERED)
+    _write(project, "tests/unit/test_greet.py", TEST_GREET)
+    res = _make(project, "test", "TEST_JOBS=0")
+    assert res.returncode == 0, _out(res)
+    assert "bringing up nodes" not in _out(res)  # no xdist worker started
+    assert re.search(r"TOTAL\s.*100%", res.stdout), res.stdout
+    worker = TEST_IN_A_WORKER.replace("test_greet", "test_in_worker")
+    _write(project, "tests/unit/test_in_worker.py", worker)
+    serial = _make(project, "test", "TEST_JOBS=0")
+    assert serial.returncode != 0, _out(serial)  # really in-process: no worker id
+
+
+TEST_GREET_AND_WAVE = (
+    "from demo.greet import greet, wave\n\n\ndef test_greet() -> None:\n"
+    '    assert greet() == "hi"\n\n\ndef test_wave() -> None:\n'
+    '    assert [wave(2), wave(-1), wave(0)] == ["waves", "none", "wave"]\n'
+)
+
+
+@pytest.mark.parametrize(
+    ("opts", "stale"),
+    [("--no-cov", ".coverage"), ("--cov-append", ".coverage"), ("--cov-append", ".coverage.gw0")],
+    ids=["no-cov", "append", "append-fragment"],
+)
+@pytest.mark.parametrize("switch", [{}, {"HARNESS_NO_COV_THRESHOLD": "1"}], ids=["80", "off"])
+def test_stale_coverage_never_turns_a_run_green(
+    tmp_path: Path, opts: str, stale: str, switch: dict[str, str]
+) -> None:
+    """A green run leaves its data behind (.coverage, or a worker's fragment when a run
+    is interrupted): the next run measures afresh, so pytest options that skip or
+    append to the measurement never reuse the old data."""
+    project = _project(tmp_path)
+    _write(project, "src/demo/greet.py", HALF)
+    _write(project, "tests/unit/test_greet.py", TEST_GREET_AND_WAVE)
+    first = _make(project, "test")
+    assert first.returncode == 0, _out(first)
+    assert re.search(r"TOTAL\s.*100%", first.stdout), first.stdout
+    if stale != ".coverage":
+        (project.root / ".coverage").rename(project.root / stale)
+    _write(project, "tests/unit/test_greet.py", TEST_GREET)  # now under 80%
+    res = _make(project, "test", env={"PYTEST_ADDOPTS": opts, **switch})
+    if not switch:
+        assert res.returncode != 0, _out(res)
+    elif opts == "--no-cov":  # nothing measured: no report at all, never the old one
+        assert res.returncode != 0, _out(res)
+        assert "No data to report" in _out(res), _out(res)
+    else:  # threshold off: measured from this run only, under 80%
+        assert res.returncode == 0, _out(res)
+        total = re.search(r"TOTAL\s.*\s(\d+)%", res.stdout)
+        assert total, res.stdout
+        assert int(total.group(1)) < 80, res.stdout
+
+
+@pytest.mark.parametrize(
+    "jobs", ["auto -k nomatch", "auto --deselect tests/unit/test_greet.py::test_greet"]
+)
+def test_the_harness_check_refuses_an_inherited_test_jobs(tmp_path: Path, jobs: str) -> None:
+    """TEST_JOBS reaches pytest's command line: an inherited value must not deselect
+    tests (a sealed oracle) through `make check`, nor run make functions."""
+    project = _project(tmp_path)
+    _write(project, "src/demo/greet.py", COVERED)
+    _write(project, "tests/unit/test_greet.py", TEST_GREET.replace('== "hi"', '== "no"'))
+    _git(project, "add", "-A")
+    _git(project, "commit", "-qm", "a red test")
+    res = _make(project, "check", env={"TEST_JOBS": jobs})
+    assert res.returncode != 0, _out(res)
+    assert "TEST_JOBS must be auto, logical or a number" in _out(res)
+    pwned = _make(project, "check", env={"TEST_JOBS": "$(shell touch pwned)auto"})
+    assert pwned.returncode != 0, _out(pwned)
+    assert not (project.root / "pwned").exists()
+
+
+def test_an_invalid_test_jobs_is_refused_before_pytest(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    _write(project, "src/demo/greet.py", COVERED)
+    _write(project, "tests/unit/test_greet.py", TEST_GREET)
+    res = _make(project, "test", env={"TEST_JOBS": "auto -k nomatch"})
+    assert res.returncode != 0, _out(res)
+    assert "TEST_JOBS must be auto, logical or a number" in _out(res)
+    assert "passed" not in _out(res)
 
 
 # ── deptry, for real, with no network ────────────────────────────────────────

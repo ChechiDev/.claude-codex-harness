@@ -30,6 +30,7 @@ The Makefile is the single source of the commands (CI calls the same targets).
 make verify            # lint + type + test (coverage >= 80%) + deps (deptry)
 make fix               # safe autofixes + formatting
 make test              # every test except integration/e2e markers, with coverage
+                       # (in parallel, pytest-xdist; TEST_JOBS=0 runs serially)
 make test-integration  # tests marked integration (needs the services)
 make test-e2e          # tests marked e2e (by hand: real network)
 make audit             # known vulnerabilities (pip-audit; needs network)
