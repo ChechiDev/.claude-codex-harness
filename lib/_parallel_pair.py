@@ -10,8 +10,9 @@ Usage: python3 _parallel_pair.py register <running> <new> [--for <login>]
             abandoned line again
   release   from anywhere: delete the registry once every line is closed in origin/main or
             abandoned. --abandon gives up one line, whose branch, worktree and PR a person
-            has already deleted. While another line is open the pair stays registered: the
-            higher task still waits for the lower one, abandoned or not
+            has already deleted, and deletes its claim. While another line is open the
+            pair stays registered: the higher task still waits for the lower one,
+            abandoned or not
 
 Whoever takes a place writes first and looks afterwards: its entry is born `provisional`,
 the live lines of origin are listed again, and if there are more than two it is taken
@@ -36,6 +37,7 @@ import _issue
 import _parallel
 import _parallel_ledger
 import _parallel_registry as registry
+import _parallel_task
 from _parallel import Pair, Refusal, Refused
 from _parallel_registry import Line, Registry, RegistryError
 from _status import say
@@ -493,6 +495,8 @@ def _abandoned(seen: Line) -> Callable[[Registry], Registry | None]:
 def abandon(line: str) -> int:
     _require_project()
     _refresh_main()
+    # Before the registry: a claim seen here is not of an attempt newer than its entry.
+    claim = _parallel_task.claimed(line) if _kind(line) == "task" else ""
     before = registry.read()
     if before is None:
         say("OK", f"parallel: {NO_PAIR}, so there is nothing to abandon")
@@ -507,9 +511,14 @@ def abandon(line: str) -> int:
                 "leave it, or run it again to give up this one",
             )
         )
-    problems = [] if _unconfirmed(found, line) else _left_behind(entry)
+    goes_on = _unconfirmed(found, line)  # only the pair ends: the line continues alone
+    problems = [] if goes_on else _left_behind(entry)
     if problems:
         raise Refused(*problems)
+    if claim and entry.state in TAKEN and not goes_on:
+        # First, while the pair still shows the line: a crash here leaves nothing behind.
+        registry.intend(entry, "abandon")
+        _parallel_task.give_up(line, claim)
     after = _update_or_gone(entry, "abandon", _abandoned(entry))
     if after is None:
         say("OK", f"parallel: {line} is abandoned and the pair is released ({found})")

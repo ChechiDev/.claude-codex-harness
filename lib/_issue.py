@@ -44,6 +44,7 @@ from typing import Any
 
 import _config
 import _harness
+import _parallel_lock
 from _attribution import RE_ATTRIBUTION
 from _status import say
 
@@ -425,6 +426,7 @@ def _fresh_claim(n: int, issue: Item, me: str) -> Item:
     kind = issue_type(issue["labels"])
     branch, header = _names(issue, kind)
     priority = _check_startable(issue, me)
+    _require_no_third_line(n, priority)
     _require_clean()
     if _branch_tip(branch):
         raise IssueError(f"a branch named {branch} already exists: rename or delete it first")
@@ -444,13 +446,42 @@ def _fresh_claim(n: int, issue: Item, me: str) -> Item:
     return claim
 
 
+def _delete_own_claim(n: int, token: str) -> None:
+    """Delete the claim tag in origin if it has <token>: exactly the tag that was read, never
+    one that somebody else writes meanwhile."""
+    if _remote_token(n) is None:
+        return
+    tag = f"refs/tags/claim/ISS-{n}"
+    seen = (git("rev-parse", f"refs/harness/claim/ISS-{n}") or "").strip()
+    if (git("cat-file", "-p", seen) or "").strip().splitlines()[-1:] != [token]:
+        return
+    res = _run("git", "push", "-q", f"--force-with-lease={tag}:{seen}", "origin", f":{tag}")
+    if res.returncode != 0 and _remote_token(n) == token:  # a lost answer did delete it
+        raise IssueError(f"cannot give back the claim of issue #{n}: {res.stderr.strip()}")
+
+
 def _abandon(n: int, claim: Item, reason: str) -> None:
     """Give a just-won claim back before GitHub or the branch were touched. Raises."""
-    if _remote_token(n) == claim["token"]:
-        _git_ok("push", "-q", "origin", f":refs/tags/claim/ISS-{n}")
+    _delete_own_claim(n, claim["token"])
     _run("git", "tag", "-d", f"claim/ISS-{n}")
     _claim_file(n).unlink(missing_ok=True)
     raise IssueError(f"{reason} (the claim was given back)")
+
+
+def _require_no_third_line(n: int, priority: str) -> None:
+    """A live parallel pair takes the two places of the repository (_parallel_lock.py)."""
+    problems = _parallel_lock.start_problems(f"ISS-{n}", priority, _current_branch())
+    if problems:
+        raise IssueError("; ".join(problems))
+
+
+def _look_again(n: int, claim: Item, priority: str) -> None:
+    """The claim is in origin: a pair registered since the first look is seen now, as the
+    pair sees this claim if it looks later. Whoever sees the other gives its place back."""
+    try:
+        _require_no_third_line(n, priority)
+    except IssueError as exc:
+        _abandon(n, claim, str(exc))
 
 
 def _confirm_startable(n: int, claim: Item, issue: Item) -> None:
@@ -466,6 +497,7 @@ def _confirm_startable(n: int, claim: Item, issue: Item) -> None:
         _abandon(n, claim, f"issue #{n} was taken out of the queue meanwhile")
     if priority == claim["priority"]:
         return
+    _look_again(n, claim, str(priority))
     try:
         claim["interrupts"] = interrupted_branch(str(priority))
     except IssueError as exc:
@@ -540,6 +572,7 @@ def start(n: int) -> int:
         raise IssueError(f"a release of issue #{n} is in progress: finish `release` first")
     if _step(claim, "tag"):
         _push_claim(n, claim)
+        _look_again(n, claim, claim["priority"])
         _done(n, claim, "tag")
     if _step(claim, "github"):
         _claim_on_github(n, claim)

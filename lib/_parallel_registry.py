@@ -10,6 +10,7 @@ keeps its last copy under another name (CACHE), which nothing decides on.
   read()                        what origin has now; None only when origin says there is none
   is_mine(entry)                whether this worktree has the token of <entry>
   taken_over(line)              the state of the entry this worktree took with its token
+  intend(entry, step)           save that <step> is about <entry>, before other effects
   forget_old(entry, step)       whether an unanswered <step> was about another attempt
   begin(line)                   the token of this clone for <line>, saved before it is used
   create(line, registry)        register a pair; refused when there is one
@@ -497,6 +498,18 @@ def forget_old(entry: Line, step: str, done: str) -> bool:
             return False
         _settle(entry.id)
         return True
+
+
+def intend(entry: Line, step: str) -> None:
+    """Save that <step> is about <entry> as it is, before its first effect out of the
+    registry: if it dies there, `forget_old` still knows which attempt it was about."""
+    with _lock(entry.id):
+        intent = _load(entry.id)
+        if intent.pending and intent.pending.step == step:
+            return  # an earlier run of it, about this same entry
+        # A target that no push has: it is neither a delete nor something that can land.
+        about = Pending(step, "", "not pushed", "", "", entry.token, entry.state)
+        _save(entry.id, replace(intent, pending=about))
 
 
 def _lock(line: str) -> IO[str]:

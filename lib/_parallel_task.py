@@ -149,8 +149,10 @@ def _publish(tid: str, token: str) -> None:
     """Push the claim without force: origin takes it only if nobody has that name."""
     # The tag names a blob of its own, not a commit: a plain `git fetch` copies a tag into
     # refs/tags/ only when it names something it downloads, and `git push --tags` would then
-    # bring a released claim back.
-    blob = registry._git("hash-object", "-w", "--stdin", stdin=f"claim of task {tid}\n")
+    # bring a released claim back. Its text is new every time, and so is the tag: whoever
+    # deletes an older claim of this clone (same token) cannot take this one.
+    text = f"claim of task {tid} {uuid.uuid4()}\n"
+    blob = registry._git("hash-object", "-w", "--stdin", stdin=text)
     head = f"object {blob.stdout.strip()}\ntype blob\ntag claim/task-{tid}\n"
     text = f"{head}tagger {TAGGER}\n\n{token}\n"
     made = registry._git("mktag", stdin=text)
@@ -275,6 +277,31 @@ def _release(tid: str) -> int:
     _withdraw(tid, token)
     say("OK", f"parallel: task {tid} is released")
     return 0
+
+
+def claimed(tid: str) -> str:
+    """The object id of the claim of <tid> in origin, whoever made it; "" without one."""
+    return (_reach("ls-remote", "origin", _tag(tid)).split() or [""])[0]
+
+
+def give_up(tid: str, seen: str) -> None:
+    """Delete the claim of an abandoned task, whoever made it: exactly the one <seen> while
+    its attempt was the one given up, never the claim of a newer attempt. Raises Refused."""
+    with _locked(tid):
+        registry._require_one_origin()
+        lease = f"--force-with-lease={_tag(tid)}:{seen}"
+        res = _issue._run("git", "push", "-q", lease, "origin", f":{_tag(tid)}")
+        now = claimed(tid)
+        if res.returncode != 0 and now == seen:
+            raise Refused(
+                Refusal(
+                    f"the claim of task {tid} could not be deleted: {_one_line(res.stderr)}",
+                    "run it again",
+                )
+            )
+        token = _parallel._claim_token(seen)  # only the clone that made it has it
+        if not now and token and token == _read_token(_file(tid)):
+            _forget(tid)
 
 
 def _command(argv: list[str]) -> Callable[[], int] | None:

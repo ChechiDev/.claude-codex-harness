@@ -39,9 +39,13 @@ import _contract
 import _harness
 import _issue
 import _oracle
+import _parallel_lock
 import _parallel_registry
 import _plan_lint
 import sync_plan
+from _parallel_lock import Refusal as Refusal
+from _parallel_lock import overlap as _overlap
+from _parallel_lock import plain_path as _path
 from _status import say
 
 REGISTRY_REF = _parallel_registry.REF
@@ -86,15 +90,6 @@ GLOBAL_NAMES = frozenset(
 
 class ParallelError(Exception):
     """Something that has to be read cannot be: refuse, never assume it is empty."""
-
-
-@dataclass(frozen=True)
-class Refusal:
-    reason: str
-    action: str
-
-    def __str__(self) -> str:
-        return f"parallel: {self.reason} → {self.action}"
 
 
 class Refused(Exception):
@@ -601,18 +596,6 @@ class PlanFacts:
     sealed: frozenset[str]  # I4/I5 sealed inputs that the footprints could touch
 
 
-def _path(rel: str) -> str:
-    """Comparable form of a path; "" is the whole project."""
-    norm = posixpath.normpath(rel)
-    return "" if norm == "." else norm
-
-
-def _overlap(one: str, other: str) -> bool:
-    """The same path, or one inside the other (git gives a nested repository as `x/`)."""
-    a, b = _path(one), _path(other)
-    return a == b or not a or not b or a.startswith(f"{b}/") or b.startswith(f"{a}/")
-
-
 def _touching(paths: frozenset[str], others: frozenset[str]) -> list[str]:
     return sorted(p for p in paths if any(_overlap(p, o) for o in others))
 
@@ -702,34 +685,11 @@ def clash_problems(first: LineData, second: LineData, facts: PlanFacts) -> list[
     ]
 
 
-def _link_hop(path: str, root: str) -> tuple[str, str] | None:
-    """(the first symlink on <path>, the path it leads to), None when there is none."""
-    parts = path.split("/")
-    for i in range(1, len(parts) + 1):
-        link = "/".join(parts[:i])
-        if link != ".." and os.path.islink(link):
-            target = os.path.join(os.path.dirname(link), os.readlink(link), *parts[i:])
-            return link, os.path.relpath(os.path.abspath(target), root)
-    return None
-
-
-def _real_names(path: str, every_link: bool) -> set[str]:
-    """<path> and what it is when symlinks lead to it. <every_link> adds the links on the
-    way (retargeting one changes what is read); without it, only those it is itself."""
-    root = os.path.realpath(os.curdir)
-    names, current = {path}, _path(path)
-    for _ in range(40):
-        hop = _link_hop(current, root)
-        if hop is None:
-            return names | {current or "."}
-        if every_link or hop[0] == current:
-            names.add(hop[0])
-        current = hop[1]
-    raise ParallelError(f"{path} goes through too many symlinks")
-
-
 def _with_link_targets(paths: Iterable[str], every_link: bool = False) -> frozenset[str]:
-    return frozenset(name for path in paths for name in _real_names(path, every_link))
+    try:
+        return _parallel_lock.with_link_targets(paths, every_link)
+    except _parallel_registry.RegistryError as exc:
+        raise ParallelError(exc.reason) from exc
 
 
 def _context_paths(text: str) -> list[str]:

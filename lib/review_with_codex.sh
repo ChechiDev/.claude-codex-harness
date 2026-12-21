@@ -895,8 +895,11 @@ case "$PHASE" in
   # The roadmap waits for an approved, intact docs/stack.md (issue #115).
   roadmap) python3 "$HARNESS_PY" roadmap-ready || exit 1
            python3 "$HARNESS_DIR/_stack.py" roadmap-ready || exit 1 ;;
-  stack)   python3 "$HARNESS_DIR/_stack.py" ready || exit 1 ;;
-  releases) python3 "$HARNESS_DIR/_releases.py" ready || exit 1 ;;
+  # A live parallel pair closes the gates of the whole plan (_harness.py asks for the rest).
+  stack)   python3 "$HARNESS_DIR/_parallel_lock.py" gate stack || exit 1
+           python3 "$HARNESS_DIR/_stack.py" ready || exit 1 ;;
+  releases) python3 "$HARNESS_DIR/_parallel_lock.py" gate releases || exit 1
+           python3 "$HARNESS_DIR/_releases.py" ready || exit 1 ;;
   phase)   python3 "$HARNESS_PY" phase-ready "$ID" || exit 1 ;;
   task)    python3 "$HARNESS_PY" task-ready "$ID" && python3 "$HARNESS_DIR/_parallel_task.py" claim "$ID" || exit 1 ;;
   task-close)  python3 "$HARNESS_PY" task-close-ready "$ID" || exit 1 ;;
@@ -1451,6 +1454,10 @@ if [ "$MODE_EXEC" = "manual" ]; then
     echo "python3 harness/_verdict.py receipt $PHASE $ID"
     echo "--- then keep it in the review history ---"
     echo "python3 harness/_pr.py record $PHASE $ID $VERDICT_FILE"
+    if [ "$PHASE" = "task-close" ]; then
+      echo "--- if TASK_CLOSE_APPROVED, give back the claim of the task in origin ---"
+      echo "python3 harness/_parallel_task.py release $ID"
+    fi
     if [ "$PHASE" = "code" ]; then
       echo "--- if APPROVED, bind it to this gate's record (the close needs it) ---"
       echo "python3 harness/_gate_run.py approve $ID $$"
@@ -1547,6 +1554,14 @@ trap - EXIT TERM INT
 # Keep every round, rejected ones included: the next verdict overwrites the file.
 python3 "$PR_PY" record "$PHASE" "$ID" "$VERDICT_FILE" ||
   warn "could not record $VERDICT_FILE in progress/review_history/" >&2
+
+# A closed task gives its claim back (claim/task-N.M, written at its kickoff): it would
+# count as an open line for ever. A failure only warns: the verdict stands.
+if [ "$PHASE" = "task-close" ] && [ "$TOKEN" = "TASK_CLOSE_APPROVED" ]; then
+  python3 "$HARNESS_DIR/_parallel_task.py" release "$ID" ||
+    warn "could not give back the claim of task $ID; retry with:" \
+      "python3 harness/_parallel_task.py release $ID" >&2
+fi
 
 # Seal what Codex just approved (roadmap, phase breakdown, or the subtask's
 # acceptance tests + spec): check.sh then fails if it changes afterwards,

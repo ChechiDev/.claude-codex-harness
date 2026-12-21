@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+"""What a live pair of parallel lines forbids (docs: parallel design, C8 and §3).
+
+Usage: python3 _parallel_lock.py gate <gate>
+  exit 1 while a pair is open: <gate> decides on the whole plan (the gates with no plan
+  rule in _harness.py ask here: stack, releases)
+
+  live_pair()                      the pair in origin now, None when there is none
+  close_lock_problems(line, pair)  the lock of task-close: the lower task closes first.
+                                   Only reads; the caller has just fetched origin/main
+  task_close_problems(tid)         the same for the gate: it reads origin itself
+  kickoff_problems(tid)            C8: a task out of the pair is a third line
+  gate_problems(gate)              C8: the gates of the whole plan
+  start_problems(...)              C8 and D5: an issue out of the pair starts only if it is
+  issue_problems(...)              `now`, from a task of the pair, and shares no file
+  pr_waits(tid)                    D2: the PR of a task of the pair is due at its close
+
+Nothing here writes in origin or in the project. What origin has decides (the copies of
+this clone do not): if it cannot be read, that is a problem, never "there is no pair".
+Without an `origin` remote there is no pair, and with no pair nothing is forbidden.
+
+Every problem reads `parallel: <reason> → <action>`. This module imports none of the plan
+rules, so that `_harness`, `_issue`, `_oracle` and `_contract` can import it.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import posixpath
+import re
+import subprocess
+import sys
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+
+import _parallel_registry as registry
+from _parallel_registry import Line, Registry, RegistryError
+from _status import say
+
+MAIN = "refs/remotes/origin/main"
+RE_FIRST_VERDICT = re.compile(rb"^\*\*Verdict:\*\*[ \t]*([A-Z_]+)[ \t]*$", re.MULTILINE)
+RELEASE = "python3 harness/_parallel_pair.py release"
+
+
+@dataclass(frozen=True)
+class Refusal:
+    reason: str
+    action: str
+
+    def __str__(self) -> str:
+        return f"parallel: {self.reason} → {self.action}"
+
+
+# ── the pair in origin ───────────────────────────────────────────────────────
+
+
+def _has_origin() -> bool:
+    res = registry._git("remote")
+    if res.returncode != 0 and "not a git repository" not in res.stderr:
+        raise RegistryError(f"cannot read the remotes: {res.stderr}", "fix it and run it again")
+    return "origin" in res.stdout.split()
+
+
+def live_pair() -> Registry | None:
+    """The registered pair, None when origin says there is none (or there is no origin)."""
+    found = registry.read() if _has_origin() else None
+    return found.registry if found else None
+
+
+def _texts(look: Callable[[], list[Refusal]]) -> list[str]:
+    """What <look> says no to; whatever it cannot read is one more problem."""
+    try:
+        return [str(problem) for problem in look()]
+    except RegistryError as exc:
+        return [str(exc)]
+
+
+# ── the lock of task-close ───────────────────────────────────────────────────
+
+
+def _number(tid: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in tid.split("."))
+
+
+def lower_task(tid: str, found: Registry) -> Line | None:
+    """The other task of the pair when it has the lower number: it closes first."""
+    mine = found.line(tid)
+    if mine is None or mine.kind != "task":
+        return None
+    lower = (e for e in found.lines if e.kind == "task" and _number(e.id) < _number(tid))
+    return next(lower, None)
+
+
+def _git_bytes(*args: str) -> subprocess.CompletedProcess[bytes]:
+    """The history as it is: no local replacement nor graft may add a parent to a commit."""
+    real = {"LC_ALL": "C", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull}
+    env = {**os.environ, **real}
+    return subprocess.run(["git", *args], capture_output=True, check=False, env=env)
+
+
+def _unreadable(what: str, res: subprocess.CompletedProcess[bytes]) -> RegistryError:
+    detail = res.stderr.decode("utf-8", "replace")
+    return RegistryError(f"cannot read {what}: {detail}", "run git fetch origin and retry")
+
+
+def _commit(name: str) -> str:
+    """The commit <name> is here."""
+    res = _git_bytes("rev-parse", "--verify", f"{name}^{{commit}}")
+    if res.returncode != 0:
+        raise _unreadable("origin/main", res)
+    return res.stdout.decode().strip()
+
+
+def _file_in(commit: str, rel: str) -> bytes:
+    """The bytes of a regular file of the project in <commit>, b"" when it is not there or
+    is anything else (the content of a symlink is the text of its target)."""
+    listed = _git_bytes("ls-tree", commit, "--", rel)
+    if listed.returncode != 0:
+        raise _unreadable("origin/main", listed)
+    mode, _, rest = listed.stdout.decode("utf-8", "replace").partition(" ")
+    if mode not in ("100644", "100755"):
+        return b""
+    shown = _git_bytes("cat-file", *rest.split()[:2])
+    if shown.returncode != 0:
+        raise _unreadable(f"{rel} of origin/main", shown)
+    return shown.stdout
+
+
+def _close_of(tid: str) -> str:
+    return f"progress/task_close_{tid}.md"
+
+
+def receipt_of(tid: str) -> str:
+    return f"progress/verdict_task_close_{tid}.md.sha256"
+
+
+def approved_close(tid: str, verdict: bytes, receipt: bytes) -> bool:
+    """TASK_CLOSE_APPROVED, and the receipt the gate wrote for exactly these bytes."""
+    found = RE_FIRST_VERDICT.search(verdict)
+    if found is None or found.group(1) != b"TASK_CLOSE_APPROVED":
+        return False
+    line = f"{hashlib.sha256(verdict).hexdigest()}  {_close_of(tid)}  task-close\n"
+    return receipt == line.encode()
+
+
+def _head_has(main: str) -> bool:
+    """HEAD contains <main> itself: the same changes in other commits do not count."""
+    res = _git_bytes("merge-base", "--is-ancestor", main, "HEAD")
+    if res.returncode not in (0, 1):
+        raise _unreadable("origin/main", res)
+    return res.returncode == 0
+
+
+def close_lock_problems(line: str, found: Registry, main: str = MAIN) -> list[Refusal]:
+    """Why <line> of the pair <found> cannot close yet, from <main>: the origin/main that the
+    caller has just fetched, better as the commit origin said (a fetch elsewhere may move
+    the ref). It is read once. Raises RegistryError when it cannot be read."""
+    lower = lower_task(line, found)
+    if lower is None:
+        return []
+    main = _commit(main)
+    verdict, receipt = (_file_in(main, rel(lower.id)) for rel in (_close_of, receipt_of))
+    if not approved_close(lower.id, verdict, receipt):
+        return [
+            Refusal(
+                f"task {lower.id} ({lower.owner}) is not TASK_CLOSE_APPROVED in origin/main "
+                f"with a valid receipt, and it closes before {line}",
+                "wait for the merge of its PR, then git fetch origin && git merge origin/main",
+            )
+        ]
+    if not _head_has(main):
+        return [
+            Refusal(
+                f"this branch does not have origin/main, where {lower.id} is closed",
+                "git fetch origin && git merge origin/main (a cherry-pick is not enough)",
+            )
+        ]
+    return []
+
+
+def _fetch_main() -> str:
+    """Bring origin/main here, and nothing else (no tags: a claim copied here could go back
+    to origin after its release). Returns the commit that origin has."""
+    refspec = f"+{registry.MAIN}:{MAIN}"
+    res = registry._git("fetch", "--quiet", "--no-tags", "origin", refspec)
+    if res.returncode != 0:
+        raise RegistryError(
+            f"cannot reach origin: {res.stderr}", "check the connection and run it again"
+        )
+    # Asked after the fetch: a merge meanwhile is a commit this clone does not have yet.
+    listed = registry._remote_oid(registry.MAIN)
+    if not listed:
+        raise RegistryError("origin has no main branch", "push it and run it again")
+    return listed
+
+
+def task_close_problems(tid: str) -> list[str]:
+    def look() -> list[Refusal]:
+        found = live_pair()
+        if found is None or lower_task(tid, found) is None:
+            return []
+        return close_lock_problems(tid, found, _fetch_main())
+
+    return _texts(look)
+
+
+# ── C8: a third line, and the gates of the whole plan ────────────────────────
+
+
+def _third_line(line: str, found: Registry) -> Refusal:
+    return Refusal(
+        f"{line} would be a third line: the pair {found} is open",
+        f"wait until both are merged and the pair is released ({RELEASE})",
+    )
+
+
+def kickoff_problems(tid: str) -> list[str]:
+    def look() -> list[Refusal]:
+        found = live_pair()
+        return [] if found is None or found.line(tid) else [_third_line(tid, found)]
+
+    return _texts(look)
+
+
+def gate_problems(gate: str) -> list[str]:
+    def look() -> list[Refusal]:
+        found = live_pair()
+        if found is None:
+            return []
+        return [
+            Refusal(
+                f"{gate} changes what both lines stand on, and the pair {found} is open",
+                f"wait until both are merged and the pair is released ({RELEASE})",
+            )
+        ]
+
+    return _texts(look)
+
+
+# ── C8 and D5: issues ────────────────────────────────────────────────────────
+
+
+def _pauses_a_task(found: Registry, branch: str) -> bool:
+    """This worktree has a task of the pair (its token), and it is on its branch."""
+    return any(
+        entry.kind == "task"
+        and entry.state == "active"
+        and entry.branch == branch
+        and registry.is_mine(entry)
+        for entry in found.lines
+    )
+
+
+def start_problems(iid: str, priority: str, branch: str) -> list[str]:
+    """Why issue <iid> cannot be claimed from this worktree, which is on <branch>."""
+
+    def look() -> list[Refusal]:
+        found = live_pair()
+        if found is None or found.line(iid):
+            return []
+        if priority != "now":
+            return [_third_line(iid, found)]
+        if _pauses_a_task(found, branch):
+            return []
+        return [
+            Refusal(
+                f"{iid} is `now`, and it has to pause a task of the open pair ({found})",
+                "start it from the worktree of one of them, between two subtasks",
+            )
+        ]
+
+    return _texts(look)
+
+
+def plain_path(rel: str) -> str:
+    """Comparable form of a path; "" is the whole project."""
+    norm = posixpath.normpath(rel)
+    return "" if norm == "." else norm
+
+
+def overlap(one: str, other: str) -> bool:
+    """The same path, or one inside the other (git gives a nested repository as `x/`)."""
+    a, b = plain_path(one), plain_path(other)
+    return a == b or not a or not b or a.startswith(f"{b}/") or b.startswith(f"{a}/")
+
+
+def _link_hop(path: str, root: str) -> tuple[str, str] | None:
+    """(the first symlink on <path>, the path it leads to), None when there is none."""
+    parts = path.split("/")
+    for i in range(1, len(parts) + 1):
+        link = "/".join(parts[:i])
+        if link != ".." and os.path.islink(link):
+            target = os.path.join(os.path.dirname(link), os.readlink(link), *parts[i:])
+            return link, os.path.relpath(os.path.abspath(target), root)
+    return None
+
+
+def _real_names(path: str, every_link: bool) -> set[str]:
+    """<path> and what it is when symlinks lead to it. <every_link> adds the links on the
+    way (retargeting one changes what is read); without it, only those it is itself."""
+    root = os.path.realpath(os.curdir)
+    names, current = {path}, plain_path(path)
+    for _ in range(40):
+        hop = _link_hop(current, root)
+        if hop is None:
+            real = os.path.relpath(os.path.realpath(path), root)  # a `..` after a link
+            return names | {current or ".", real}
+        if every_link or hop[0] == current:
+            names.add(hop[0])
+        current = hop[1]
+    raise RegistryError(f"{path} goes through too many symlinks", "fix the link and retry")
+
+
+def with_link_targets(paths: Iterable[str], every_link: bool = False) -> frozenset[str]:
+    return frozenset(name for path in paths for name in _real_names(path, every_link))
+
+
+def issue_problems(iid: str, priority: str, files: Iterable[str]) -> list[str]:
+    """Why the breakdown of <iid> cannot be approved: it is no `now` issue, or its files (or
+    what they are through a symlink) are in what a line of the pair has published."""
+
+    def look() -> list[Refusal]:
+        found = live_pair()
+        if found is None or found.line(iid):
+            return []
+        if priority != "now":
+            return [_third_line(iid, found)]
+        declared = sorted(with_link_targets(files, every_link=True))
+        shared = {
+            entry.id: [path for path in declared if any(overlap(path, o) for o in entry.files)]
+            for entry in found.lines
+        }
+        return [
+            Refusal(
+                f"{iid} and {line} both touch {', '.join(paths)}",
+                f"re-plan {iid} without them, or wait for the merge of {line}",
+            )
+            for line, paths in shared.items()
+            if paths
+        ]
+
+    return _texts(look)
+
+
+# ── D2: the PR waits for the task-close ──────────────────────────────────────
+
+
+def pr_waits(tid: str) -> str:
+    """The pair that makes the PR of task <tid> wait for its task-close, "" when nothing
+    does. Raises RegistryError when origin cannot be read."""
+    found = live_pair()
+    return str(found) if found and found.line(tid) else ""
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 2 or argv[0] != "gate":
+        print("usage: _parallel_lock.py gate <gate>", file=sys.stderr)
+        return 2
+    problems = gate_problems(argv[1])
+    for problem in problems:
+        say("FAIL", problem)
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
