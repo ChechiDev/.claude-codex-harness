@@ -98,7 +98,8 @@ def record(gate: str, fid: str, verdict_file: str) -> int:
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
     demoted = re.sub(r"^#", "###", text.strip(), flags=re.MULTILINE)
     entry = f"\n## Round {rounds + 1}: {gate} gate, {verdict} ({stamp})\n\n{demoted}\n"
-    path.write_text(old.rstrip("\n") + "\n" + entry, encoding="utf-8")
+    data = (old.rstrip("\n") + "\n" + entry).encode("utf-8")
+    _verdict.put_atomic(_verdict.OsFileSystem(), path, data, 0)  # 0: a retry reuses its leftover
     return 0
 
 

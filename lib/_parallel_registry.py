@@ -111,8 +111,9 @@ class PullRequest:
     id: str
     token: str
     branch: str
-    head: str
+    head: str  # the commit its line reserved it for
     state: str
+    number: int | None = None  # which PR of GitHub it is, once it is open
 
 
 @dataclass(frozen=True)
@@ -225,12 +226,18 @@ def _parse_pr(raw: object, lines: tuple[Line, Line]) -> PullRequest | None:
     if raw is None:
         return None
     data = _object(raw, list(PullRequest.__dataclass_fields__), "pr")
+    number = data["number"]
+    if number is not None and (type(number) is not int or number < 1):
+        raise ValueError(f"bad number: {number!r}")
+    if (number is None) != (data["state"] == "pending"):
+        raise ValueError(f"bad number of a pr that is {data['state']}: {number!r}")
     return PullRequest(
         id=_choice(data, "id", tuple(line.id for line in lines)),
         token=_text(data, "token", RE_TOKEN),
         branch=_text(data, "branch", RE_BRANCH),
         head=_text(data, "head", RE_COMMIT),
         state=_choice(data, "state", PR_STATES),
+        number=number,
     )
 
 
