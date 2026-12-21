@@ -50,6 +50,8 @@ Commands:
   close-ready <N.M.K>    exit 0 if subtask N.M.K can be closed (not done, code APPROVED)
   issue-of <id>          print the issue id of issue subtask <id> (exit 1 for a task leaf)
   issue-field <ISS-n> <key>  print a field of issue ISS-n (type, priority, interrupts…)
+                         (these gates also ask origin: a live parallel pair closes some of
+                         them and orders its two task-closes, see _parallel_lock.py)
   verdict <file>         print the verdict of a Codex review file (empty if none)
   branch <N.M|ISS-n>     print the task branch (harness.toml [git] branch) or issue branch
   branch-of <id>         print the branch of the task or issue that leaf <id> belongs to
@@ -70,6 +72,7 @@ from pathlib import Path
 from typing import Any
 
 import _config
+import _parallel_lock
 from _status import say
 
 FEATURES_FILE = Path("feature_list.json")
@@ -714,6 +717,15 @@ def issue_ready_problems(iid: str) -> list[str]:
     return _declaration_problems(units) + _lint(units)
 
 
+def _issue_lock_problems(iid: str) -> list[str]:
+    """What a live parallel pair says of the files of an issue that is not in it."""
+    issue = _issue(iid)
+    if issue is None:
+        return []
+    files = [str(f) for leaf in leaves() if leaf["issue"] == iid for f in leaf["files"]]
+    return _parallel_lock.issue_problems(iid, str(issue.get("priority", "")), files)
+
+
 def subtask_ready_problems(fid: str) -> list[str]:
     leaf = _leaf(fid)
     if leaf is None:
@@ -921,14 +933,24 @@ def main(argv: list[str]) -> int:
         "declared-files": lambda: declared_files(arg),
         "spec": lambda: _leaf_field(arg, "spec"),
         "phase-of": lambda: _leaf_field(arg, "phase"),
-        "roadmap-ready": lambda: _report(roadmap_ready_problems()),
-        "phase-ready": lambda: _report(phase_ready_problems(arg)),
+        "roadmap-ready": lambda: _report(
+            roadmap_ready_problems() + _parallel_lock.gate_problems("roadmap")
+        ),
+        "phase-ready": lambda: _report(
+            phase_ready_problems(arg) + _parallel_lock.gate_problems("phase")
+        ),
         "subtask-ready": lambda: _report(subtask_ready_problems(arg)),
-        "issue-ready": lambda: _report(issue_ready_problems(arg)),
+        "issue-ready": lambda: _report(issue_ready_problems(arg) + _issue_lock_problems(arg)),
         "close-ready": lambda: _report(close_ready_problems(arg)),
-        "task-ready": lambda: _report(task_ready_problems(arg)),
-        "task-close-ready": lambda: _report(task_close_ready_problems(arg)),
-        "phase-close-ready": lambda: _report(phase_close_ready_problems(arg)),
+        "task-ready": lambda: _report(
+            task_ready_problems(arg) + _parallel_lock.kickoff_problems(arg)
+        ),
+        "task-close-ready": lambda: _report(
+            task_close_ready_problems(arg) + _parallel_lock.task_close_problems(arg)
+        ),
+        "phase-close-ready": lambda: _report(
+            phase_close_ready_problems(arg) + _parallel_lock.gate_problems("phase-close")
+        ),
         "close-commits": lambda: close_commits(arg),
         "close-sources": lambda: close_sources(arg),
         "close-missing": lambda: close_missing(arg),

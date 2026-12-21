@@ -15,7 +15,8 @@ Commands:
   record <gate> <id> <verdict-file>   append a gate round to the review history
   round-cap <gate> <id>   fail if the gate hit harness.toml [review] max_rounds on <id>
   last-of-task <N.M.K>    print the task id if every other subtask of it is complete
-  pr-due <N.M.K>          print the task id if the task is complete and auto_pr is on
+  pr-due <N.M.K>          print the task id if the task is complete and auto_pr is on; a task of
+                          a parallel pair also needs its task-close, approved with its receipt
   title <N.M|ISS-n>       print the PR title
   body <N.M|ISS-n> <base> print the PR body against base branch <base>
   guard <N.M|ISS-n> <base> fail unless HEAD is the branch of <id>, not the base, and
@@ -35,6 +36,9 @@ from pathlib import Path
 
 import _config
 import _harness
+import _parallel_lock
+import _parallel_registry
+import _verdict
 from _status import say
 
 HISTORY_DIR = Path("progress/review_history")
@@ -160,6 +164,31 @@ def last_of_task(sid: str) -> int:
     return 1
 
 
+def _close_approved(tid: str) -> bool:
+    """The task-close gate approved <tid> here, and its receipt is of these bytes."""
+    close = _harness.task_close(tid)
+    if _harness.read_verdict(close) != "TASK_CLOSE_APPROVED":
+        return False
+    receipt = Path(_verdict.receipt_rel(close.as_posix()))
+    return _verdict._receipt_matches(Path.cwd(), receipt, close.as_posix(), "task-close")
+
+
+def _waits_for_its_close(tid: str) -> bool:
+    """A task of a live parallel pair opens its PR at its task-close, not before (D2). If
+    origin cannot say whether there is a pair, the PR waits too."""
+    if _harness.RE_ISSUE_ID.match(tid) or _close_approved(tid):
+        return False
+    retry = f"./harness/review_with_codex.sh pr {tid}"
+    try:
+        pair = _parallel_lock.pr_waits(tid)
+    except _parallel_registry.RegistryError as exc:
+        say("FAIL", f"{exc}; if {tid} is in no pair, open its PR with: {retry}", sys.stderr)
+        return True
+    if pair:
+        say("OK", f"the PR of task {tid} waits for its task-close (pair {pair})", sys.stderr)
+    return bool(pair)
+
+
 def pr_due(sid: str) -> int:
     try:
         cfg = _config.load(Path.cwd())
@@ -171,6 +200,8 @@ def pr_due(sid: str) -> int:
     if not cfg.auto_pr or not leaves:  # harness.toml only: no env switch (#90)
         return 1
     if not all(_harness.complete(leaf) for leaf in leaves):
+        return 1
+    if _waits_for_its_close(tid):
         return 1
     print(tid)
     return 0
