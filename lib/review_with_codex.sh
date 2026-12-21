@@ -1066,13 +1066,19 @@ third_run_step() {
   local iid="$1" target="$2" files rc log mode="issue mode" why
   why="a test of its own in-progress subtask's sealed oracle (red by design while it is built,
 or one its re-plan must fix (a defect of the test) or remove or move to another subtask (a
-criterion an approved spec changed or reassigned)) or a migrated oracle"
+criterion an approved spec changed or reassigned)), a migrated oracle,
+or a test of its own in-progress subtask's unsealed oracle, only when
+its last plan gate requested changes before any seal (that gate, run again after this one,
+rewrites it)"
   if [ "$iid" = "leaf" ]; then
     mode="$PHASE gate"
     why="a test of the in-progress subtask's sealed oracle: red by design while it is built, or
 one its re-plan must fix (a defect of the test) or remove or move to another subtask (a
 criterion an approved spec changed or reassigned), or an oracle in its approved migrates:
-(rewritten at its plan gate, red until it is built); its own plan and code gates decide it"
+(rewritten at its plan gate, red until it is built); its own plan and code gates decide it;
+or a test of that subtask's unsealed oracle, only when
+its last plan gate requested changes before any seal (that gate, run again after this one,
+rewrites it)"
   fi
   files="$(python3 "$HARNESS_DIR/_expect_red.py" "$iid" 2>&1)"; rc=$?
   if [ "$rc" -eq 3 ]; then
