@@ -1318,5 +1318,6 @@ def test_the_check_looks_at_the_same_ref() -> None:
 def test_nothing_is_connected_to_it_yet() -> None:
     files = [p for p in (TOOLKIT / "lib").iterdir() if p.is_file() and p.suffix != ".pyc"]
     named = {p.name for p in files if "_parallel_" in p.read_text()}
-    names = ("", "_ledger", "_pair", "_registry")
-    assert named <= {f"_parallel{name}.py" for name in names}
+    names = ("", "_ledger", "_pair", "_registry", "_task")
+    # Step 7c wired the kickoff claim (one line) into the task gate: nothing else.
+    assert named <= {f"_parallel{name}.py" for name in names} | {"review_with_codex.sh"}
