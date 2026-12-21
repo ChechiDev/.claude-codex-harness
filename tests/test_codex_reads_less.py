@@ -127,7 +127,7 @@ def test_a_gate_reads_less_than_before(mode: str) -> None:
 
 
 # A re-gate with a counterfactual run also reads regate-rules.md.
-REGATE_BUDGET = 17_000
+REGATE_BUDGET = 17_250
 
 
 @pytest.mark.parametrize("mode", REGATE_MODES)

@@ -199,6 +199,13 @@ the subtask out of that run. A done subtask's plan gate never runs again (nor
 `seal <id>` on a changed oracle): its sealed oracle changes only through the
 `migrates:` of a later subtask, in either lane (issue #149).
 
+A first plan gate that requests changes leaves the in-progress subtask's oracle red and
+unsealed. If its specs then change, re-gate them as above. This is the one rejected plan
+gate that stays in the third run: while its verdict is the last one, the oracle was never
+sealed and no code approval exists, that run leaves out the subtask's own oracle (never its
+`migrates:`, nor a changed test configuration), and the plan gate, run after the re-gates,
+rewrites it. Never move or delete that test by hand. Any other red test still blocks.
+
 A re-plan may take two rounds: a defect of the oracle itself (e.g. `ruff format
 --check` red on it) is rewritten by Codex, who then requests changes, because no run has
 checked the rewrite yet. In the next round the oracle no longer matches its seal, so the

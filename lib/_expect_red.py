@@ -14,9 +14,16 @@ Issue #125 extends the third run to every re-gate (stack, roadmap, phase, task):
 there T is the acceptance files of the open (in-progress, plan-approved, not
 code-approved) subtasks, plus (issue #149) the `migrates:` entries their task or
 issue gate approved (the frozen snapshot), under the same eligibility rule; an
-entry not in the snapshot is never tolerated. It also lets a changed test configuration
-file through when it is in the `files:` of an open subtask (never a conftest.py),
-and computes the cascade of the counterfactual run (_plan_seal.cascade).
+entry not in the snapshot is never tolerated.
+
+A first plan gate that requests changes leaves a red oracle no seal covers, and only that
+gate rewrites it, after the re-gate above it is approved. So T also holds the oracle files
+of an `in_progress` subtask whose plan verdict is CHANGES_REQUESTED while they were never
+sealed (`_rejected_unsealed`): those files only, never its `migrates:` nor its `files:`.
+
+This module also lets a changed test configuration file through when it is in the
+`files:` of an open subtask (never a conftest.py), and computes the cascade of the
+counterfactual run (_plan_seal.cascade).
 
 Usage: _expect_red.py <ISS-n>   (cwd = project root)
        _expect_red.py leaf      T of the open subtasks (same exit codes)
@@ -52,6 +59,9 @@ import _plan_seal
 SAFE_PATH = re.compile(r"^[A-Za-z0-9._/+-]+$")
 # A subtask id: N.M.K or ISS-n.k.
 LEAF_ID = re.compile(r"^(?:\d+\.\d+\.\d+|ISS-\d+\.\d+)$")
+SEALS = "progress/acceptance_*.sha256"
+# An approved round of the plan gate in progress/review_history/<id>.md (_pr.py record).
+RE_PLAN_APPROVED = re.compile(r"^## Round \d+: plan gate, PLAN_APPROVED\b", re.MULTILINE)
 
 
 def _open(root: Path, leaf: dict[str, Any]) -> bool:
@@ -61,6 +71,64 @@ def _open(root: Path, leaf: dict[str, Any]) -> bool:
         leaf["status"] == "in_progress"
         and _harness.read_verdict(progress / f"plan_review_{sid}.md") == "PLAN_APPROVED"
         and _harness.read_verdict(progress / f"review_{sid}.md") != "APPROVED"
+    )
+
+
+def _plain(root: Path, path: Path) -> bool:
+    """<path> is itself, under <root>: no link stands in for it or for a parent."""
+    return path.resolve() == root.resolve() / path.relative_to(root)
+
+
+def _in_no_git_seal(root: Path, seal: str, names: list[str]) -> bool:
+    """Neither the index nor the whole history of this branch holds <seal> or an acceptance
+    seal that names one of <names>. An error or a cut history is not a no."""
+    shallow = _git_out(root, "rev-parse", "--is-shallow-repository")
+    if shallow.returncode != 0 or shallow.stdout.strip() != "false":
+        return False
+    log = ("--no-replace-objects", "log", "-1", "--full-history", "-m", "--format=%H")
+    asked = [
+        _git_out(root, "ls-files", "--", seal),
+        _git_out(root, *log, "HEAD", "--", seal),
+        *(_git_out(root, *log, f"-S{name}", "HEAD", "--", SEALS) for name in names),
+    ]
+    staged = [_git_out(root, "grep", "--cached", "-lF", "-e", n, "--", SEALS) for n in names]
+    return all(res.returncode == 0 and not res.stdout.strip() for res in asked) and all(
+        res.returncode == 1
+        for res in staged  # git grep: 1 is "no match", 2 and up an error
+    )
+
+
+def _never_sealed(root: Path, sid: str) -> bool:
+    """No seal ever covered the oracle of <sid>: none on disk or in git, and no plan
+    approval in its review history (what a seal needs). Any doubt counts as a seal. Seals
+    are searched for the file name, so no spelling of its path escapes."""
+    seal = f"progress/acceptance_{sid}.sha256"
+    history = root / "progress" / "review_history" / f"{sid}.md"
+    if os.path.lexists(root / seal) or (
+        history.is_file() and RE_PLAN_APPROVED.search(history.read_text(encoding="utf-8"))
+    ):
+        return False
+    files = _harness.acceptance_files(root, sid)
+    if not all(_plain(root, p) for p in files):
+        return False
+    names = [p.name for p in files]
+    seals = [p.read_text(encoding="utf-8") for p in root.glob(SEALS)]
+    return not any(n in text for n in names for text in seals) and _in_no_git_seal(
+        root, seal, names
+    )
+
+
+def _rejected_unsealed(root: Path, leaf: dict[str, Any]) -> bool:
+    """In progress, its last plan gate requested changes, and its oracle was never sealed."""
+    sid = str(leaf["id"])
+    progress = root / "progress"
+    plan_review = progress / f"plan_review_{sid}.md"
+    return (
+        leaf["status"] == "in_progress"
+        and _plain(root, plan_review)
+        and _harness.read_verdict(plan_review) == "CHANGES_REQUESTED"
+        and _harness.read_verdict(progress / f"review_{sid}.md") != "APPROVED"
+        and _never_sealed(root, sid)
     )
 
 
@@ -95,19 +163,20 @@ def ineligible(root: Path, leaf: str, entries: list[str]) -> list[str]:
 def tolerated(root: Path, iid: str | None) -> tuple[list[str], list[str]]:
     """(T, ineligible entries). T is empty whenever an entry is ineligible. With no
     issue (issue #125), the open subtasks of any kind: their own oracles and their
-    approved `migrates:` (issue #149)."""
-    if iid is None:
-        leaves = [x for x in _harness.leaves() if _open(root, x)]
-    else:
-        leaves = [x for x in _harness.leaves() if x.get("issue") == iid and _open(root, x)]
+    approved `migrates:` (issue #149). A subtask whose first plan gate requested changes
+    adds only its own unsealed oracle."""
+    leaves = [x for x in _harness.leaves() if iid is None or x.get("issue") == iid]
     files: set[str] = set()
     problems: list[str] = []
     for leaf in leaves:
+        is_open = _open(root, leaf)
+        if not is_open and not _rejected_unsealed(root, leaf):
+            continue
         sid = str(leaf["id"])
         own = _harness.acceptance_files(root, sid)
         skip = _ignored(root, own)
         files.update(p.relative_to(root).as_posix() for p in own if p not in skip)
-        entries = [str(e) for e in leaf.get("migrates") or []]
+        entries = [str(e) for e in leaf.get("migrates") or []] if is_open else []
         if iid is None:  # issue #149: only what its task or issue gate approved
             approved = _migrate.approved(root, sid)[0] or []
             entries = [e for e in entries if e in approved]
