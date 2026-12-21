@@ -3527,14 +3527,59 @@ def _is_close(sha: str, parent: str | None, subject: str) -> bool:
     return _leaf_done(sha, leaf) and not (parent and _leaf_done(parent, leaf))
 
 
+# The commit of a task close in a pair, as the harness makes it.
+RE_TASK_CLOSE_SUBJECT = re.compile(r"chore\(parallel\): close task (\d+\.\d+) \[\1\]")
+RE_TASK_CLOSE_ROUND = re.compile(r"^## Round \d+: task-close gate, (\S+).*", re.MULTILINE)
+
+
+def _is_task_close(sha: str, parent: str | None, subject: str) -> bool:
+    """Exactly the three files of that close, each a regular file: the approval, with every
+    point of its matrix met, the receipt of those bytes and a history whose last round is
+    that approval."""
+    match = RE_TASK_CLOSE_SUBJECT.fullmatch(subject)
+    if not match or parent is None:
+        return False
+    verdict = _verdict.verdict_path("task-close", match.group(1))
+    receipt = _verdict.receipt_rel(verdict)
+    prefix = (_git_out("rev-parse", "--show-prefix") or "").rstrip("\n")
+    history = f"progress/review_history/{match.group(1)}.md"
+    files = {f"{prefix}{rel}" for rel in (verdict, receipt, history)}
+    real = "--no-replace-objects"  # as other clones see it
+    fields = (_git_out(real, "diff-tree", "-r", "-z", "--no-renames", parent, sha) or "").split(
+        "\0"
+    )
+    changes = dict(zip(fields[1::2], fields[::2], strict=False))  # path: ":mode mode oid oid X"
+    if set(changes) != files or any(row.split()[1] != "100644" for row in changes.values()):
+        return False
+    text = _git_out(real, "show", f"{sha}:./{verdict}") or ""
+    found = _harness.RE_VERDICT.search(text)
+    digest = hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()
+    seal = _verdict.receipt_line(digest, verdict, "task-close").decode()
+    approved = _verdict.GATE_TOKENS["task-close"]
+    kept = _git_out(real, "show", f"{sha}:./{history}") or ""
+    rounds = [m.group(1) for m in RE_TASK_CLOSE_ROUND.finditer(kept)]
+    whole = re.sub(r"^#", "###", text.strip(), flags=re.MULTILINE)  # as _pr.record writes it
+    last = RE_TASK_CLOSE_ROUND.split(kept)[-1].lstrip()
+    return (
+        found is not None
+        and found.group(1) == approved
+        and set(_verdict.matrix_statuses(text)) == {"met"}
+        and rounds[-1:] == [approved]
+        and last.startswith(whole)
+        and _git_out(real, "show", f"{sha}:./{receipt}") == seal
+    )
+
+
 def stray_commits() -> list[str]:
     """Commits on HEAD past the base that the harness close did not make: no
-    `[<leaf>]` subject that marks that leaf done, or a merge of a non-base branch.
+    `[<leaf>]` subject that marks that leaf done, nor the exact commit of a task close,
+    or a merge of a non-base branch.
     A merge that only brings the base in is not reported."""
     base = _base_ref()
     if base is None:
         return []
-    listing = _git_out("log", "-z", "--format=%H %P%x1f%s", f"{base}..HEAD") or ""
+    log = ("--no-replace-objects", "log", "-z", "--format=%H %P%x1f%s")
+    listing = _git_out(*log, f"{base}..HEAD") or ""
     found = []
     for record in filter(None, listing.split("\0")):
         head, _, subject = record.partition("\x1f")
@@ -3544,9 +3589,11 @@ def stray_commits() -> list[str]:
                 _git_out("merge-base", "--is-ancestor", p, base) is not None for p in parents[1:]
             ):
                 continue
-        elif _is_close(sha, parents[0] if parents else None, subject):
+            found.append(f"{sha[:10]} {subject!r}")
             continue
-        found.append(f"{sha[:10]} {subject!r}")
+        parent = parents[0] if parents else None
+        if not (_is_close(sha, parent, subject) or _is_task_close(sha, parent, subject)):
+            found.append(f"{sha[:10]} {subject!r}")
     return found
 
 

@@ -97,6 +97,7 @@ usage() {
 PHASE="${1:-}"; shift || true
 HARNESS_PY="$HARNESS_DIR/_harness.py"
 PR_PY="$HARNESS_DIR/_pr.py"
+PUBLISH_PY="$HARNESS_DIR/_parallel_publish.py"
 CHECK_CMD="${HARNESS_CHECK_CMD:-make check}"
 
 # Every decision run goes through the trusted launcher harness/run_check.sh (issue
@@ -655,10 +656,45 @@ cleanup_claim() {
     warn "could not drop the claim of $1; $2" >&2
 }
 
+# The pair of parallel lines (lib/_parallel_publish.py): $1 = publish | ready | creating |
+# seen | opened | drop, $2 = task or issue. Outside a pair it does and prints nothing.
+in_pair() { HARNESS_GH="$GH" python3 "$PUBLISH_PY" "$@"; }
+# One attempt of line $1 at a time: its lock file on descriptor 9, which `ready` locks and
+# open_pr_attempt closes; it fails if it cannot be opened. Only the worktree that has the token of the line has one.
+pair_attempt() {
+  local token
+  token="$(git rev-parse --git-path "harness-parallel-$1" 2>/dev/null)" || return 1
+  [ ! -f "$token" ] || { exec 9>>"$token.pr"; } 2>/dev/null
+}
+# The PR of $1 is open: say it in the pair ($3 = its reserved commit, empty outside one;
+# $4 = the number gh said, when it did; if it does not load, the list may show the PR).
+pair_opened() {
+  [ -z "$3" ] || { [ -n "$4" ] && in_pair seen "$1" "$4" >&2; } || in_pair opened "$1" >&2 ||
+    warn "the PR of $1 is open, but the pair does not say it yet; $2" >&2
+}
+# This attempt made no PR: the other line of the pair may have its turn. Refused when an
+# earlier attempt may have made one.
+pair_dropped() {
+  [ -z "$3" ] || in_pair drop "$1" >/dev/null 2>&1 ||
+    warn "the PR of the pair stays reserved for $1; $2" >&2
+}
+# The state of the PR of branch $1 (OPEN, MERGED, CLOSED; empty: none or unknown).
+pr_state() { "$GH" pr view "$1" --json state --jq .state 2>/dev/null; }
+# The number of the open PR of branch $1, empty when none is seen.
+pr_open_number() {
+  "$GH" pr view "$1" --json number,state --jq 'select(.state == "OPEN") | .number' 2>/dev/null
+}
+# Push branch $1; in a pair, exactly the reserved commit $2.
+push_branch() {
+  if [ -z "$2" ]; then git push -q -u origin "$1"; return; fi
+  git push -q origin "$2:refs/heads/$1" || return 1
+  git branch -q --set-upstream-to="origin/$1" >/dev/null 2>&1 || true
+}
+
 # Push the current (task) branch and open the PR of task $1. Never fails the
 # caller: the close is already committed, so problems become a warning.
 open_pr() {
-  local tid="$1" branch base title body retry
+  local tid="$1" branch base title body retry reserved pr_was="" number=""
   branch="$(git rev-parse --abbrev-ref HEAD)"
   base="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null)"
   base="${base#origin/}"; : "${base:=main}"
@@ -668,6 +704,14 @@ open_pr() {
     warn "a project-sync is running in this checkout: the PR for task $tid waits; $retry" >&2
     return 0
   fi
+  # In a pair, the close of the task goes in its PR: committed here if it is not yet.
+  case "$tid" in ISS-*) ;; *)
+    if ! in_pair publish "$tid" >/dev/null; then
+      PR_WHY="the close of $tid is not committed"
+      fail "the PR for task $tid was not pushed or opened; $retry" >&2
+      return 1
+    fi ;;
+  esac
   # PR barrier (issue #55): never push or open a PR for a state without a green
   # full check. The Stop hook only warns; this is where the check is enforced.
   # git push sends only HEAD: uncommitted changes (untracked included) would let a
@@ -716,32 +760,95 @@ open_pr() {
     warn "gh not found: the PR for task $tid was not opened; $retry" >&2
     return 0
   fi
-  if ! git push -q -u origin "$branch"; then
+  # In a pair: its rules, and its only PR reserved for this commit, the one the check
+  # above was green on.
+  if ! pair_attempt "$tid"; then
+    PR_WHY="could not open the lock of its publication"
+    fail "could not open the lock of the publication of $tid: its PR was not pushed or" \
+      "opened; $retry" >&2
+    return 1
+  fi
+  if ! reserved="$(in_pair ready "$tid" "$branch")"; then
+    PR_WHY="the pair of parallel lines refused it"
+    fail "the PR for task $tid was not pushed or opened; $retry" >&2
+    return 1
+  fi
+  read -r reserved pr_was <<<"$reserved"
+  if [ -n "$reserved" ] &&
+      { [ "$(git rev-parse HEAD)" != "$reserved" ] || ! green_record_current; }; then
+    PR_WHY="the tree changed after its green check"
+    pair_dropped "$tid" "$retry" "$reserved"
+    fail "the tree changed after its green check: the PR for task $tid was not pushed or" \
+      "opened; $retry" >&2
+    return 1
+  fi
+  if ! push_branch "$branch" "$reserved"; then
     PR_WHY="could not push $branch"
+    pair_dropped "$tid" "$retry" "$reserved"
     warn "could not push $branch: the PR for task $tid was not opened; $retry" >&2
     return 0
   fi
-  if "$GH" pr view "$branch" --json url >/dev/null 2>&1; then
+  # In a pair an older PR of the branch, merged or closed, is not this one.
+  if "$GH" pr view "$branch" --json url >/dev/null 2>&1 &&
+      { [ -z "$reserved" ] || { number="$(pr_open_number "$branch")" && [ -n "$number" ]; }; }
+  then
     ok "PR already open for $branch (pushed the new commits)"
     # Only an open PR is an outcome: a merged or closed one is not (attempt ledger).
-    if [ "$("$GH" pr view "$branch" --json state --jq .state 2>/dev/null)" = "OPEN" ]; then
+    # In a pair it is known already (its number).
+    if [ -n "$number" ] || [ "$(pr_state "$branch")" = "OPEN" ]; then
       PR_OK=1
+      pair_opened "$tid" "$retry" "$reserved" "$number"
     else
       PR_WHY="the PR of $branch is not open (merged, closed or unknown)"
     fi
     cleanup_claim "$tid" "$retry"
     return 0
   fi
+  # Reserved as open: that PR is asked for by its number. Closed since, it is free for the
+  # other line, so no new one here.
+  if [ "$pr_was" = "open" ]; then
+    if in_pair opened "$tid" >/dev/null 2>&1; then
+      ok "PR already open for $branch (pushed the new commits)"
+      PR_OK=1
+      cleanup_claim "$tid" "$retry"
+      return 0
+    fi
+    PR_WHY="the PR of $branch was closed meanwhile"
+    warn "the PR for task $tid was merged or closed meanwhile: no other was opened; $retry" >&2
+    return 0
+  fi
   title="$(python3 "$PR_PY" title "$tid")"
   body="$(mktemp "${TMPDIR:-/tmp}/harness-pr.XXXXXX")"
   if ! python3 "$PR_PY" body "$tid" "$base" >"$body"; then
     PR_WHY="could not build the PR body"
+    pair_dropped "$tid" "$retry" "$reserved"
     warn "could not build the PR body for task $tid; $retry" >&2
     return 0
   fi
-  if "$GH" pr create --head "$branch" --base "$base" --title "$title" --body-file "$body"; then
+  if [ -n "$reserved" ] && ! in_pair creating "$tid" >/dev/null; then
+    rm -f "$body"
+    PR_WHY="could not note that the PR is being created"
+    pair_dropped "$tid" "$retry" "$reserved"
+    warn "the PR for task $tid was not opened; $retry" >&2
+    return 0
+  fi
+  # In a pair the address gh prints says which PR it is: no listing has to show it yet.
+  local url=""
+  # In a pair a failed gh is asked again, for the PR and for the list: it may have created
+  # the PR. If neither shows one, the reservation stays pending for the retry.
+  if [ -n "$reserved" ]; then
+    url="$("$GH" pr create --head "$branch" --base "$base" --title "$title" --body-file "$body")"
+  else
+    "$GH" pr create --head "$branch" --base "$base" --title "$title" --body-file "$body"
+  fi
+  if [ $? -eq 0 ] || { [ -n "$reserved" ] &&
+      { { number="$(pr_open_number "$branch")" && [ -n "$number" ]; } ||
+        in_pair opened "$tid" >/dev/null 2>&1; }; }; then
+    [ -z "$url" ] || printf '%s\n' "$url"
+    [[ ! "$url" =~ /pull/([0-9]+)[[:space:]]*$ ]] || number="${BASH_REMATCH[1]}"
     ok "PR opened for task $tid ($branch -> $base)"
     PR_OK=1
+    pair_opened "$tid" "$retry" "$reserved" "$number"
     cleanup_claim "$tid" "$retry"
   else
     PR_WHY="gh pr create failed"
@@ -757,6 +864,7 @@ open_pr_attempt() {
   local rc
   PR_WHY="the PR step stopped early"; PR_OK=""
   open_pr "$1"; rc=$?
+  exec 9>&-
   if [ -n "$PR_OK" ]; then attempt_end pr "$1" ok "PR open"
   else attempt_end pr "$1" fail "$PR_WHY"; fi
   return $rc
@@ -782,6 +890,22 @@ open_pr_if_due() {
     return 0
   fi
   open_pr_attempt "$tid" || true
+}
+
+# After an approved task-close: in a pair, commit the close of task $1 and open its PR
+# (harness.toml auto_pr). It never changes the verdict: problems are said, with the retry.
+publish_close() {
+  local due
+  if ! due="$(in_pair publish "$1")"; then
+    warn "the close of $1 was not committed; retry with: ./harness/review_with_codex.sh pr $1" >&2
+    return 0
+  fi
+  [ -n "$due" ] || return 0
+  if ! attempt_begin pr "$due"; then
+    warn "the PR for task $due was not pushed or opened (see above)" >&2
+    return 0
+  fi
+  open_pr_attempt "$due" || true
 }
 
 # GitHub Project mirror (docs/configuration.md [project], opt-in): once a gate's verdict
@@ -1462,6 +1586,11 @@ if [ "$MODE_EXEC" = "manual" ]; then
       echo "--- if APPROVED, bind it to this gate's record (the close needs it) ---"
       echo "python3 harness/_gate_run.py approve $ID $$"
     fi
+    if [ "$PHASE" = "task-close" ] &&
+        [ -f "$(git rev-parse --git-path "harness-parallel-$ID" 2>/dev/null)" ]; then
+      echo "--- if TASK_CLOSE_APPROVED, commit it and open the PR of this line of the pair ---"
+      echo "./harness/review_with_codex.sh pr $ID"
+    fi
   fi
   exit 0
 fi
@@ -1597,5 +1726,6 @@ if [ -n "$SEAL_ON" ] && [ "$TOKEN" = "$SEAL_ON" ]; then
   fi
 fi
 attempt_end "$STEP" "$ID" ok "$TOKEN"
+[ "$PHASE $TOKEN" != "task-close TASK_CLOSE_APPROVED" ] || publish_close "$ID"
 if project_sync_due "$PHASE" "$ID" "$TOKEN" "$SEAL_ON"; then project_sync_after; fi
 exit 0
