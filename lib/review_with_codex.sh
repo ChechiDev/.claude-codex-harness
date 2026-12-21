@@ -898,7 +898,7 @@ case "$PHASE" in
   stack)   python3 "$HARNESS_DIR/_stack.py" ready || exit 1 ;;
   releases) python3 "$HARNESS_DIR/_releases.py" ready || exit 1 ;;
   phase)   python3 "$HARNESS_PY" phase-ready "$ID" || exit 1 ;;
-  task)    python3 "$HARNESS_PY" task-ready "$ID" || exit 1 ;;
+  task)    python3 "$HARNESS_PY" task-ready "$ID" && python3 "$HARNESS_DIR/_parallel_task.py" claim "$ID" || exit 1 ;;
   task-close)  python3 "$HARNESS_PY" task-close-ready "$ID" || exit 1 ;;
   phase-close) python3 "$HARNESS_PY" phase-close-ready "$ID" || exit 1 ;;
   issue)   python3 "$HARNESS_PY" issue-ready "$ID" || exit 1 ;;
