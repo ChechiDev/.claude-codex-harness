@@ -53,6 +53,8 @@ import _changelog
 import _config
 import _harness
 import _migrate
+import _parallel_guard
+import _parallel_ledger
 import _plan_seal
 import _pywrites
 import _releases
@@ -385,6 +387,51 @@ def _mentions_harness(command: str) -> bool:
     return not ROOT.is_relative_to(TOOLKIT) and str(TOOLKIT) in command
 
 
+# ── The pair of parallel lines (_parallel_guard.py) ───────────────────────────
+
+
+@cache
+def pair() -> _parallel_guard.Clone | None:
+    """This clone, when it has marks of parallel lines; None: every rule is as without."""
+    return _parallel_guard.look(ROOT)
+
+
+def _check_pair_path(raw: str, paths: set[Path], destructive: bool = False) -> None:
+    """A write to one of <paths> (what <raw> stands for) that the pair forbids."""
+    clone = pair()
+    if clone is None:
+        return
+    for path in paths:
+        if other := clone.other(path, destructive):
+            raise Refused(_parallel_guard.MSG_OTHER.format(target=raw, worktree=other))
+        if clone.record(path, destructive):
+            raise Refused(_parallel_guard.MSG_RECORD.format(target=raw))
+
+
+def _parked() -> _parallel_guard.Parked | None:
+    clone = pair()
+    return clone.parked() if clone else None
+
+
+def _parked_files() -> str:
+    """The files in conflict of a stopped merge of the pair, one per line; "" without it."""
+    parked = _parked()
+    return "\n".join(f"  - {f}" for f in sorted(parked.paths)) if parked else ""
+
+
+def _check_parked(raw: str, path: Path) -> bool:
+    """Whether <path> is a file in conflict of a stopped merge of the pair, which Claude may
+    write; meanwhile any other file of the project is refused."""
+    clone, parked = pair(), _parked()
+    if clone is None or parked is None or parked.why:
+        return False
+    if clone.conflict(path, parked):
+        return True
+    if project_rel(path) is None:
+        return False
+    raise Refused(_parallel_guard.MSG_PARKED.format(target=raw, files=_parked_files()))
+
+
 # ── Path classification ──────────────────────────────────────────────────────
 
 
@@ -519,15 +566,25 @@ def _tool_input(payload: object) -> dict[str, Any]:
     return tool_input
 
 
+def _shell_cwd(payload: object) -> Path | None:
+    """Where an earlier call left the shell. Only with marks of a pair: without them the
+    guard starts from the project, as before."""
+    cwd = payload.get("cwd") if isinstance(payload, dict) else None
+    return resolve(cwd, ROOT) if isinstance(cwd, str) and cwd and pair() is not None else None
+
+
 def guard_write(payload: object) -> None:
     tool_input = _tool_input(payload)
     raw = tool_input.get("file_path") or tool_input.get("notebook_path")
     if not isinstance(raw, str) or not raw:
         raise ValueError("the write payload has no file_path/notebook_path string")
+    if (cwd := _shell_cwd(payload)) is not None and not os.path.isabs(os.path.expanduser(raw)):
+        raw = str(cwd / raw)
     if harness_kind(raw, ROOT):
         raise Blocked(MSG_HARNESS.format(target=raw))
     path = resolve(raw, ROOT)
     rel = project_rel(path)
+    _check_pair_path(raw, {path, _entry(raw, ROOT)})
     _check_agent_scope(payload, raw, rel)
     if rel is None:
         if in_verdict_slot(path):
@@ -540,7 +597,7 @@ def guard_write(payload: object) -> None:
         raise Blocked(MSG_CODEX_OWNED.format(rel=rel))
     if kind == "config":
         raise Blocked(MSG_CONFIG)
-    if kind == "src":
+    if not _check_parked(raw, path) and kind == "src":
         _check_src_scope(rel)
     _warn_selection_input(rel)
 
@@ -616,6 +673,17 @@ def _current_leaf() -> str | None:
 
 
 def _check_src_scope(rel: str) -> None:
+    parked = _parked()
+    try:
+        _check_leaf_scope(rel)
+    except Blocked as blocked:
+        if parked is None or not parked.why:
+            raise
+        why = _parallel_guard.MSG_UNPARKED.format(why=parked.why)
+        raise Blocked(f"{blocked}\n{why}") from blocked
+
+
+def _check_leaf_scope(rel: str) -> None:
     leaf = _current_leaf()
     if not leaf:
         raise Blocked(MSG_NO_LEAF)
@@ -642,6 +710,12 @@ class Frame:
     exported: set[str] = field(default_factory=set)
     tainted: bool = False  # after `source`: every variable is unresolved
     cwd_dynamic: bool = False  # after a `cd` to an unresolved directory
+    # every directory this shell may have been in: a `cd` may be skipped or undone
+    # (`false && cd x`, `(cd x)`). Only the rules of the pair look at it.
+    visited: tuple[Path, ...] = ()
+    previous: Path | None = None  # where `cd -` goes back to
+    # `cwd` as the shell spells it, links kept: (cwd, spelling). `cd ..` starts from it.
+    logical: tuple[Path, Path] | None = None
 
     def lookup(self, name: str) -> str | None:
         if self.tainted:
@@ -650,6 +724,8 @@ class Frame:
             return self.vars[name]
         if name == "PWD":
             return None if self.cwd_dynamic else str(self.cwd)
+        if name == "OLDPWD" and self.previous is not None:  # tracked only with a pair
+            return None if self.cwd_dynamic or self.visited else str(self.previous)
         return os.environ.get(name) if name in ENV_VARS else None
 
     def child(self, everything: bool) -> Frame:
@@ -661,6 +737,9 @@ class Frame:
             set(self.exported),
             self.tainted,
             self.cwd_dynamic,
+            self.visited,
+            self.previous,
+            self.logical,
         )
 
 
@@ -803,6 +882,7 @@ RUNNERS = frozenset(
 )  # fmt: skip
 # python -m modules that run another script or module named in their arguments.
 PY_RUNNER_MODULES = frozenset({"runpy", "pdb", "trace", "cProfile", "profile", "coverage"})
+MAX_CWDS = 64  # with a pair: directories one line may move through (they multiply)
 SCRIPT_READ_LIMIT = 4 * 1024 * 1024  # a Python file larger than this is not read
 
 
@@ -1523,6 +1603,27 @@ def _mask_executed(text: str, executed: list[str]) -> str:
     return text
 
 
+class _Subshells:
+    """`(cd ../b && git log); make`: what a subshell changes ends with it. Only with marks
+    of a pair; without them its `cd` still counts for the rest of the line, as before. A
+    `)` that closes a `case` pattern looks the same: such a line is not followed either."""
+
+    def __init__(self, analyzer: BashAnalyzer, commands: list[_shell.Command]) -> None:
+        self.analyzer = analyzer
+        cases = any(c.words and c.words[0].raw == "case" for c in commands)
+        self.on = pair() is not None and not cases
+        self.saved: list[tuple[int, Frame]] = []  # each open subshell, the frame outside it
+
+    def enter(self, subshell: tuple[int, ...]) -> None:
+        if not self.on:
+            return
+        while tuple(n for n, _ in self.saved) != subshell[: len(self.saved)]:
+            self.analyzer.frame = self.saved.pop()[1]
+        for number in subshell[len(self.saved) :]:
+            self.saved.append((number, self.analyzer.frame))
+            self.analyzer.frame = self.analyzer.frame.child(everything=True)
+
+
 class BashAnalyzer:
     """Walks the simple commands of one Bash call, tracking `cd` and variables per shell
     frame (I3b), and raises Blocked."""
@@ -1547,6 +1648,8 @@ class BashAnalyzer:
         self._wrapped = False  # the current command runs under a wrapper (env, command, …)
         self._expanded: set[str] = set()  # the current command's words made by expansion
         self._cwd_moved = False  # a `cd` / `pushd` ran on this line (see _sure_path)
+        self._sure_cd = True  # with a pair: every `cd` of the line surely runs
+        self._wrappers: list[str] = []  # the words before the current command (env, X=y)
 
     @property
     def cwd(self) -> Path:
@@ -1562,8 +1665,14 @@ class BashAnalyzer:
         commands, unsure = _shell.split_checked(self.raw if command is None else command)
         if unsure or (command is not None and _shell.RE_UNSURE_BODY.search(command)):
             self._lenient_call(self._unfollowed)
+        subshells = _Subshells(self, commands)
+        sure = self._sure_cd
+        self._sure_cd = sure and _parallel_guard.sure_cd(self.raw if command is None else command)
         for simple in commands:
+            subshells.enter(simple.subshell)
             self._lenient_call(partial(self._simple, simple, depth))
+        subshells.enter(())
+        self._sure_cd = sure
         return self.found
 
     def _lenient_call(self, call: Callable[[], None]) -> None:
@@ -1580,6 +1689,7 @@ class BashAnalyzer:
         """Fail closed like D1: a construct the lexer may misread, on a call that names
         a protected or harness path."""
         what = "shell construct the guard cannot follow"
+        self._pair_unresolved(what, self.raw, target=False)
         if _mentions_harness(_mask_executed(self.raw, _executed_harness(self.raw))):
             raise Blocked(MSG_HARNESS.format(target=what))
         if _mentions_protected(self.raw):
@@ -1612,7 +1722,9 @@ class BashAnalyzer:
                 text.append("" if value is None else value)
             else:  # CMD / PROC: substitutions see every variable of the parent (C)
                 self._nested(part.text, depth, everything=True)
-                dynamic = True
+                known = self._pair_known(part.text)
+                dynamic |= known is None
+                text.append(known or "")
         return (word.raw, True) if dynamic else ("".join(text), False)
 
     def _words(
@@ -1667,8 +1779,10 @@ class BashAnalyzer:
         try:
             for target, _ in targets:
                 self._check(target, destructive=False)
+            words = self._pair_words(words, prefix)
             if words:
                 stripped, unsure = strip_wrappers_checked(words)
+                self._wrappers += words[: len(words) - len(stripped)]
                 self._wrapped = len(stripped) != len(words)  # env/command/…: git env unknown
                 self._wrapped_cwd = any(  # I8: a wrapper moved the command elsewhere
                     w.split("=", 1)[0] in WRAPPER_CHDIR or w.startswith("-C")
@@ -1678,7 +1792,8 @@ class BashAnalyzer:
                 if unsure:
                     _opaque_wrapper(words)
                 if stripped:
-                    chdir = _env_chdir(words[: len(words) - len(stripped)])
+                    before = words[: len(words) - len(stripped)]
+                    chdir = self._pair_chdir(before, _env_chdir(before))
                     self._command_in(chdir, stripped, depth)
         finally:
             if self.frame is not frame:  # prefix assignments end with the command
@@ -1702,16 +1817,262 @@ class BashAnalyzer:
         finally:
             frame.cwd, frame.cwd_dynamic = cwd, cwd_dynamic
 
+    # ── the pair of parallel lines ───────────────────────────────────────────
+
+    def _cwds(self) -> tuple[Path, ...]:
+        return tuple(dict.fromkeys((self.cwd, *self.frame.visited)))
+
+    def _pair_words(self, words: list[str], prefix: dict[str, str | None]) -> list[str]:
+        """The command after shell words (`then rm x`), so that it is judged. Only with
+        marks of a pair: without them the words stay as they are."""
+        self._wrappers = [f"{name}={value}" for name, value in prefix.items() if value]
+        if pair() is None:
+            return words
+        first = next((i for i, w in enumerate(words) if w not in _parallel_guard.KEYWORDS), None)
+        return [] if first is None else _parallel_guard.uv_run(words[first:], UV_RUN_VALUE_FLAGS)
+
+    def _pair_known(self, command: str) -> str | None:
+        """What `$(pwd)` or `$(git rev-parse --show-toplevel)` prints, when it is known."""
+        clone = pair()
+        if clone is None or self.frame.cwd_dynamic:
+            return None
+        words = command.split()
+        if words in (["pwd"], ["pwd", "-P"]):
+            return str(self.cwd)
+        in_top = self.cwd.is_relative_to(clone.top) and clone.other(self.cwd) is None
+        if in_top and words == ["git", "rev-parse", "--show-toplevel"]:
+            return str(clone.top)
+        return None
+
+    def _pair_cd(self, args: list[str]) -> list[str]:
+        """The operand of `cd`, past its options; `-` is where the shell was before: if an
+        earlier call left it there, it may be any worktree."""
+        clone = pair()
+        if clone is None:
+            return args
+        args = [a for a in args if a not in ("-P", "-L", "-e", "-@", "--")]
+        if args != ["-"]:
+            return args
+        if self.frame.previous is None:
+            self.frame.visited = (*self.frame.visited, *clone.trees)
+            return ["."]
+        return [str(self.frame.previous)]
+
+    def _pair_spelled(self, target: str) -> Path | None:
+        """Where `cd <target>` goes: Bash takes `..` off the spelling, links included."""
+        if pair() is None:
+            return None
+        cwd, spelled = self.frame.logical or (self.cwd, self.cwd)
+        base = spelled if cwd == self.cwd else self.cwd
+        return Path(os.path.normpath(base / os.path.expanduser(target)))
+
+    def _pair_chdir(self, wrappers: list[str], moved: str | None) -> str | None:
+        """`uv run --directory DIR` runs the command there, from where `env -C` <moved> it.
+        uv may also create or update the environment and the lock of that project."""
+        clone = pair()
+        if clone is None or not any(os.path.basename(w) == "uv" for w in wrappers):
+            return moved
+        named = {}
+        for word, following in zip(wrappers, [*wrappers[1:], ""], strict=False):
+            option, _, value = word.partition("=")
+            if option in ("--directory", "--project"):
+                named[option] = value or following
+        upgrades = any(_parallel_guard.RE_UV_UPGRADES.fullmatch(w) for w in wrappers)
+        for cwd in (resolve(moved or ".", cwd) for cwd in self._cwds()):
+            places = [cwd, *(resolve(value, cwd) for value in named.values())]
+            if other := next(filter(None, map(clone.other, places)), None):
+                raise Refused(_parallel_guard.MSG_OTHER.format(target="uv run", worktree=other))
+            if upgrades:  # it writes the lock too
+                _check_parked("uv.lock", places[-1] / "uv.lock")
+        directory = named.get("--directory")
+        return moved if directory is None else os.path.join(moved or "", directory)
+
+    def _pair_moved(self, target: str, place: Path) -> None:
+        """A `cd` to <target>, <place> from here, which the shell may skip or undo later."""
+        if pair() is None:
+            return
+        cwds = self._cwds()
+        self.frame.previous = self.cwd
+        known = len(cwds) == 1 or os.path.isabs(os.path.expanduser(target))
+        if self._sure_cd and known and place.is_dir():
+            self.frame.visited = ()
+            return
+        self.frame.visited = (*cwds, place, *(resolve(target, cwd) for cwd in cwds))
+        if len(self._cwds()) > MAX_CWDS:
+            raise Blocked(MSG_SHELL_OPAQUE.format(cmd="a line with so many cd"))
+
+    def _pair_target(self, spelled: str, raw: str, destructive: bool) -> None:
+        for cwd in self._cwds():
+            paths = {resolve(spelled, cwd), _entry(spelled, cwd)}
+            _check_pair_path(raw, paths, destructive)
+        for cwd in self._cwds():
+            _check_parked(raw, resolve(spelled, cwd))
+
+    def _pair_unresolved(
+        self,
+        raw: str,
+        text: str,
+        destructive: bool = False,
+        target: bool = True,
+        lists: bool = True,
+    ) -> None:
+        """A target the guard cannot resolve is judged by what <text> names."""
+        clone = pair()
+        if clone is None:
+            return
+        other = clone.beside(raw, self._cwds(), destructive)
+        if other := other or clone.mentioned(text, self._cwds()):
+            raise Refused(_parallel_guard.MSG_OTHER.format(target=raw, worktree=other))
+        listed = target and lists and _parallel_guard.RE_SUBSTITUTED_LIST.search(raw)
+        if listed and _parallel_guard.lists_ledger(clone, raw):  # `rm $(git ls-files)`
+            raise Refused(_parallel_guard.MSG_RECORD.format(target=raw))
+        if _parallel_ledger.PATH.name in text or _parallel_guard.RE_RECORD_FILE.search(raw):
+            raise Refused(_parallel_guard.MSG_RECORD.format(target=raw))
+        if target and (files := _parked_files()):
+            raise Refused(_parallel_guard.MSG_PARKED.format(target=raw, files=files))
+
+    def _pair_output(self, raw: str, paths: set[Path], lists: bool = True) -> None:
+        """A file an option names: `sort -o F`, `git diff --output=F`."""
+        lost = self.frame.cwd_dynamic and not os.path.isabs(os.path.expanduser(raw))
+        if lost or any(word.endswith(raw) for word in self._dynamic):
+            self._pair_unresolved(raw, self.raw, lists=lists)
+            return
+        _check_pair_path(raw, paths)
+        for path in paths:
+            _check_parked(raw, path)
+
+    def _pair_call(self, words: list[str]) -> _parallel_guard.Call:
+        name, args = os.path.basename(words[0]), words[1:]
+        code = name in SHELLS or INTERPRETERS.match(name) is not None
+        return _parallel_guard.Call(
+            words=words,
+            cwds=self._cwds(),
+            line=self.raw,
+            wrappers=self._wrappers,
+            dynamic=frozenset(self._dynamic),
+            lost=self.frame.cwd_dynamic,
+            appended=self._via_operands,
+            stdin=self._stdin,
+            env=self.frame.vars,
+            checked=name in ANY_ARG_VERBS | DEST_ARG_VERBS | {"dd"},
+            nested=name == "eval" or (name in SHELLS and _shell_body(args) is not None),
+            runs=self._runs_text(name, args),
+            script=_script_operand(name, args) if code else None,
+        )
+
+    def _pair_into(self, name: str, args: list[str], targets: int) -> bool:
+        """`cp F DIR/` where every name it writes in DIR is known: those are judged."""
+        sources = _destination(args, target_flag=name != "rsync")[1]
+        opaque = any(s in self._dynamic or os.path.basename(s) in ("", ".", "..") for s in sources)
+        return name != "rsync" and not opaque and targets == len(sources) + 1
+
+    def _pair_command(self, words: list[str]) -> None:
+        clone = pair()
+        if clone is None or os.path.basename(words[0]) == "git":  # _pair_git, past its alias
+            return
+        call = self._pair_call(words)
+        if why := _parallel_guard.judge(clone, call):
+            raise Refused(why)
+        lists = not _parallel_guard.leaves_json(call)
+        written = (_parallel_guard.outputs, _parallel_guard.rewritten, _parallel_guard.backups)
+        for raw in (raw for files in written for raw in files(call)):
+            self._pair_output(raw, {resolve(raw, cwd) for cwd in self._cwds()}, lists)
+        if _parallel_guard.runs_piped_python(call):
+            self._pair_unresolved(self.raw, self.raw)  # `… | python3`
+        if _parallel_guard.script_writes(call):
+            program = " ".join(call.args)
+            self._pair_unresolved(program, program)
+
+    def _pair_stdin(self, args: list[str], depth: int) -> None:
+        """`bash <<EOF`: its here-doc is judged like the body of `bash -c`; what comes from
+        a pipe, by the line."""
+        if pair() is None or (_shell_script(args) is not None and "-s" not in args):
+            return
+        if not self._stdin and not any(re.match(r"-[a-z]*n|--(?:version|help)", a) for a in args):
+            self._pair_unresolved(self.raw, self.raw)
+        for body in self._stdin:
+            self._nested(body, depth, everything=True)
+
+    def _pair_fed(self, words: list[str]) -> None:
+        """`… | xargs rm`: the files come from the line, which says what they may be."""
+        clone, verb = pair(), os.path.basename(words[0])
+        if clone is None:
+            return
+        writes = verb in ANY_ARG_VERBS | DEST_ARG_VERBS
+        if verb in INPLACE_VERBS:
+            writes = any(re.match(r"-[a-zA-Z]*i|--in-place", a) for a in words[1:])
+        elif verb == "git":
+            writes = bool(GIT_PATH_SUBS.intersection(words[1:]))
+        call = self._pair_call(words)
+        if not writes and not _parallel_guard.rewritten(call):
+            return
+        shown = f"xargs {' '.join(words)}"
+        copies = verb in DEST_ARG_VERBS  # what it reads may be there
+        if not copies and (other := clone.mentioned(self.raw, self._cwds())):
+            raise Refused(_parallel_guard.MSG_OTHER.format(target=shown, worktree=other))
+        files = _parked_files()
+        conflicts = files and _parallel_guard.RE_LISTS_CONFLICTS.fullmatch(self.raw)
+        if conflicts and _parallel_ledger.PATH.as_posix() not in files:
+            return
+        json_too = not _parallel_guard.leaves_json(call)
+        if json_too and _parallel_guard.lists_ledger(clone, self.raw):
+            raise Refused(_parallel_guard.MSG_RECORD.format(target=shown))
+        if files:
+            raise Refused(_parallel_guard.MSG_PARKED.format(target=shown, files=files))
+
+    def _pair_git(self, sub: str, rest: list[str], inline: dict[str, str | None]) -> None:
+        clone = pair()
+        if clone is None:
+            return
+        env, where = self._env_config(), inline.get(GIT_WHERE, "")
+        git = _parallel_guard.GitCall(
+            call=self._pair_call(["git", sub, *rest]),
+            sub=sub,
+            rest=rest,
+            where=None if where is None else where.split("\0") if where else [],
+            config=None if env is None else {**env, **inline},
+        )
+        if why := _parallel_guard.judge_git(clone, git):
+            raise Refused(why)
+        for raw, paths in _parallel_guard.git_outputs(git):
+            self._pair_output(raw, set(paths))
+        if (files := _parked_files()) and _parallel_guard.ends_merge(git):
+            raise Refused(_parallel_guard.MSG_PARKED.format(target=f"git {sub}", files=files))
+
+    def _pair_code(self, name: str, text: str) -> None:
+        """A Python file of the project, judged like code given on the line."""
+        clone = pair()
+        if clone is None:
+            return
+        if _parallel_guard.code_writes_records(clone, text):
+            raise Refused(_parallel_guard.MSG_RECORD.format(target=name))
+        if other := _parallel_guard.code_acts_on(clone, text, self._cwds()):
+            raise Refused(_parallel_guard.MSG_OTHER.format(target=name, worktree=other))
+
     # ── targets ──────────────────────────────────────────────────────────────
 
-    def _check(self, raw: str, destructive: bool, plan: bool = True) -> None:
+    def _check(self, raw: str, destructive: bool, plan: bool = True, reads: bool = False) -> None:
         """Refuse a write (`destructive`: a removal or replacement) to `raw`. Bash
-        expands `{a,b}` / `{1..3}` before the command runs: each word is checked."""
+        expands `{a,b}` / `{1..3}` before the command runs: each word is checked.
+        `reads`: the pair does not judge it (a find that removes nothing; the directory of
+        a copy, whose files are judged one by one)."""
         alternatives = _brace_alternatives(raw)
         if raw in self._dynamic:
             self._dynamic |= set(alternatives)
         for alternative in alternatives:
+            if not reads:
+                self._pair_check(alternative, destructive)
             self._check_one(alternative, destructive, plan)
+
+    def _pair_check(self, raw: str, destructive: bool) -> None:
+        if pair() is None:
+            return
+        relative = not os.path.isabs(os.path.expanduser(raw))
+        if raw in self._dynamic or (self.frame.cwd_dynamic and relative):
+            self._pair_unresolved(raw, self.raw, destructive)
+            return
+        for spelled in self._expand(raw):
+            self._pair_target(spelled, raw, destructive)
 
     def _check_one(self, raw: str, destructive: bool, plan: bool) -> None:
         if RE_GIT_CONFIG_FILE.search(raw):
@@ -1776,6 +2137,7 @@ class BashAnalyzer:
 
     def _command(self, words: list[str], depth: int) -> None:
         name, args = os.path.basename(words[0]), words[1:]
+        self._pair_command(words)
         handler = {
             "cd": self._cd,
             "pushd": self._pushd,
@@ -1916,10 +2278,13 @@ class BashAnalyzer:
             raise Refused(MSG_SEAL)
         if found := _runs_delegator(text, command=False):
             raise Refused(MSG_DELEGATED.format(cmd=f"{raw} … {found}"))
+        self._pair_code(raw, text)
 
     def _scripts(self, name: str, words: list[str], body: int | None, depth: int) -> None:
         """I8: the project shell script this command runs, if any."""
         args = words[1:]
+        if name in SHELLS and body is None:
+            self._pair_stdin(args, depth)
         if name in SHELLS and body is None and (script := _shell_script(args)) is not None:
             self._script_file(script, depth)
         elif name in ("source", ".") and args:
@@ -2007,8 +2372,12 @@ class BashAnalyzer:
             return  # a read
         if write.target is None:
             # the call and the code: a target may arrive as an argument (sys.argv)
+            self._pair_unresolved(f"{name}: {write.op}(…)", f"{self.raw}\n{code}")
             self._unresolved(f"{name}: {write.op}(…)", f"{self.raw}\n{code}")
             return
+        if "chdir" in code and not os.path.isabs(write.target):
+            self._pair_unresolved(write.target, f"{self.raw}\n{code}")
+        self._pair_target(write.target, write.target, write.destructive)
         kind = protected_kind(resolve(write.target, self.cwd), write.destructive)
         if kind:
             raise Blocked(MSG_SHELL_WRITE.format(target=write.target, kind=kind))
@@ -2078,8 +2447,10 @@ class BashAnalyzer:
         --delete* removes there, and --remove-source-files removes its sources."""
         deletes = name == "rsync" and any(a.startswith("--del") for a in args)
         replaces = name != "rsync" and _replaces(name, args)  # the entry goes first
-        for target, tree in self._destinations(name, args):
-            self._check(target, destructive=tree or replaces, plan=deletes or replaces)
+        targets = self._destinations(name, args)
+        for target, tree in targets:
+            into = target == targets[0][0] and self._pair_into(name, args, len(targets))
+            self._check(target, destructive=tree or replaces, plan=deletes or replaces, reads=into)
         for side in _rsync_side_writes(args) if name == "rsync" else []:
             self._check(side, destructive=True, plan=False)
         if name == "rsync" and {"--remove-source-files", "--remove-sent-files"} & set(args):
@@ -2175,13 +2546,19 @@ class BashAnalyzer:
 
     def _cd(self, args: list[str], depth: int) -> None:
         self._cwd_moved = True  # the shell may skip it (`false && cd x`): see _sure_path
+        physical = "-P" in args
+        args = self._pair_cd(args)
         target = args[0] if args else str(Path.home())
         if target in self._dynamic:
             self.frame.cwd_dynamic = True
             return
         if os.path.isabs(os.path.expanduser(target)):
             self.frame.cwd_dynamic = False
-        self.cwd = resolve(target, self.cwd)
+        spelled = None if physical else self._pair_spelled(target)
+        place = resolve(target, self.cwd) if spelled is None else resolve(str(spelled), self.cwd)
+        self._pair_moved(target, place)
+        self.cwd = place
+        self.frame.logical = (self.cwd, spelled) if spelled else None
 
     def _pushd(self, args: list[str], depth: int) -> None:
         """pushd / popd: where the shell ends up depends on the directory stack, which
@@ -2204,7 +2581,7 @@ class BashAnalyzer:
             roots.append(arg)
         removes = _find_removes(args)
         for root in roots or ["."]:
-            self._check(root, destructive=True, plan=removes)
+            self._check(root, destructive=True, plan=removes, reads=not removes)
         i = 0
         while i < len(args):
             if args[i] in ("-exec", "-execdir", "-ok", "-okdir"):
@@ -2221,6 +2598,7 @@ class BashAnalyzer:
             return
         verb, verb_args = os.path.basename(words[0]), words[1:]
         self._delegation(verb, words)
+        self._pair_appended(words)
         # xargs appends its operands, find -exec puts the path at `{}`: both unknown
         operands = [*verb_args, XARGS_OPERAND]
         unknown = frozenset(a for a in operands if "{}" in a) | {XARGS_OPERAND}
@@ -2245,6 +2623,13 @@ class BashAnalyzer:
                 # a path built around the placeholder stands for any name there
                 self._explicit_operands(verb, [a.replace(placeholder, "*") for a in verb_args])
 
+    def _pair_appended(self, words: list[str]) -> None:
+        self._via_operands = True
+        try:
+            self._pair_command(words)
+        finally:
+            self._via_operands = False
+
     def _explicit_operands(self, verb: str, args: list[str]) -> None:
         """The operands written after the verb find -exec / xargs runs are its targets
         too; no removal allowance applies (more operands come from input)."""
@@ -2259,6 +2644,7 @@ class BashAnalyzer:
         words = _checked_strip(args[i:]) or ["echo"]
         verb, verb_args = os.path.basename(words[0]), words[1:]
         body = _shell_body(verb_args) if verb in SHELLS else None
+        self._pair_fed(words)
         if body is None:
             self._run_verb(words, depth, replace or "{}")  # git / gh / a project script (I8)
         if body is not None:  # C: the shell body runs with operands we cannot know
@@ -2313,6 +2699,7 @@ class BashAnalyzer:
             plain = False
         if icase and sub in GIT_PATH_SUBS:  # git matches the paths case-insensitively
             raise Blocked(MSG_SHELL_OPAQUE.format(cmd=f"git {sub} with case-insensitive paths"))
+        self._pair_git(sub, rest, inline)
         self._git_sub(sub, rest, plain, inline.get(GIT_WHERE, ""))
 
     def _icase_env(self) -> bool:
@@ -2527,6 +2914,39 @@ class BashAnalyzer:
                 cwd = resolve(value, cwd)
         return cwd
 
+    def _pair_git_path(self, sub: str, path: str, pattern: bool) -> None:
+        """`git checkout main F` writes F whether it is there or not."""
+        if pattern:
+            self._pair_pattern(sub, path)
+        place = resolve(path, self.cwd)
+        _check_pair_path(path, {place})
+        if _parked_files() and not _parallel_guard.is_commit(ROOT, path):
+            _check_parked(path, place)
+
+    def _pair_pattern(self, sub: str, pattern: str) -> None:
+        clone = pair()
+        if clone is None:
+            return
+        shown = f"git {sub} {pattern}"
+        if _parallel_guard.git_pattern_reaches_ledger(clone, pattern, self.cwd):
+            raise Refused(_parallel_guard.MSG_RECORD.format(target=shown))
+        if files := _parked_files():
+            raise Refused(_parallel_guard.MSG_PARKED.format(target=shown, files=files))
+
+    def _pair_pathspecs(self, sub: str, rest: list[str]) -> list[str]:
+        """The words without the revision they take the files from, which is not a path."""
+        if pair() is None:
+            return rest
+        if sub == "restore":  # `--source HEAD F`
+            words = zip(["", *rest], rest, strict=False)
+            return [a for before, a in words if before not in ("-s", "--source")]
+        if sub == "clean":  # `-e PATTERN`: what it leaves
+            words = zip(["", *rest], rest, strict=False)
+            return [a for before, a in words if before not in ("-e", "--exclude")]
+        if sub == "checkout" and "--" in rest:  # `MERGE_HEAD -- F`
+            return rest[rest.index("--") :]
+        return rest
+
     def _git_paths(self, sub: str, rest: list[str], plain: bool) -> None:
         """git checkout/restore/rm/mv/clean: each path operand is a destructive target.
         Paths git reads from a file, or that xargs / find -exec append, are unknown."""
@@ -2534,9 +2954,10 @@ class BashAnalyzer:
             raise Blocked(MSG_SHELL_OPAQUE.format(cmd=f"git {sub} --pathspec-from-file"))
         if self._via_operands and (self.found.mentions_protected or _mentions_protected(self.raw)):
             raise Blocked(MSG_SHELL_OPAQUE.format(cmd=f"git {sub} with appended paths"))
-        paths = _operands(rest)
+        paths = _operands(self._pair_pathspecs(sub, rest))
         if any(p.startswith(":") for p in paths):  # pathspec magic: `:/`, `:(glob)…`
             raise Blocked(MSG_SHELL_OPAQUE.format(cmd=f"git {sub} with a magic pathspec"))
+        previews = sub == "clean" and _parallel_guard.git_previews(rest)
         if sub == "clean" and not paths:
             paths = ["."]
         declared = set()
@@ -2548,8 +2969,10 @@ class BashAnalyzer:
             if path in declared:
                 continue
             pattern = any(c in path for c in "*?[")
+            if not previews:
+                self._pair_git_path(sub, path, pattern)
             if sub != "checkout" or "--" in rest or pattern or (self.cwd / path).exists():
-                self._check(path, destructive=True)
+                self._check(path, destructive=True, reads=previews)
 
     def _script_file(
         self, raw: str, depth: int, direct: bool = False, sourced: bool = False
@@ -2565,6 +2988,8 @@ class BashAnalyzer:
         first = text.split("\n", 1)[0]
         if direct and first.startswith("#!") and re.search(r"\bpython", first):
             self._python_file(raw)
+            if pair() is not None:
+                self._interpreter("python3", [raw])
             return
         if direct and first.startswith("#!") and not re.search(r"\b(ba|z|k|da)?sh\b", first):
             return  # another interpreter: not a shell script
@@ -2951,7 +3376,11 @@ def _without_index(text: str) -> str:
 
 
 def _declared_files() -> list[str] | None:
-    """The `files:` of the in-progress subtask while its plan is approved, else None."""
+    """The `files:` of the in-progress subtask while its plan is approved, else None. While
+    a merge of the pair is stopped: its files in conflict."""
+    clone, parked = pair(), _parked()
+    if clone and parked and not parked.why:
+        return [rel for f in parked.paths if (rel := project_rel(clone.top / f)) is not None]
     leaf = _current_leaf()
     if not leaf:
         return None
@@ -3068,7 +3497,9 @@ def guard_bash(payload: object) -> None:
     if not command.strip():
         return
     _precheck(command)
-    found = BashAnalyzer(command).run()
+    analyzer = BashAnalyzer(command)
+    analyzer.frame.cwd = _shell_cwd(payload) or analyzer.frame.cwd
+    found = analyzer.run()
     if (found.commits or found.publishes) and RE_ATTRIBUTION.search(command):
         raise Blocked(MSG_ATTRIBUTION)
     notes = list(found.warnings.values())
@@ -3570,10 +4001,25 @@ def _is_task_close(sha: str, parent: str | None, subject: str) -> bool:
     )
 
 
+def _is_ledger_commit(sha: str, parent: str | None, subject: str) -> bool:
+    """Exactly the ledger, with the record of the line that enters a pair (§5)."""
+    if parent is None or not _parallel_guard.RE_LEDGER_SUBJECT.fullmatch(subject):
+        return False
+    prefix = (_git_out("rev-parse", "--show-prefix") or "").rstrip("\n")
+    real, rel = "--no-replace-objects", _parallel_ledger.PATH.as_posix()
+    rows = _git_out(real, "diff-tree", "-r", "-z", "--no-renames", parent, sha) or ""
+    row, _, path = rows.rstrip("\0").partition("\0")
+    if path != f"{prefix}{rel}" or row.split()[1] != "100644":
+        return False
+    before = _git_out(real, "show", f"{parent}:./{rel}") or ""
+    after = _git_out(real, "show", f"{sha}:./{rel}") or ""
+    return _parallel_guard.is_ledger_change(subject, before, after)
+
+
 def stray_commits() -> list[str]:
     """Commits on HEAD past the base that the harness close did not make: no
-    `[<leaf>]` subject that marks that leaf done, nor the exact commit of a task close,
-    or a merge of a non-base branch.
+    `[<leaf>]` subject that marks that leaf done, nor the exact commit of a task close or
+    of the ledger of a pair, or a merge of a non-base branch.
     A merge that only brings the base in is not reported."""
     base = _base_ref()
     if base is None:
@@ -3592,7 +4038,8 @@ def stray_commits() -> list[str]:
             found.append(f"{sha[:10]} {subject!r}")
             continue
         parent = parents[0] if parents else None
-        if not (_is_close(sha, parent, subject) or _is_task_close(sha, parent, subject)):
+        made_by = (_is_close, _is_task_close, _is_ledger_commit)
+        if not any(is_ours(sha, parent, subject) for is_ours in made_by):
             found.append(f"{sha[:10]} {subject!r}")
     return found
 
