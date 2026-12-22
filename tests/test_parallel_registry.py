@@ -1318,8 +1318,8 @@ def test_the_check_looks_at_the_same_ref() -> None:
 def test_nothing_is_connected_to_it_yet() -> None:
     files = [p for p in (TOOLKIT / "lib").iterdir() if p.is_file() and p.suffix != ".pyc"]
     named = {p.name for p in files if "_parallel_" in p.read_text()}
-    names = ("", "_ledger", "_lock", "_pair", "_publish", "_registry", "_task")
+    names = ("", "_guard", "_ledger", "_lock", "_pair", "_publish", "_registry", "_task")
     # Step 7c wired the kickoff claim into the task gate; step 8, the lock of task-close, the
     # PR that waits for it and the gates that a live pair closes.
-    gates = {"_harness.py", "_issue.py", "_oracle.py", "_contract.py", "_pr.py"}
+    gates = {"_harness.py", "_issue.py", "_oracle.py", "_contract.py", "_pr.py", "_guard.py"}
     assert named <= {f"_parallel{name}.py" for name in names} | gates | {"review_with_codex.sh"}
