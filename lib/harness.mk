@@ -123,3 +123,21 @@ project-sync:
 .PHONY: project-init
 project-init:
 	@python3 -B harness/project_init.py $(PROJECT_INIT_FLAGS)
+
+# A pair of parallel lines (docs: WORKFLOW.md "A pair of parallel lines"):
+#   make parallel-update                    merge origin/main into the branch of this line
+#   make parallel-update SHOW=1             show the resolution of its conflicts, and its print
+#   make parallel-update APPROVED=<print>   commit exactly that, if make check is green
+#   make parallel-release [ABANDON=1.5]     release a pair that is over, or give up a line
+# The program reads the variables from the environment (make exports the ones of its
+# command line) and checks them: no value goes through the shell of a recipe, and a
+# SHELL= or a PYTHONPATH= on the command line does not run them.
+.PHONY: parallel-update parallel-release
+parallel-update parallel-release: override SHELL := /bin/sh
+parallel-update parallel-release: override .SHELLFLAGS := -c
+
+parallel-update:
+	@python3 -B -E -s harness/_parallel_update.py make
+
+parallel-release:
+	@python3 -B -E -s harness/_parallel_update.py make-release

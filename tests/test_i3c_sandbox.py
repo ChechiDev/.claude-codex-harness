@@ -174,6 +174,8 @@ def test_no_general_purpose_command_is_excluded() -> None:
         "harness/",
         "make issue",
         "make plan",
+        "make parallel-update",
+        "make parallel-release",
         "python3 harness/_contract.py contract-propose",
         "python3 harness/_oracle.py contract-propose",
         "python3 harness/_oracle.py replan-history ",
@@ -532,6 +534,12 @@ def test_filesystem_isolation_switched_off_warns(tmp_path: Path) -> None:
 # writer fails this test until it is classified.
 
 RUN_BY_CLAUDE: dict[str, tuple[str, ...]] = {
+    "_parallel_update.py": (
+        "make parallel-update",
+        "make parallel-update SHOW=1",
+        f"make parallel-update APPROVED={'0' * 40}",
+        "make parallel-release",
+    ),
     "review_with_codex.sh": ("./harness/review_with_codex.sh plan 1.1.1",),
     "_issue.py": (
         "harness/issue.sh new",
@@ -559,10 +567,11 @@ NOT_IN_CLAUDES_SANDBOX: dict[str, str] = {
     "_legacy.py": "human-run (legacy_inventory.sh create/review/seal are denied)",
     "_migrate.py": "human-run install.sh --migrate",
     "_migrate_replan.py": "run by the plan gate (excluded); its history retry is the human's",
-    # Only `_parallel_pair.py register/join/release` calls it, and no make target or
-    # launcher runs that yet. Step 11 (`make parallel-*`, which Claude may run) must
+    # `make parallel-update` (excluded) only takes `union` from it and writes the file
+    # itself. Its own writer is `_parallel_pair.py register/join`, which no make target or
+    # launcher runs yet. Step 11 (`make parallel-start|join`, which Claude may run) must
     # move it to RUN_BY_CLAUDE with its sandbox.excludedCommands entry in settings.json.
-    "_parallel_ledger.py": "no command Claude runs reaches it until step 11",
+    "_parallel_ledger.py": "no command Claude runs reaches its writer until step 11",
     "_pr.py": "run by review_with_codex.sh pr / close (excluded)",
     # Claude also runs `python3 harness/_resume.py` (WORKFLOW.md): that only reads; the
     # attempt ledger it keeps is written under .git/harness-*, by the excluded gates.
