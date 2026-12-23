@@ -174,6 +174,15 @@ it. Origin keeps the pair (`refs/harness/parallel`): its two lines, with their o
 branch and worktree. Every command below refuses with one line, `[FAIL] parallel: <reason>
 → <what to do>`; without a pair, or without an `origin` remote, it changes nothing.
 
+`make parallel-start T=N.M` (in the worktree of the task in progress) starts the second
+line on this machine: it checks the pair, makes the worktree `<repo>-N.M` next to the
+repository, installs the harness there, registers the pair, creates the branch from
+`origin/main` and opens its session (a herdr tab, or it prints the command to run). With
+`FOR=<login>` of another person it only reserves the place for them. Run again after a
+crash, it goes on; a step that fails removes the worktree and branch it made, unless
+origin may already have their token. A reserved place that nobody takes is given up with
+`make parallel-release ABANDON=N.M`.
+
 `make parallel-update` merges `origin/main` into the branch of the line whose worktree it
 runs in (a merge commit, never a rebase). It is what a line needs when the other one was
 merged: the task-close and the PR of the second line do not pass before it.

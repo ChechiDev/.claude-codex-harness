@@ -174,6 +174,7 @@ def test_no_general_purpose_command_is_excluded() -> None:
         "harness/",
         "make issue",
         "make plan",
+        "make parallel-start",
         "make parallel-update",
         "make parallel-release",
         "python3 harness/_contract.py contract-propose",
@@ -534,6 +535,9 @@ def test_filesystem_isolation_switched_off_warns(tmp_path: Path) -> None:
 # writer fails this test until it is classified.
 
 RUN_BY_CLAUDE: dict[str, tuple[str, ...]] = {
+    # register/join commit the ledger (progress/parallel.json)
+    "_parallel_launch.py": ("make parallel-start T=1.5", "make parallel-start T=1.5 FOR=bea"),
+    "_parallel_ledger.py": ("make parallel-start T=1.5",),
     "_parallel_update.py": (
         "make parallel-update",
         "make parallel-update SHOW=1",
@@ -567,11 +571,6 @@ NOT_IN_CLAUDES_SANDBOX: dict[str, str] = {
     "_legacy.py": "human-run (legacy_inventory.sh create/review/seal are denied)",
     "_migrate.py": "human-run install.sh --migrate",
     "_migrate_replan.py": "run by the plan gate (excluded); its history retry is the human's",
-    # `make parallel-update` (excluded) only takes `union` from it and writes the file
-    # itself. Its own writer is `_parallel_pair.py register/join`, which no make target or
-    # launcher runs yet. Step 11 (`make parallel-start|join`, which Claude may run) must
-    # move it to RUN_BY_CLAUDE with its sandbox.excludedCommands entry in settings.json.
-    "_parallel_ledger.py": "no command Claude runs reaches its writer until step 11",
     "_pr.py": "run by review_with_codex.sh pr / close (excluded)",
     # Claude also runs `python3 harness/_resume.py` (WORKFLOW.md): that only reads; the
     # attempt ledger it keeps is written under .git/harness-*, by the excluded gates.
