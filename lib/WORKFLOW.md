@@ -167,6 +167,48 @@ claude-planner subagents keep the model of their own frontmatter, unless the use
 approves Opus for the implementer after 2 `code` gate rejections (see "Model
 routing").
 
+### A pair of parallel lines
+
+Two tasks or issues may run at the same time as a **pair**, only when the human asks for
+it. Origin keeps the pair (`refs/harness/parallel`): its two lines, with their owner,
+branch and worktree. Every command below refuses with one line, `[FAIL] parallel: <reason>
+→ <what to do>`; without a pair, or without an `origin` remote, it changes nothing.
+
+`make parallel-update` merges `origin/main` into the branch of the line whose worktree it
+runs in (a merge commit, never a rebase). It is what a line needs when the other one was
+merged: the task-close and the PR of the second line do not pass before it.
+
+- **What the harness derives is solved by it:** the index of `docs/plan/PLAN.md` and
+  `feature_list.json` are generated again, `progress/current.md` stays as in this branch,
+  `progress/history.md` and `progress/parallel.json` keep the entries of both. With
+  nothing else in conflict it commits the merge and runs `make check`. If that is red the
+  merge stays: fix it in the line and run `make parallel-update` again, which checks again.
+- **Something sealed in conflict** (a spec or anything in `docs/plan/`, an oracle or its
+  seals, a test selection or lint/type/build input, `docs/stack.md`, `harness.toml`): the
+  merge is undone. Nobody solves it by hand: the leader guides the re-plan of the line
+  that is not merged, by its gate, and then the update runs again.
+- **Any other conflict** stops with the merge half done. The leader explains both versions
+  of each file and asks the human, **one conflict at a time**; Claude writes what the
+  human chose, only in those files. Then:
+  1. `make parallel-update SHOW=1` stages them and prints the whole index against HEAD
+     (the solved files, and everything else the merge brings) and its **print**, which
+     names that tree and its two parents.
+  2. The human reads it. If they approve it, `make parallel-update APPROVED=<print>`
+     checks that the index and the files still are exactly that, the seals, the plan and
+     `make check`, and only then commits that tree. Claude never runs it without that
+     approval, and never commits the merge.
+  3. A red `make check` commits nothing: solve those files again, and back to 1.
+
+  `git merge --abort` (the human) gives the update up at any moment before the commit.
+
+A command that died half way is run again: it goes on from where it was. If `make` itself
+stops because the project `Makefile` is in conflict, the human runs it as
+`make -f harness/harness.mk parallel-update`.
+
+`make parallel-release` deletes the pair from origin once **both** lines are closed in
+`origin/main`; `make parallel-update` does it too when it finds them closed, from any
+clone. `make parallel-release ABANDON=<line>` gives a line up: only the human decides it.
+
 ### Task flow and phases broken down whole
 
 A phase sealed with its specs (broken down whole, before the task flow) keeps

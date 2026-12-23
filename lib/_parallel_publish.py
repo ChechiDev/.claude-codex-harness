@@ -445,7 +445,10 @@ def _require_main_inside(line: str) -> None:
     main = f"refs/remotes/{_issue.BASE}"
     if registry._git("merge-base", "--is-ancestor", main, "HEAD").returncode != 0:
         raise Refused(
-            Refusal(f"HEAD does not have {_issue.BASE}", f"merge it into the branch of {line}")
+            Refusal(
+                f"HEAD does not have {_issue.BASE}",
+                f"make parallel-update in the worktree of {line}",
+            )
         )
 
 

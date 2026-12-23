@@ -53,6 +53,7 @@ import _changelog
 import _config
 import _harness
 import _migrate
+import _parallel
 import _parallel_guard
 import _parallel_ledger
 import _plan_seal
@@ -3674,6 +3675,37 @@ def _closing_leaves() -> list[str]:
     ]
 
 
+def _not_from_the_merge(stray: list[str]) -> list[str]:
+    """Those of <stray> that a stopped merge of the pair does not explain. It explains a path
+    that is as the merge left it, and its files in conflict, whose resolution the human
+    approves. Never a test selection or lint/type/build input (I4, I5), which only its
+    contract changes; and nothing at all without such a merge."""
+    clone = pair() if stray else None
+    left = _parallel_guard.left_by_merge(clone) if clone else None
+    if clone is None or left is None:
+        return stray
+    tree, conflicts = left
+    diff = ("diff", "--name-only", "--no-renames", "--no-ext-diff", "-z")
+    listed = (
+        _git_out(*diff, tree),
+        _git_out(*diff, "--cached", tree),
+        _git_out("ls-files", "-o", "--exclude-standard", "--full-name", "-z", "--", ":/"),
+    )
+    changed = _git_out(*diff, "--relative", "HEAD")  # a link by its own name, not its target
+    links = [name for name in (changed or "").split("\0") if name]
+    try:
+        sealed = _parallel.sealed_among(frozenset([*stray, *links]))
+    except _parallel.ParallelError:
+        return stray
+    if changed is None or None in listed:
+        return stray
+    # By what each one is and by what it leads to, as changed_paths names a link.
+    names = [clone.top / name for part in listed for name in (part or "").split("\0") if name]
+    touched = {project_rel(path) for name in names for path in (name, name.resolve())}
+    solved = {project_rel(clone.top / name) for name in conflicts}
+    return [rel for rel in stray if rel in sealed or (rel in touched and rel not in solved)]
+
+
 def check_scope() -> int:
     changed = changed_paths()
     if changed is None:
@@ -3685,6 +3717,7 @@ def check_scope() -> int:
     try:
         src_dirs()  # validate even when no changed path reaches the src/ test
         stray = [p for p in changed if classify(p) == "src" and p not in allowed]
+        stray = _not_from_the_merge(stray)
     except ConfigError as exc:
         say("FAIL", str(exc))
         return 1
