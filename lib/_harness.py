@@ -12,8 +12,10 @@ breakdown is approved and its dependencies are done.
 
 Task flow (issue #62): a phase sealed without subtask specs is broken down task by
 task. A subtask of it starts only once its task is TASK_APPROVED (task gate); a task
-starts only once the previous task is TASK_CLOSE_APPROVED (task-close gate), and the
-next phase is broken down only once this one is PHASE_CLOSE_APPROVED. A phase sealed
+starts only once every earlier task is TASK_CLOSE_APPROVED (task-close gate), or while
+it is a line of the live parallel pair that skips them (_parallel_lock.py; afterwards the
+committed ledger, _parallel_ledger.py, explains that history to `validate`), and the next
+phase is broken down only once this one is PHASE_CLOSE_APPROVED. A phase sealed
 with its specs (broken down whole) is legacy: no task gate, and only the tasks not in
 its legacy record (progress/task_flow_legacy_NN.json, written once by `make plan`)
 need a task-close. An approved phase with no seal at all keeps the pre-#62 rules.
@@ -72,7 +74,9 @@ from pathlib import Path
 from typing import Any
 
 import _config
+import _parallel_ledger
 import _parallel_lock
+from _parallel_lock import Refusal
 from _status import say
 
 FEATURES_FILE = Path("feature_list.json")
@@ -374,30 +378,105 @@ def _task_leaves(tid: str) -> list[Item]:
     return [leaf for leaf in leaves() if parse_id(str(leaf["id"])) == ("task", tid)]
 
 
-def _task_order_problems() -> list[str]:
+def _open_before(tid: str, pid: str) -> list[str]:
+    """The earlier tasks of the phase that are not closed, in order."""
+    ordered = [str(t["id"]) for t in phase_tasks(pid)]
+    return [t for t in ordered[: ordered.index(tid)] if not task_closed(t, pid)]
+
+
+def _gap_problem(tid: str, pid: str, waiting: list[str]) -> str:
+    """An earlier task is closed and one before it is not, as a pair leaves them. "" when
+    the open ones go right up to <tid>, as in any queue."""
+    ordered = [str(t["id"]) for t in phase_tasks(pid)]
+    index = ordered.index(tid)
+    if ordered[index - len(waiting) : index] == waiting:
+        return ""
+    first = waiting[0]
+    return str(
+        Refusal(
+            f"task {tid} goes after task {first}, which is not TASK_CLOSE_APPROVED "
+            f"({task_close(first)})",
+            f"do task {first} first: the tasks that a pair skipped are done in order",
+        )
+    )
+
+
+def _queue_problems(pid: str) -> list[str]:
+    """The task flow: a task has specs once every earlier one is closed, or because a pair
+    skipped the open ones (the ledger)."""
     problems = []
-    for phase in phases():
-        pid = str(phase["id"])
-        ordered = phase_tasks(pid)
-        flow = phase_flow(pid)
-        for prev, task in zip(ordered, ordered[1:], strict=False):
-            tid, before = str(task["id"]), str(prev["id"])
-            subs = _task_leaves(tid)
-            started = any(leaf["status"] in STARTED for leaf in subs)
-            if flow == TASK_FLOW and subs and not started and not task_closed(before, pid):
-                problems.append(
-                    f"task {tid} has subtask specs before its kickoff: task {before} is not "
-                    f"TASK_CLOSE_APPROVED ({task_close(before)})"
-                )
-            elif started and not task_closed(before, pid):
-                problems.append(
-                    f"task {tid} started but task {before} is not TASK_CLOSE_APPROVED "
-                    f"({task_close(before)})"
-                )
+    for task in phase_tasks(pid):
+        tid, subs = str(task["id"]), _task_leaves(str(task["id"]))
+        waiting = _open_before(tid, pid) if subs else []
+        if not waiting or _parallel_ledger.explains(tid, waiting):
+            continue
+        before = waiting[-1]
+        started = any(leaf["status"] in STARTED for leaf in subs)
+        what = "started but" if started else "has subtask specs before its kickoff:"
+        problems.append(
+            _gap_problem(tid, pid, waiting)
+            or f"task {tid} {what} task {before} is not TASK_CLOSE_APPROVED ({task_close(before)})"
+        )
     return problems
 
 
+def _whole_phase_order_problems(pid: str) -> list[str]:
+    """A phase broken down whole: its specs have no kickoff, and no pair enters it."""
+    ordered = [str(t["id"]) for t in phase_tasks(pid)]
+    return [
+        f"task {tid} started but task {before} is not TASK_CLOSE_APPROVED ({task_close(before)})"
+        for before, tid in zip(ordered, ordered[1:], strict=False)
+        if any(leaf["status"] in STARTED for leaf in _task_leaves(tid))
+        and not task_closed(before, pid)
+    ]
+
+
+def _task_order_problems() -> list[str]:
+    problems = []
+    for pid in (str(phase["id"]) for phase in phases()):
+        rule = _queue_problems if phase_flow(pid) == TASK_FLOW else _whole_phase_order_problems
+        try:
+            problems += rule(pid)
+        except _parallel_ledger.LedgerError as exc:
+            problems.append(str(exc))
+    return problems
+
+
+def _kickoff_order_problems(tid: str, pid: str, attempt: str) -> list[str]:
+    """<attempt>: origin has just said that <tid> is a live line of a pair, and this is its
+    worktree. The record of that attempt has to be here too: it says what the pair skips,
+    and without it `validate` would reject the specs."""
+    waiting = _open_before(tid, pid)
+    if not waiting:
+        return []
+    try:
+        recorded = _parallel_ledger.explains(tid, waiting, attempt)
+    except _parallel_ledger.LedgerError as exc:
+        return [str(exc)]
+    if attempt and recorded:
+        return []
+    first, before = waiting[0], waiting[-1]
+    if attempt:
+        reason = f"{_parallel_ledger.PATH} has no record of a pair where {tid} skips it"
+        action = f"do {first} first; if the record was lost: {_parallel_lock.PAIR} join {tid}"
+    elif recorded:
+        reason = f"the pair where {tid} skipped it is not in origin any more"
+        action = f"do task {first} first, or register the pair again"
+    else:
+        return [
+            _gap_problem(tid, pid, waiting)
+            or f"task {before} is not TASK_CLOSE_APPROVED ({task_close(before)})"
+        ]
+    return [str(Refusal(f"task {first} is not TASK_CLOSE_APPROVED, and {reason}", action))]
+
+
 def task_ready_problems(tid: str) -> list[str]:
+    """The plan first, then origin: what it says of a live pair decides the order."""
+    seen = _parallel_lock.kickoff(tid)
+    return _task_plan_problems(tid, seen) + list(seen.problems)
+
+
+def _task_plan_problems(tid: str, seen: _parallel_lock.Kickoff) -> list[str]:
     task = _task(tid)
     if task is None:
         return [f"task {tid} does not exist in docs/plan/"]
@@ -412,11 +491,8 @@ def task_ready_problems(tid: str) -> list[str]:
     problems = []
     if not _task_leaves(tid):
         problems.append(f"task {tid} has no subtask specs yet: write them at its kickoff")
-    ordered = [str(t["id"]) for t in phase_tasks(pid)]
-    index = ordered.index(tid)
-    if index > 0 and not task_closed(ordered[index - 1], pid):
-        before = ordered[index - 1]
-        problems.append(f"task {before} is not TASK_CLOSE_APPROVED ({task_close(before)})")
+    if not seen.problems:  # otherwise it cannot go now, whatever its turn is
+        problems += _kickoff_order_problems(tid, pid, seen.attempt)
     return problems + _declaration_problems(_task_leaves(tid)) + _lint(_task_leaves(tid))
 
 
@@ -942,9 +1018,7 @@ def main(argv: list[str]) -> int:
         "subtask-ready": lambda: _report(subtask_ready_problems(arg)),
         "issue-ready": lambda: _report(issue_ready_problems(arg) + _issue_lock_problems(arg)),
         "close-ready": lambda: _report(close_ready_problems(arg)),
-        "task-ready": lambda: _report(
-            task_ready_problems(arg) + _parallel_lock.kickoff_problems(arg)
-        ),
+        "task-ready": lambda: _report(task_ready_problems(arg)),
         "task-close-ready": lambda: _report(
             task_close_ready_problems(arg) + _parallel_lock.task_close_problems(arg)
         ),

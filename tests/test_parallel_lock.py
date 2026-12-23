@@ -145,7 +145,7 @@ def test_the_lower_task_closes_first_without_waiting(finished: World) -> None:
 def test_the_higher_task_closes_after_the_merge_and_the_update(finished: World) -> None:
     merge_close(finished, "1.3")
     result = harness(finished, "bea", "task-close-ready", "1.5")
-    refused(result, "does not have origin/main", "git merge origin/main")
+    refused(result, "does not have origin/main", "make parallel-update")
     update_from_main(finished, "bea")
     silent(harness(finished, "bea", "task-close-ready", "1.5"))
     still_paired(finished)
@@ -965,7 +965,7 @@ printf '| Point | Test | Status |\\n|---|---|---|\\n| goal | t | met |\\n' >> "$
 
 
 def gate(
-    world: World, who: str, *args: str, token: str = "TASK_CLOSE_APPROVED"
+    world: World, who: str, *args: str, token: str = "TASK_CLOSE_APPROVED", kind: str = "task_close"
 ) -> subprocess.CompletedProcess[str]:
     root = world.clone(who)
     (root / ".git/info/exclude").write_text("/harness\n/.claude\n/progress/\n/Makefile\n")
@@ -980,7 +980,7 @@ def gate(
     env = {k: v for k, v in os.environ.items() if not k.startswith("HARNESS_")}
     env |= {"CLAUDE_PROJECT_DIR": str(root), "CODEX_TOKEN": token, "PYTHONDONTWRITEBYTECODE": "1"}
     env |= {"CODEX_RUNS": str(world.tmp / "runs"), "FAKE_GH_ME": who}
-    env["CODEX_VERDICT"] = f"progress/task_close_{args[-1]}.md"
+    env["CODEX_VERDICT"] = f"progress/{kind}_{args[-1]}.md"
     return subprocess.run(
         ["bash", str(root / "harness/review_with_codex.sh"), *args],
         cwd=root,

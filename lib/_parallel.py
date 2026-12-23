@@ -770,7 +770,8 @@ def complete_in_main() -> frozenset[str]:
 def plan_facts(running: str, new: str, sealed: frozenset[str]) -> PlanFacts:
     """<sealed> is `sealed_among` both footprints."""
     try:
-        skipped = frozenset(_skipped(Pair(running, new)))
+        pid = str((_harness._task(running) or _harness._task(new) or {}).get("phase"))
+        skipped = frozenset(t for t in _skipped(Pair(running, new)) if not _closed(t, pid))
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise ParallelError(f"cannot read the skipped tasks: {exc!r}") from exc
     return PlanFacts(complete_in_main(), skipped, sealed)
@@ -842,14 +843,16 @@ def problems_of(pair: Pair) -> list[Refusal]:
 
 
 def _skipped(pair: Pair) -> list[str]:
-    """Pending tasks of the phase before the higher member, outside the pair."""
+    """Tasks of the phase before the higher member, outside the pair, that this branch does
+    not show as closed: what `validate` will ask the ledger about, offline. One that is
+    closed only in origin/main is here too, until this branch has that merge."""
     tasks = [_harness._task(line) for line in pair.lines]
     if tasks[0] is None or tasks[1] is None:
         return []
     pid = str(tasks[0]["phase"])
     ordered = [str(t["id"]) for t in _harness.phase_tasks(pid)]
     last = max(ordered.index(line) for line in pair.lines)
-    return [t for t in ordered[:last] if t not in pair.lines and not _closed(t, pid)]
+    return [t for t in ordered[:last] if t not in pair.lines and not _harness.task_closed(t, pid)]
 
 
 def check(pair: Pair) -> int:
