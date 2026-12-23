@@ -421,7 +421,7 @@ def release() -> int:
         waiting = [
             Refusal(
                 f"{line.id} ({line.owner}) is not closed in origin/main",
-                f"merge it, or give it up: release --abandon {line.id}",
+                f"merge it, or give it up: make parallel-release ABANDON={line.id}",
             )
             for line in _open_lines(current)
         ]

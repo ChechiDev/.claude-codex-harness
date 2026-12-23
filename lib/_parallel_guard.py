@@ -20,6 +20,10 @@ written by `parallel-update` (step 10) and by nobody else:
   {"v": 1, "head": "<oid>", "merge_head": "<oid>",
    "paths": {"<path from the top of the worktree>": {"base"|"ours"|"theirs": "<oid>"}}}
 `paths` is what `unmerged()` gives right after the merge stopped.
+
+Next to it, `harness-parallel-merging` says which merge `parallel-update` is making, and
+the tree it left with everything it solved alone (`tree`, "" until then), without the files
+in conflict: {"v": 1, "head": "<oid>", "merge_head": "<oid>", "tree": "<oid>"}.
 """
 
 from __future__ import annotations
@@ -37,7 +41,10 @@ import _parallel_ledger as ledger
 import _parallel_registry as registry
 
 MERGE_STATE = "harness-parallel-merge"
+MERGE_LEFT = "harness-parallel-merging"
 MERGE_VERSION = 1
+MAIN = "refs/remotes/origin/main"
+RE_OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 HARNESS_REFS = "refs/harness/"
 CLAIM_TAGS = "refs/tags/claim/"
 
@@ -273,6 +280,46 @@ def _parse_state(text: str) -> tuple[str, str, dict[str, dict[str, str]]]:
     if not all(isinstance(oids, dict) for oids in paths.values()):
         raise ValueError("bad paths")
     return str(data["head"]), str(data["merge_head"]), paths
+
+
+@dataclass(frozen=True)
+class Left:
+    """The merge that `parallel-update` is making, and what it left solved."""
+
+    head: str
+    merge_head: str
+    tree: str = ""  # without the files in conflict; "" until everything else is solved
+
+
+def parse_left(text: str) -> Left:
+    data = json.loads(text)
+    if not isinstance(data, dict) or set(data) != {"v", "head", "merge_head", "tree"}:
+        raise ValueError("it is not a merge of the pair")
+    if data["v"] != MERGE_VERSION:
+        raise ValueError(f"version {data['v']!r}")
+    oids = [str(data[name]) for name in ("head", "merge_head", "tree")]
+    if not all(RE_OID.fullmatch(oid) for oid in oids[:2] + [o for o in oids[2:] if o]):
+        raise ValueError("bad object ids")
+    return Left(*oids)
+
+
+def left_by_merge(clone: Clone) -> tuple[str, frozenset[str]] | None:
+    """(the tree that the stopped merge of the pair left, its files in conflict), None
+    unless both files are about the merge of origin/main that is stopped here now."""
+    parked = clone.parked()
+    if parked is None or parked.why:
+        return None
+    try:
+        left = parse_left((clone.git_dir / MERGE_LEFT).read_text("utf-8"))
+    except (OSError, ValueError, TypeError, RecursionError):
+        return None
+    now = (_asked(clone.top, "rev-parse", name).strip() for name in ("HEAD", "MERGE_HEAD"))
+    if not left.tree or (left.head, left.merge_head) != tuple(now):
+        return None
+    if _git(clone.top, "cat-file", "-e", f"{left.tree}^{{tree}}").returncode != 0:
+        return None
+    in_main = _git(clone.top, "merge-base", "--is-ancestor", left.merge_head, MAIN)
+    return (left.tree, parked.paths) if in_main.returncode == 0 else None
 
 
 # ── a command ────────────────────────────────────────────────────────────────

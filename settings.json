@@ -120,6 +120,8 @@
       "make issue-start *",
       "make issue-new",
       "make plan",
+      "make parallel-update *",
+      "make parallel-release",
       "python3 harness/_contract.py contract-propose",
       "python3 harness/_contract.py contract-propose *",
       "python3 harness/_oracle.py contract-propose",
