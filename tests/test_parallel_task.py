@@ -128,8 +128,10 @@ def test_a_stale_claim_file_of_this_clone_is_not_the_claim_of_another_one(world:
 
 
 def test_the_pair_and_the_claim_of_a_line_of_it_are_one_line(registered: World) -> None:
-    git(registered.clone("bea"), "switch", "-q", "--detach", "origin/main")
-    ok(registered, "1.5")  # the line the pair reserved for bea
+    fails(registered, "1.5")  # reserved for bea, who has not joined yet (step 9)
+    holds(registered, pair=True)
+    registered.ok("bea", "join", "1.5")
+    ok(registered, "1.5")
     holds(registered, "refs/tags/claim/task-1.5", pair=True)
 
 

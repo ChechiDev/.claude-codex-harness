@@ -4,7 +4,8 @@
 Usage: python3 _parallel_task.py claim <N.M>
        python3 _parallel_task.py release <N.M>
   claim    at the kickoff of a task: write the tag `claim/task-N.M` in origin and list the
-           live lines again; if there are more than two, take the claim back and refuse
+           live lines again; if there are more than two, or a pair has that task for another
+           worktree, take the claim back and refuse
   release  delete the claim of this clone: when the task closes or is abandoned, also when
            the task is no longer live (its branch gone, its close already in origin/main)
 
@@ -34,6 +35,7 @@ from pathlib import Path
 import _config
 import _issue
 import _parallel
+import _parallel_lock
 import _parallel_registry as registry
 from _parallel import Refusal, Refused
 from _status import say
@@ -187,10 +189,32 @@ def _withdraw(tid: str, token: str) -> None:
     _forget(tid)
 
 
-def _too_many(tid: str) -> list[Refusal]:
-    lines = _parallel.live_lines(
-        _parallel.read_origin(), _parallel.Branches(_config.load(Path.cwd()))
+def foreign_claim(line: str, origin: _parallel.Origin) -> list[Refusal]:
+    """Another clone has kicked off this task: whoever pairs it would share it with them."""
+    oid = origin.refs.get(_tag(line)) if RE_TASK.fullmatch(line) else None
+    if not oid:
+        return []
+    token = _parallel._claim_token(oid)  # only the clone that made it has it
+    if token and token == _read_token(_file(line)):
+        return []
+    return [_claimed_elsewhere(line)]
+
+
+def _claimed_elsewhere(tid: str) -> Refusal:
+    return Refusal(
+        f"task {tid} is already claimed in origin by another clone",
+        "work on another task, or ask whoever has it to release it",
     )
+
+
+def _in_the_way(tid: str) -> list[Refusal]:
+    """More than two lines, or a pair that has <tid> for another worktree: by identity they
+    would count as one line, with two people on it."""
+    origin = _parallel.read_origin()
+    entry = origin.pair.line(tid) if origin.pair else None
+    if entry and (problems := _parallel_lock.member_problems(entry)):
+        return problems
+    lines = _parallel.live_lines(origin, _parallel.Branches(_config.load(Path.cwd())))
     if len(lines) <= 2:
         return []
     return [
@@ -204,9 +228,9 @@ def _too_many(tid: str) -> list[Refusal]:
 
 
 def _look(tid: str, token: str) -> list[Refusal]:
-    """The lines over the limit; our claim is taken back if they cannot be listed."""
+    """What our claim cannot live with; it is taken back if that cannot be read."""
     try:
-        return _too_many(tid)
+        return _in_the_way(tid)
     except Exception:
         if not _confirmed(tid):
             _withdraw(tid, token)
@@ -239,12 +263,7 @@ def _claim(tid: str) -> int:
         _publish(tid, token)
     elif remote != token:
         _forget(tid)
-        raise Refused(
-            Refusal(
-                f"task {tid} is already claimed in origin by another clone",
-                "work on another task, or ask whoever has it to release it",
-            )
-        )
+        raise Refused(_claimed_elsewhere(tid))
     problems = _look(tid, token)
     if problems:
         if not _confirmed(tid):  # a claim that held its place is not ours to take back here

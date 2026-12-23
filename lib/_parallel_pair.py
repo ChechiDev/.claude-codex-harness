@@ -179,6 +179,7 @@ def _in_the_way(found: Registry, line: str, over: str) -> list[Refusal]:
     origin, branches, other = _parallel.read_origin(), _branches(), _other(found, line)
     problems = _parallel.check_slots(_as_pair(found), origin, branches)
     problems += _issue_problems(line, origin, running=not over)
+    problems += _parallel_task.foreign_claim(line, origin)
     problems += _services_problems(other, _shared_host())
     live = _parallel.live_lines(origin, branches)
     if "open PR" in live.get(line, []):

@@ -9,7 +9,8 @@ Usage: python3 _parallel_lock.py gate <gate>
   close_lock_problems(line, pair)  the lock of task-close: the lower task closes first.
                                    Only reads; the caller has just fetched origin/main
   task_close_problems(tid)         the same for the gate: it reads origin itself
-  kickoff_problems(tid)            C8: a task out of the pair is a third line
+  kickoff(tid)                     whether a task is kicked off as a line of the pair, and
+                                   why not: C8, or not its branch or its token
   gate_problems(gate)              C8: the gates of the whole plan
   start_problems(...)              C8 and D5: an issue out of the pair starts only if it is
   issue_problems(...)              `now`, from a task of the pair, and shares no file
@@ -40,7 +41,8 @@ from _status import say
 
 MAIN = "refs/remotes/origin/main"
 RE_FIRST_VERDICT = re.compile(rb"^\*\*Verdict:\*\*[ \t]*([A-Z_]+)[ \t]*$", re.MULTILINE)
-RELEASE = "python3 harness/_parallel_pair.py release"
+PAIR = "python3 harness/_parallel_pair.py"
+RELEASE = f"{PAIR} release"
 
 
 @dataclass(frozen=True)
@@ -166,14 +168,14 @@ def close_lock_problems(line: str, found: Registry, main: str = MAIN) -> list[Re
             Refusal(
                 f"task {lower.id} ({lower.owner}) is not TASK_CLOSE_APPROVED in origin/main "
                 f"with a valid receipt, and it closes before {line}",
-                "wait for the merge of its PR, then git fetch origin && git merge origin/main",
+                "wait for the merge of its PR, then make parallel-update",
             )
         ]
     if not _head_has(main):
         return [
             Refusal(
                 f"this branch does not have origin/main, where {lower.id} is closed",
-                "git fetch origin && git merge origin/main (a cherry-pick is not enough)",
+                "make parallel-update (a cherry-pick is not enough)",
             )
         ]
     return []
@@ -215,12 +217,67 @@ def _third_line(line: str, found: Registry) -> Refusal:
     )
 
 
-def kickoff_problems(tid: str) -> list[str]:
+@dataclass(frozen=True)
+class Kickoff:
+    """What origin says of the kickoff of a task."""
+
+    attempt: str  # its token: a live line, asked from its branch and its worktree; or ""
+    problems: tuple[str, ...]
+
+
+def _current_branch() -> str:
+    res = registry._git("branch", "--show-current")
+    if res.returncode != 0:
+        raise RegistryError(f"cannot read the current branch: {res.stderr}", "fix it and retry")
+    return res.stdout.strip()
+
+
+def member_problems(entry: Line) -> list[Refusal]:
+    """Why this worktree is not the one that works on <entry> of the live pair."""
+    tid, owner = entry.id, entry.owner
+    join = f"{PAIR} join {tid}"
+    if entry.state == "abandoned":
+        return [Refusal(f"{tid} was abandoned", f"take it again, on a new branch: {join}")]
+    if entry.state == "reserved":
+        action = f"{owner} takes it first, from its worktree: {join}"
+        return [Refusal(f"{tid} is reserved for {owner}", action)]
+    if not registry.is_mine(entry):
+        return [
+            Refusal(
+                f"{tid} is the line of {owner}, and this worktree does not have its token",
+                f"run it in the worktree of {tid} ({entry.branch})",
+            )
+        ]
+    if entry.state != "active":
+        action = f"run the same register again, or {join}"
+        return [Refusal(f"{tid} has not finished taking its place ({entry.state})", action)]
+    current = _current_branch()
+    if current != entry.branch:
+        return [
+            Refusal(
+                f"{tid} is registered on branch {entry.branch}, not {current or 'a detached HEAD'}",
+                f"git switch {entry.branch}",
+            )
+        ]
+    return []
+
+
+def kickoff(tid: str) -> Kickoff:
+    """Origin decides, never the ledger. With no pair, <tid> is one more of the queue."""
+    entries: list[Line] = []
+
     def look() -> list[Refusal]:
         found = live_pair()
-        return [] if found is None or found.line(tid) else [_third_line(tid, found)]
+        if found is None:
+            return []
+        entry = found.line(tid)
+        if entry is None:
+            return [_third_line(tid, found)]
+        entries.append(entry)
+        return member_problems(entry)
 
-    return _texts(look)
+    problems = tuple(_texts(look))
+    return Kickoff(entries[0].token if entries and not problems else "", problems)
 
 
 def gate_problems(gate: str) -> list[str]:

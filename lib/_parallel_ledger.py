@@ -10,6 +10,7 @@ why a task has specs before the tasks it skipped were closed.
   parse(text), render(records)   the file
   union(*texts)                  the merge of several versions of it
   commit(record)                 write the record of this line and commit only that
+  explains(tid, waiting, …)      whether a pair of <tid> skipped the open tasks <waiting>
 
 It imports neither `_harness` nor `_parallel`, so that the plan rules can import it.
 """
@@ -87,6 +88,20 @@ def render(records: Iterable[Record]) -> str:
 
 def union(*texts: str) -> str:
     return render(record for text in texts for record in parse(text))
+
+
+# ── the history of the order ─────────────────────────────────────────────────
+
+
+def explains(tid: str, waiting: Iterable[str], attempt: str = "") -> bool:
+    """One record of <tid> itself (of that <attempt>, if given) has every task of <waiting>
+    as its other line or as skipped. It never admits a kickoff: that is for the live pair
+    in origin."""
+    before = set(waiting)
+    return any(
+        r.line == tid and attempt in ("", r.attempt) and before <= {r.other, *r.skipped}
+        for r in _here()
+    )
 
 
 # ── this branch ──────────────────────────────────────────────────────────────
