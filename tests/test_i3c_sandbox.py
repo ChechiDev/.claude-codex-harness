@@ -175,6 +175,7 @@ def test_no_general_purpose_command_is_excluded() -> None:
         "make issue",
         "make plan",
         "make parallel-start",
+        "make parallel-join",
         "make parallel-update",
         "make parallel-release",
         "python3 harness/_contract.py contract-propose",
@@ -536,8 +537,12 @@ def test_filesystem_isolation_switched_off_warns(tmp_path: Path) -> None:
 
 RUN_BY_CLAUDE: dict[str, tuple[str, ...]] = {
     # register/join commit the ledger (progress/parallel.json)
-    "_parallel_launch.py": ("make parallel-start T=1.5", "make parallel-start T=1.5 FOR=bea"),
-    "_parallel_ledger.py": ("make parallel-start T=1.5",),
+    "_parallel_launch.py": (
+        "make parallel-start T=1.5",
+        "make parallel-start T=1.5 FOR=bea",
+        "make parallel-join T=1.5",
+    ),
+    "_parallel_ledger.py": ("make parallel-start T=1.5", "make parallel-join T=1.5"),
     "_parallel_update.py": (
         "make parallel-update",
         "make parallel-update SHOW=1",

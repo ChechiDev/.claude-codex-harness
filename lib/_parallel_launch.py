@@ -1,28 +1,35 @@
 #!/usr/bin/env python3
-"""Start the second line of a pair on this machine (docs: parallel design, step 11a).
+"""Start or join the second line of a pair (docs: parallel design, steps 11a and 11b).
 
 Usage: make parallel-start T=N.M [FOR=<login>]
+       make parallel-join T=N.M
        python3 _parallel_launch.py start <N.M> [--for <login>]
+       python3 _parallel_launch.py join <N.M>
 
 From the worktree of the line in progress: check the pair, make the worktree of the new
 line next to the repository, install the harness in it, register the pair, create its
 branch from origin/main, take its place and open its session (a herdr tab, or the command
 to run by hand). With FOR= someone else, the pair is only registered: they join it.
 
+join does the same for a line that is already registered: on another machine, or on this
+one to do an abandoned line again.
+
 The rules are those of `_parallel_pair` (register, join). A command that died half way is
 run again: it goes on from what there is. A step that fails takes back the worktree and
-the branch it made, but only once origin is seen not to have their token.
+the branch it made, but only once origin is seen not to have their token. Only one run at
+a time prepares, takes back or opens the session of a line.
 """
 
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import json
 import os
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import _config
@@ -40,7 +47,7 @@ VARIABLES = ("T", "FOR")
 MAKE_ENV = ("MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES", "MAKELEVEL", *VARIABLES)
 OPENED = "harness-parallel-tab"  # in the git dir of the new worktree: do not open two
 HERDR_TIMEOUT = 30
-USAGE = "usage: make parallel-start T=N.M [FOR=<login>]"
+USAGE = "usage: make parallel-start T=N.M [FOR=<login>] | make parallel-join T=N.M"
 
 
 def _git(*args: str, where: Path | None = None) -> str:
@@ -48,7 +55,7 @@ def _git(*args: str, where: Path | None = None) -> str:
     if res.returncode != 0:
         raise registry.RegistryError(
             f"git {' '.join(args[:2])} failed: {' '.join(res.stderr.split())}",
-            "fix it and run make parallel-start again",
+            "fix it and run the same command again",
         )
     return res.stdout.rstrip("\n")
 
@@ -88,6 +95,23 @@ def _require_startable(wanted: Pair) -> None:
         problems = _parallel.migrates_problems(data)
     if problems:
         raise Refused(*problems)
+
+
+# ── one run at a time ────────────────────────────────────────────────────────
+
+
+@contextlib.contextmanager
+def _locked(line: str) -> Iterator[None]:
+    """One run at a time for the worktree of <line>: what one takes back or opens, no other
+    is preparing. The system drops the lock when its process ends, however it ends."""
+    common = Path(_git("rev-parse", "--git-common-dir")).resolve()
+    with (common / f"harness-parallel-{line}.lock").open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            say("WARN", f"parallel: waiting for another run on {line} to end")
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 
 # ── the worktree of the new line ─────────────────────────────────────────────
@@ -163,7 +187,7 @@ def _install(path: Path, project: Path) -> None:
         print(res.stdout + res.stderr, file=sys.stderr)
         raise _refuse(
             f"install.sh failed in {project} (its output is above)",
-            "fix it and run make parallel-start again",
+            "fix it and run the same command again",
         )
     for name, there in (
         ("harness/", (project / "harness").is_dir()),
@@ -179,28 +203,32 @@ def _install(path: Path, project: Path) -> None:
         files = ", ".join(row[3:] for row in changed.splitlines())
         raise _refuse(
             f"install.sh changed files of the new worktree ({files})",
-            "bring them up to date on main by a PR, then run make parallel-start again",
+            "bring them up to date on main by a PR, then run the same command again",
         )
 
 
-def _switch(branch: str) -> None:
-    """To the branch of the new line, at origin/main while it has no commit of its own."""
+def _switch(branch: str, resumes: bool) -> None:
+    """To the branch of the new line, at origin/main while it has no commit of its own:
+    only the clone that <resumes> an attempt it already has goes on with commits."""
     base = f"refs/remotes/{_issue.BASE}"
     current = _git("branch", "--show-current") == branch
     if not current and not _git("branch", "--list", branch):
         _git("switch", "--quiet", "--no-track", "-c", branch, base)
         return
-    behind = registry._git("merge-base", "--is-ancestor", branch, base).returncode == 0
+    behind = (
+        registry._git("merge-base", "--is-ancestor", f"refs/heads/{branch}", base).returncode == 0
+    )
+    if not behind and not (current and resumes):
+        raise _refuse(f"branch {branch} already has commits of its own", "delete or rename it")
     if not current:
-        if not behind:
-            raise _refuse(f"branch {branch} already has commits of its own", "delete or rename it")
         _git("switch", "--quiet", branch)
     if behind:
         _git("merge", "--quiet", "--ff-only", base)
 
 
 def _has_token(project: Path, entry: registry.Line | None) -> bool:
-    if entry is None or not project.is_dir():
+    """Whether that worktree has the attempt that holds the place now."""
+    if entry is None or entry.state not in pair.TAKEN or not project.is_dir():
         return False
     with contextlib.chdir(project):
         return registry.is_mine(entry)
@@ -217,7 +245,12 @@ def _may_have_our_token(line: str, project: Path) -> bool:
         return True
 
 
-def _take_back(line: str, path: Path, project: Path) -> None:
+def _branch_names() -> set[str]:
+    return set(_git("for-each-ref", "refs/heads", "--format=%(refname:strip=2)").splitlines())
+
+
+def _take_back(line: str, path: Path, project: Path, before: set[str]) -> None:
+    """The worktree this run made, and its branch unless it was there <before>."""
     if _may_have_our_token(line, project):
         say("WARN", f"parallel: {path} is kept: origin may have its token; run it again")
         return
@@ -226,29 +259,36 @@ def _take_back(line: str, path: Path, project: Path) -> None:
     if removed.returncode != 0:
         say("WARN", f"parallel: {path} could not be removed: {' '.join(removed.stderr.split())}")
         return
-    if branch and registry._git("branch", "--quiet", "-D", branch).returncode != 0:
+    made = branch and branch not in before
+    if made and registry._git("branch", "--quiet", "-D", branch).returncode != 0:
         say("WARN", f"parallel: branch {branch} is still here: git branch -D {branch}")
     say("WARN", f"parallel: {path} is removed: origin does not have its token")
 
 
-def _register_and_join(wanted: Pair, project: Path) -> None:
+def _join(line: str, branch: str, project: Path, resumes: bool = False) -> None:
+    with contextlib.chdir(project):
+        _switch(branch, resumes)
+        pair.join(line, resumes=resumes)
+
+
+def _register_and_join(wanted: Pair, project: Path, resumes: bool = False) -> None:
     pair.register(wanted)
     entry = _registered(wanted)
     if entry is None:
         raise _refuse(f"{wanted.new} is not in the pair any more", "look at the pair again")
-    with contextlib.chdir(project):
-        _switch(entry.branch)
-        pair.join(wanted.new)
+    _join(wanted.new, entry.branch, project, resumes)
 
 
-def _set_up(wanted: Pair, path: Path, project: Path) -> None:
-    created = _add_worktree(path, wanted.new)
+def _set_up(line: str, path: Path, project: Path, attach: Callable[[], None]) -> None:
+    """The worktree of <line> with the harness, and <attach> it to the pair."""
+    before = _branch_names()
+    created = _add_worktree(path, line)
     try:
         _install(path, project)
-        _register_and_join(wanted, project)
+        attach()
     except Exception:
         if created:
-            _take_back(wanted.new, path, project)
+            _take_back(line, path, project, before)
         raise
 
 
@@ -315,12 +355,17 @@ def _open_session(line: str, project: Path) -> None:
 # ── start ────────────────────────────────────────────────────────────────────
 
 
-def start(line: str, person: str = "") -> int:
-    pair._require_project()
+def _place(line: str) -> tuple[Path, Path]:
+    """The worktree of <line> and the project root in it."""
+    path = _worktree_path(line)
+    return path, path / _git("rev-parse", "--show-prefix")
+
+
+def _start(running: str, line: str, person: str) -> int:
     pair._fetch()
     me = _issue._me()
     other = "" if person.casefold() == me.casefold() else person
-    wanted = Pair(_running(line), line, other)
+    wanted = Pair(running, line, other)
     entry = _registered(wanted)
     if entry is None:
         _require_startable(wanted)
@@ -331,32 +376,73 @@ def start(line: str, person: str = "") -> int:
         pair.register(wanted)
         say("OK", f"parallel: {owner} runs, in their clone: make parallel-join T={line}")
         return 0
-    path = _worktree_path(line)
-    project = path / _git("rev-parse", "--show-prefix")
+    path, project = _place(line)
     if _has_token(project, entry):
-        _register_and_join(wanted, project)
+        _register_and_join(wanted, project, resumes=True)
     else:
-        _set_up(wanted, path, project)
+        _set_up(line, path, project, lambda: _register_and_join(wanted, project))
     _open_session(line, project)
     return 0
+
+
+def start(line: str, person: str = "") -> int:
+    pair._require_project()
+    running = _running(line)
+    with _locked(line):
+        return _start(running, line, person)
+
+
+# ── join ─────────────────────────────────────────────────────────────────────
+
+
+def _reserved() -> registry.Registry:
+    before = registry.read()
+    if before is None:
+        raise registry.RegistryError(
+            pair.NO_PAIR, "whoever runs the other line registers the pair first"
+        )
+    return before.registry
+
+
+def _join_line(line: str) -> int:
+    pair._fetch()
+    found = _reserved()
+    entry = pair._entry(found, line)
+    path, project = _place(line)
+    if _has_token(project, entry):
+        _join(line, entry.branch, project, resumes=True)
+    else:  # asked before there is a worktree to take back
+        problems = pair._join_problems(found, line, _issue._me(), pair._shared_host())
+        if problems:
+            raise Refused(*problems)
+        _set_up(line, path, project, lambda: _join(line, entry.branch, project))
+    _open_session(line, project)
+    return 0
+
+
+def join(line: str) -> int:
+    pair._require_project()
+    with _locked(line):
+        return _join_line(line)
 
 
 # ── command line ─────────────────────────────────────────────────────────────
 
 
 def _command(argv: list[str]) -> Callable[[], int] | None:
-    if argv == ["make"]:  # the variables of the recipe, which never go through a shell
+    if argv in (["make"], ["make-join"]):  # the variables of the recipe, never in a shell
         line, person = (os.environ.get(name, "") for name in VARIABLES)
-        argv = ["start", line, *(("--for", person) if person else ())]
+        verb = "join" if argv == ["make-join"] else "start"
+        argv = [verb, line, *(("--for", person) if person else ())]
     match argv:
-        case ["start", line, *rest] if registry.RE_LINE.fullmatch(line):
-            if line.startswith("ISS-"):
-                return None  # an issue in a pair comes with step 13
-            match rest:
-                case []:
-                    return lambda: start(line)
-                case ["--for", person] if registry.RE_OWNER.fullmatch(person):
-                    return lambda: start(line, person)
+        case [_, line, *_] if not registry.RE_LINE.fullmatch(line) or line.startswith("ISS-"):
+            return None  # an issue in a pair comes with step 13
+        case ["join", line]:
+            return lambda: join(line)
+        case ["start", line]:
+            return lambda: start(line)
+        case ["start", line, "--for", person] if registry.RE_OWNER.fullmatch(person):
+            return lambda: start(line, person)
     return None
 
 

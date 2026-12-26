@@ -121,6 +121,7 @@
       "make issue-new",
       "make plan",
       "make parallel-start *",
+      "make parallel-join *",
       "make parallel-update *",
       "make parallel-release",
       "python3 harness/_contract.py contract-propose",

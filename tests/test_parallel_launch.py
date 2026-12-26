@@ -9,9 +9,13 @@ state of origin, the fake `gh` and both worktrees.
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
+import sys
+import time
 from pathlib import Path
+from typing import Any
 
 import _parallel_launch as launch
 import _parallel_ledger as ledger
@@ -21,6 +25,7 @@ import pytest
 from conftest import TOOLKIT
 from test_parallel_pair import (
     B_BRANCH,
+    MACHINES,
     REF,
     World,
     crash_after,
@@ -281,9 +286,9 @@ def test_a_register_push_that_fails_is_rolled_back(start_world: World) -> None:
 def fault_at_join(world: World, patch: pytest.MonkeyPatch, mode: str) -> None:
     real = pair.join
 
-    def join(line: str) -> int:
+    def join(line: str, resumes: bool = False) -> int:
         world.fault(mode)
-        return real(line)
+        return real(line, resumes)
 
     patch.setattr(pair, "join", join)
 
@@ -323,9 +328,9 @@ def test_with_our_token_in_origin_the_worktree_stays(
     with monkeypatch.context() as patch:
         real = pair.join
 
-        def join(line: str) -> int:
+        def join(line: str, resumes: bool = False) -> int:
             patch.setattr(ledger, "commit", broken)
-            return real(line)
+            return real(line, resumes)
 
         patch.setattr(pair, "join", join)
         out = fails(start_world)
@@ -338,7 +343,7 @@ def test_with_our_token_in_origin_the_worktree_stays(
 def test_without_an_answer_from_origin_the_worktree_stays(
     start_world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def join(line: str) -> int:
+    def join(line: str, resumes: bool = False) -> int:
         git(start_world.clone("ana"), "remote", "set-url", "origin", "/nowhere")
         raise registry.RegistryError("cannot reach origin", "run it again")
 
@@ -429,6 +434,114 @@ def test_an_unanswered_launch_is_not_repeated(
     assert "may be running" in again and "look at the tab" in again
     assert len(calls(start_world)) == 2
     started(start_world)
+
+
+# ── two runs at the same time ────────────────────────────────────────────────
+
+RIVAL = """
+import sys, time
+sys.path[:0] = {path!r}
+from pathlib import Path
+import _issue
+import _parallel_launch as launch
+import _parallel_registry as registry
+registry.MACHINE_ID_FILES = (Path({machine!r}),)
+_issue.GH, launch.INSTALL = {gh!r}, Path({install!r})
+if {pause!r}:
+    real = launch._install
+    def install(*args):
+        real(*args)
+        Path({tmp!r}, "rival-inside").touch()
+        while not Path({tmp!r}, "first-done").exists():
+            time.sleep(0.02)
+    launch._install = install
+raise SystemExit(launch.main({argv!r}))
+"""
+
+
+class Rival:
+    """Another process that runs the launcher in the same clone."""
+
+    def __init__(self, world: World, who: str, argv: list[str], pause: bool) -> None:
+        self.tmp = world.tmp
+        machine = self.tmp / "machine-rival"
+        machine.write_text(MACHINES[who])
+        code = RIVAL.format(
+            path=sys.path,
+            machine=str(machine),
+            gh=str(self.tmp / "bin/gh"),
+            install=str(launch.INSTALL),
+            tmp=str(self.tmp),
+            pause=pause,
+            argv=argv,
+        )
+        with (self.tmp / "rival.log").open("w") as log:
+            self.process = subprocess.Popen(
+                [sys.executable, "-u", "-c", code],
+                cwd=world.clone(who),
+                env={**os.environ, "FAKE_GH_ME": who},
+                stdout=log,
+                stderr=subprocess.STDOUT,
+            )
+
+    def output(self) -> str:
+        return (self.tmp / "rival.log").read_text()
+
+    def meet(self) -> None:
+        """Until it is over, inside its own preparation, or waiting for this one."""
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None or (self.tmp / "rival-inside").exists():
+                return
+            if "waiting for another run" in self.output():
+                return
+            time.sleep(0.02)
+        raise AssertionError(self.output())
+
+    def end(self) -> None:
+        (self.tmp / "first-done").touch()
+        try:
+            rc = self.process.wait(timeout=60)
+        finally:
+            self.process.kill()
+        assert rc == 0, self.output()
+
+
+def test_a_rollback_does_not_take_the_worktree_of_a_run_beside_it(
+    start_world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rivals: list[Rival] = []
+    real = launch._install
+
+    def install(*args: Any) -> None:
+        real(*args)
+        rivals.append(Rival(start_world, "ana", ["start", "1.5"], pause=True))
+        rivals[0].meet()
+        raise registry.RegistryError("disk full", "free space")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(launch, "_install", install)
+        fails(start_world)
+    rivals[0].end()
+    started(start_world)
+
+
+def test_two_retries_open_one_session(start_world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    ok(start_world)
+    monkeypatch.setenv("HERDR_ENV", "1")
+    rivals: list[Rival] = []
+    real = launch._new_tab
+
+    def new_tab(*args: Any) -> str:
+        rivals.append(Rival(start_world, "ana", ["start", "1.5"], pause=False))
+        rivals[0].meet()
+        return real(*args)
+
+    monkeypatch.setattr(launch, "_new_tab", new_tab)
+    ok(start_world)
+    rivals[0].end()
+    assert [call.split()[:2] for call in calls(start_world)] == [["tab", "create"], ["pane", "run"]]
+    assert "may be running" in rivals[0].output()
 
 
 # ── make ─────────────────────────────────────────────────────────────────────
