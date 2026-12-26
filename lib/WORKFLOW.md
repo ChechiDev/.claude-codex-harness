@@ -183,6 +183,12 @@ crash, it goes on; a step that fails removes the worktree and branch it made, un
 origin may already have their token. A reserved place that nobody takes is given up with
 `make parallel-release ABANDON=N.M`.
 
+`make parallel-join T=N.M` (in your clone) takes a line that is already registered: one
+reserved for you, or an abandoned one to do again, on a new branch from `origin/main`. It
+does what `parallel-start` does on that machine, with the same rollback. It refuses the
+machine of the other line unless `[parallel] tests = "isolated"` in `harness.toml`. In both
+commands one run at a time works on the worktree of a line; a second one waits.
+
 `make parallel-update` merges `origin/main` into the branch of the line whose worktree it
 runs in (a merge commit, never a rebase). It is what a line needs when the other one was
 merged: the task-close and the PR of the second line do not pass before it.

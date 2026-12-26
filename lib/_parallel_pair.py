@@ -371,7 +371,8 @@ def _take(found: Registry, line: str) -> Registry:
     return made.registry
 
 
-def join(line: str) -> int:
+def join(line: str, resumes: bool = False) -> int:
+    """With <resumes>, only go on with the attempt this clone has: never take a place."""
     _require_project()
     before = registry.read()
     if before is None:
@@ -379,6 +380,8 @@ def join(line: str) -> int:
     found = before.registry
     entry = _entry(found, line)
     if not (entry.state in TAKEN and registry.is_mine(entry)):
+        if resumes:  # given up meanwhile: what this clone has is of the old attempt
+            raise RegistryError(f"{line} is not yours any more", "look at the pair again")
         found = _take(found, line)
     say("OK", f"parallel: {line} is yours {_confirm(found, line)}")
     return 0
