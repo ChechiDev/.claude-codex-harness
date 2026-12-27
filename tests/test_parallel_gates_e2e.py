@@ -317,9 +317,9 @@ def test_the_close_publishes_what_the_documenter_wrote(ready: World) -> None:
     paired(ready)
 
 
-def ana_holds_the_architecture(world: World) -> None:
-    (world.clone("ana") / "docs/architecture.md").write_text("of 1.3\n")
-    save(world.clone("ana"), "architecture")
+def ana_holds_the_usage_doc(world: World) -> None:
+    (world.clone("ana") / "docs/usage.md").write_text("of 1.3\n")
+    save(world.clone("ana"), "usage")
     verdict(world, "ana", "task_review_1.3", "TASK_APPROVED")
     passed(gate(world, "ana", "plan", "1.3.1"))
     for_doc(world)
@@ -327,15 +327,15 @@ def ana_holds_the_architecture(world: World) -> None:
 
 def test_a_repair_is_not_launched_over_a_clash(ready: World) -> None:
     """The documenter clashed and its doc is not whole: it does not run again."""
-    ana_holds_the_architecture(ready)
+    ana_holds_the_usage_doc(ready)
     bea, runs = ready.clone("bea"), reviewed(ready)
     head = git(bea, "rev-parse", "HEAD")
-    res = gate(ready, "bea", "doc", SID, also="docs/architecture.md", first=FRONT)
-    refused((res.returncode, res.stdout), "1.3 and 1.5 both touch docs/architecture.md")
+    res = gate(ready, "bea", "doc", SID, also="docs/usage.md", first=FRONT)
+    refused((res.returncode, res.stdout), "1.3 and 1.5 both touch docs/usage.md")
     assert f"review_with_codex.sh doc {SID}" in res.stderr
     assert reviewed(ready) == runs + 1
     assert git(bea, "rev-parse", "HEAD") == head
-    (bea / "docs/architecture.md").unlink()
+    (bea / "docs/usage.md").unlink()
     passed(gate(ready, "bea", "doc", SID))  # repairs the doc that waits, and closes
     assert "Repair mode" in prompt(ready)
     assert (bea / DOC).read_text() == GOOD_DOC
@@ -345,14 +345,14 @@ def test_a_repair_is_not_launched_over_a_clash(ready: World) -> None:
 
 def test_a_refused_repair_is_done_once_the_clash_is_undone(ready: World) -> None:
     """The refusal comes before the snapshot that says what a repair may change."""
-    ana_holds_the_architecture(ready)
+    ana_holds_the_usage_doc(ready)
     for_repair(ready)
     bea, runs = ready.clone("bea"), reviewed(ready)
-    (bea / "docs/architecture.md").write_text("of 1.5\n")
+    (bea / "docs/usage.md").write_text("of 1.5\n")
     res = gate(ready, "bea", "doc", SID)
-    refused((res.returncode, res.stdout), "1.3 and 1.5 both touch docs/architecture.md")
+    refused((res.returncode, res.stdout), "1.3 and 1.5 both touch docs/usage.md")
     assert reviewed(ready) == runs
-    (bea / "docs/architecture.md").unlink()
+    (bea / "docs/usage.md").unlink()
     passed(gate(ready, "bea", "doc", SID))
     assert (bea / DOC).read_text() == GOOD_DOC
     assert git(bea, "log", "-1", "--format=%s") == SUBJECT
@@ -360,33 +360,33 @@ def test_a_refused_repair_is_done_once_the_clash_is_undone(ready: World) -> None
 
 
 def test_what_the_check_of_the_close_changes_counts_too(ready: World) -> None:
-    ana_holds_the_architecture(ready)
+    ana_holds_the_usage_doc(ready)
     for_close(ready)
     bea = ready.clone("bea")
     head = git(bea, "rev-parse", "HEAD")
     makefile = installed(ready, "bea") / "Makefile"
-    makefile.write_text("check:\n\t@echo generated > docs/architecture.md\n")
+    makefile.write_text("check:\n\t@echo generated > docs/usage.md\n")
     res = gate(ready, "bea", "close", SID)
-    refused((res.returncode, res.stdout), "1.3 and 1.5 both touch docs/architecture.md")
+    refused((res.returncode, res.stdout), "1.3 and 1.5 both touch docs/usage.md")
     assert git(bea, "rev-parse", "HEAD") == head
     assert (bea / MSG).read_text().startswith(SUBJECT)
     makefile.write_text("check:\n\t@true\n")
-    (bea / "docs/architecture.md").unlink()
+    (bea / "docs/usage.md").unlink()
     passed(gate(ready, "bea", "close", SID))
     paired(ready)
 
 
 def test_a_documenter_that_clashes_commits_nothing(ready: World) -> None:
-    ana_holds_the_architecture(ready)
+    ana_holds_the_usage_doc(ready)
     bea = ready.clone("bea")
     head = git(bea, "rev-parse", "HEAD")
-    res = gate(ready, "bea", "doc", SID, also="docs/architecture.md")
-    refused((res.returncode, res.stdout), "1.3 and 1.5 both touch docs/architecture.md")
+    res = gate(ready, "bea", "doc", SID, also="docs/usage.md")
+    refused((res.returncode, res.stdout), "1.3 and 1.5 both touch docs/usage.md")
     assert f"review_with_codex.sh close {SID}" in res.stderr
     assert git(bea, "rev-parse", "HEAD") == head
     assert (bea / MSG).read_text().startswith(SUBJECT)
-    assert "docs/architecture.md" not in ready.entry("1.5").files
-    (bea / "docs/architecture.md").unlink()  # the person undoes it, as the refusal says
+    assert "docs/usage.md" not in ready.entry("1.5").files
+    (bea / "docs/usage.md").unlink()  # the person undoes it, as the refusal says
     passed(gate(ready, "bea", "close", SID))
     assert git(bea, "rev-parse", "HEAD~1") == head
     assert not (bea / MSG).exists()
