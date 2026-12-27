@@ -22,6 +22,12 @@ REUSED = "reused the green record"
 Runs = Callable[[], int]
 
 
+@pytest.fixture(autouse=True)
+def no_outer_pytest_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CI sets PYTEST_ADDOPTS; inherited, it makes the launcher warn and keep no seal."""
+    monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
+
+
 @pytest.fixture
 def counted(project: Project, tmp_path: Path) -> Runs:
     """`make check` of the harness, with a `verify` that counts its runs and is red while
