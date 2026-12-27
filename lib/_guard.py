@@ -134,6 +134,8 @@ VERDICT_SLOTS = (
     # The green record and the output of its run (run_check.sh --record).
     "harness-check.ok",
     "harness-check.log",
+    # The record of a partial check (run_check.sh --subset), never valid as the green one.
+    "harness-check-partial.log",
 )
 
 MSG_HARNESS = (
@@ -292,9 +294,9 @@ RE_RUN_CHECK_ASSUME = re.compile(r"run_check(?:\.sh)?\b.*--assume\b", re.S)
 # PATH (best effort: the environment saved with it does not match a gate's either).
 RE_RUN_CHECK_RECORD = re.compile(r"run_check(?:\.sh)?\b.*--record\b", re.S)
 # Its path as git gives it (outside the root in a linked worktree), unresolved for the guard.
-RE_RECORD_GIT_PATH = re.compile(r"--git-path\b[^;|&\n]*harness-check\.", re.S)
+RE_RECORD_GIT_PATH = re.compile(r"--git-path\b[^;|&\n]*harness-check[.-]", re.S)
 MSG_RECORD_WRITE = (
-    "BLOCKED: .git/harness-check.* is the green record: only harness/run_check.sh writes it. "
+    "BLOCKED: .git/harness-check* is the green record: only harness/run_check.sh writes it. "
     "The Stop hook says whether it matches this tree."
 )
 RE_PATH_ASSIGN = re.compile(r"\bPATH\+?=")
@@ -320,7 +322,8 @@ MSG_EXPECT_RED = (
 
 MSG_NO_COV_THRESHOLD = (
     "BLOCKED: HARNESS_NO_COV_THRESHOLD is set only by the issue gate for its third run "
-    "(review_with_codex.sh), which excludes tests by design. Run `make check` without it."
+    "(review_with_codex.sh) and by a partial check (run_check.sh --subset), which leave tests "
+    "out by design. Run `make check` without it."
 )
 
 

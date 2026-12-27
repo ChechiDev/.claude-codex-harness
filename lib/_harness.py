@@ -160,6 +160,7 @@ def _leaf_item(sub: Item, phase: str, issue: str) -> Item:
         "status": sub.get("status", "pending"),
         "name": sub.get("title", ""),
         "files": sub.get("files", []),
+        "acceptance": sub.get("acceptance", []),
         "depends": sub.get("depends", []),
         "phase": phase,
         "issue": issue,

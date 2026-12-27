@@ -1,0 +1,407 @@
+"""Partial checks with a real `make check` (tiered suite, delivery 1).
+
+run_check.sh --subset runs the tests of a task and keeps the rest of the check whole; its
+green is its own record. Two shapes of `test` target: one pytest run, and the two passes
+of fly-in (the timing tests alone, in serial).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+from conftest import TOOLKIT, Project, write_control
+from i0_projects import install_project
+
+pytestmark = pytest.mark.e2e
+
+FULL_RECORD = "harness-check.ok"
+FULL_LOG = "harness-check.log"
+PARTIAL = "harness-check-partial.log"
+REUSED = "reused the green record"
+OWN = "tests/acceptance/test_1.1.1.py"
+UNIT = "tests/unit/test_user.py"
+FAR = "tests/acceptance/test_1.2.1.py"
+TIMING = "tests/acceptance/test_1.3.1.py"
+PASS = "def test_ac1() -> None:\n    assert True\n"
+FAIL = "def test_ac1() -> None:\n    assert 1 == 2\n"
+
+# What delivery 2 would ship: an empty TEST_FILES, passed on; empty means everything.
+ONE_PASS = "TEST_FILES ?=\ntest:\n\t@$(PYTEST) $(TEST_FILES)\n"
+# fly-in's `test`: a pass in parallel without the timing tests, then these in serial. Each
+# pass is skipped when the list has nothing for it (with no arguments pytest runs it all).
+TWO_PASSES = f"""TEST_FILES ?=
+TIMING_TESTS := {TIMING}
+PARALLEL := $(filter-out $(TIMING_TESTS),$(TEST_FILES))
+SERIAL := $(if $(TEST_FILES),$(filter $(TIMING_TESTS),$(TEST_FILES)),$(TIMING_TESTS))
+RUN_PARALLEL := $(if $(TEST_FILES),$(PARALLEL),all)
+test:
+\t@status=0; \\
+\tif [ -n "$(RUN_PARALLEL)" ]; then \\
+\t  $(PYTEST) -p no:randomly $(addprefix --ignore=,$(TIMING_TESTS)) $(PARALLEL); rc=$$?; \\
+\t  [ $$rc -eq 0 ] || [ $$rc -eq 5 ] || status=$$rc; \\
+\tfi; \\
+\tif [ -n "$(SERIAL)" ]; then $(PYTEST) $(SERIAL) || status=$$?; fi; \\
+\texit $$status
+"""
+
+
+@pytest.fixture(autouse=True)
+def no_outer_pytest_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
+
+
+@dataclass
+class Tiered:
+    project: Project
+    log: Path
+
+    def check(
+        self, *args: str, env: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        self.log.unlink(missing_ok=True)
+        return self.project.run("run_check.sh", None, "--record", *args, env=env)
+
+    def subset(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return self.check("--subset", "1.1.1", *args)
+
+    def ran(self) -> list[str]:
+        """The steps of the last check: the files pytest ran, `lint` and `cov=…`."""
+        return sorted(self.log.read_text().split()) if self.log.exists() else []
+
+    def has(self, name: str) -> bool:
+        return (self.project.root / ".git" / name).is_file()
+
+
+def _feature_list(project: Project) -> None:
+    def task(tid: str, status: str) -> dict[str, object]:
+        sid = f"{tid}.1"
+        test = f"tests/acceptance/test_{sid}.py::test_ac1"
+        sub = {
+            "id": sid, "title": "x", "status": status, "depends": [], "spec": "",
+            "files": ["src/pkg/domain/user.py"],
+            "acceptance": [{"id": "AC1", "criterion": "works", "test": test}],
+        }  # fmt: skip
+        return {"id": tid, "title": "x", "phase": "01", "status": status, "subtasks": [sub]}
+
+    tasks = [task("1.1", "in_progress"), task("1.2", "done"), task("1.3", "done")]
+    phase = {"id": "01", "title": "x", "status": "in_progress", "tasks": ["1.1", "1.2", "1.3"]}
+    project.write("feature_list.json", json.dumps({"phases": [phase], "features": tasks}))
+
+
+def _tiered(project: Project, tmp_path: Path, test_target: str) -> Tiered:
+    """A project on the harness's own `make check`; check.sh is not the point here, so a
+    stand-in harness/ carries the real scripts and a green one."""
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    for entry in (TOOLKIT / "lib").iterdir():
+        if entry.name != "__pycache__":
+            (lib / entry.name).symlink_to(entry)
+    for name, text in (
+        ("check.sh", "#!/bin/sh\necho invariants-marker\n"),
+        ("run_check.sh", (TOOLKIT / "lib/run_check.sh").read_text()),
+        ("review_with_codex.sh", (TOOLKIT / "lib/review_with_codex.sh").read_text()),
+    ):
+        (lib / name).unlink()
+        (lib / name).write_text(text)
+        (lib / name).chmod(0o755)
+    (project.root / "harness").unlink()
+    (project.root / "harness").symlink_to(lib)
+    log = tmp_path / "ran.txt"
+    project.write(
+        "conftest.py",
+        "import os\n\n\ndef pytest_collection_finish(session):\n"
+        "    files = {item.location[0] for item in session.items}\n"
+        f"    with open({str(log)!r}, 'a') as out:\n"
+        "        print(*sorted(files), file=out)\n",
+    )
+    project.write(
+        "Makefile",
+        f"PYTEST := {sys.executable} -m pytest -q -p no:cacheprovider --import-mode=importlib\n"
+        f"verify: lint test\nlint:\n\t@echo lint cov=$$HARNESS_NO_COV_THRESHOLD >> {log}\n"
+        f"{test_target}env-check:\n\t@true\ninclude harness/harness.mk\n",
+    )
+    project.write("pyproject.toml", "[project]\nname = 'x'\n")
+    project.write(".gitignore", "harness\n.claude/\n__pycache__/\n")
+    for rel in (OWN, FAR, TIMING, "tests/unit/test_other.py"):
+        project.write(rel, PASS)
+    _feature_list(project)
+    project.commit_all("base")
+    for sid in ("1.2.1", "1.3.1"):  # their close commits: they touched no test
+        close = ["git", "commit", "-q", "--allow-empty", "-m", f"feat: x [{sid}]"]
+        subprocess.run(close, cwd=project.root, check=True)
+    project.write(UNIT, PASS)  # the implementer's, not committed yet
+    write_control(project.root)
+    return Tiered(project, log)
+
+
+@pytest.fixture
+def tiered(project: Project, tmp_path: Path) -> Tiered:
+    return _tiered(project, tmp_path, ONE_PASS)
+
+
+ALL = sorted([OWN, FAR, TIMING, UNIT, "tests/unit/test_other.py"])
+
+
+def _text(res: subprocess.CompletedProcess[str]) -> str:
+    return res.stdout + res.stderr
+
+
+# ── what runs ────────────────────────────────────────────────────────────────
+
+
+def test_a_partial_check_runs_the_tests_of_the_task_and_the_rest_whole(tiered: Tiered) -> None:
+    res = tiered.subset()
+    assert res.returncode == 0, _text(res)
+    assert tiered.ran() == sorted(["cov=1", "lint", OWN, UNIT])
+    assert "invariants-marker" in res.stdout
+    assert "PARTIAL CHECK of 1.1.1" in res.stdout
+    assert f"  - {UNIT}" in res.stdout
+
+
+def test_a_full_check_keeps_every_test_and_the_threshold(tiered: Tiered) -> None:
+    res = tiered.check()
+    assert res.returncode == 0, _text(res)
+    assert tiered.ran() == sorted(["cov=", "lint", *ALL])
+
+
+def test_the_log_of_the_gate_says_it_is_partial(tiered: Tiered, tmp_path: Path) -> None:
+    tiered.subset("--log", str(tmp_path / "gate.log"))
+    text = (tmp_path / "gate.log").read_text()
+    assert "PARTIAL CHECK of 1.1.1" in text and f"  - {OWN}" in text
+    assert "passed" in text
+
+
+def test_a_red_test_of_another_zone_shows_only_in_the_full_check(tiered: Tiered) -> None:
+    """The accepted cost: a regression appears at task-close."""
+    tiered.project.write(FAR, FAIL)
+    tiered.project.commit_all("feat: breaks another zone")
+    assert tiered.subset().returncode == 0
+    assert tiered.check().returncode != 0
+
+
+def test_a_red_test_of_the_task_is_red(tiered: Tiered) -> None:
+    tiered.project.write(OWN, FAIL)
+    assert tiered.subset().returncode != 0
+
+
+def test_two_passes_take_the_list_too(project: Project, tmp_path: Path) -> None:
+    tiered = _tiered(project, tmp_path, TWO_PASSES)
+    assert tiered.check().returncode == 0
+    assert tiered.ran() == sorted(["cov=", "lint", *ALL])  # the timing test only once
+    assert tiered.subset().returncode == 0
+    assert tiered.ran() == sorted(["cov=1", "lint", OWN, UNIT])
+    assert tiered.check("--subset", "1.3.1").returncode == 0  # its own test is a timing one
+    assert tiered.ran() == sorted(["cov=1", "lint", TIMING, UNIT])
+
+
+# ── its green is another record ──────────────────────────────────────────────
+
+
+def test_a_partial_green_is_never_the_full_one(tiered: Tiered) -> None:
+    assert tiered.subset().returncode == 0
+    assert tiered.has(PARTIAL)
+    assert not tiered.has(FULL_RECORD) and not tiered.has(FULL_LOG)
+    res = tiered.check("--reuse")  # what task-close, phase-close and the PR ask
+    assert REUSED not in _text(res)
+    assert set(ALL) <= set(tiered.ran())
+    assert tiered.has(FULL_RECORD)
+
+
+def test_the_pr_barrier_runs_the_full_suite_after_a_partial_green(tiered: Tiered) -> None:
+    root = tiered.project.root
+    subprocess.run(["git", "switch", "-qc", "feat/1.1-x"], cwd=root, check=True)
+    tiered.project.commit_all("feat: user [1.1.1]")
+    assert tiered.subset().returncode == 0
+    tiered.log.unlink()
+    res = tiered.project.run("review_with_codex.sh", None, "pr", "1.1")
+    assert set(ALL) <= set(tiered.ran()), _text(res)
+
+
+def test_the_same_partial_check_is_reused(tiered: Tiered) -> None:
+    tiered.subset()
+    res = tiered.subset("--reuse")
+    assert res.returncode == 0 and tiered.ran() == []
+    assert REUSED in res.stdout and "this partial check" in res.stdout
+    assert "PARTIAL CHECK of 1.1.1" in res.stdout
+    tiered.check("--subset", "1.2.1", "--reuse")  # another list
+    assert FAR in tiered.ran()
+    tiered.project.write(UNIT, PASS + "# changed\n")
+    tiered.subset("--reuse")
+    assert UNIT in tiered.ran()
+
+
+def test_a_partial_check_takes_a_full_green(tiered: Tiered) -> None:
+    tiered.check()
+    res = tiered.subset("--reuse")
+    assert res.returncode == 0 and tiered.ran() == []
+    assert REUSED in res.stdout
+    assert tiered.has(FULL_RECORD)
+
+
+def test_a_partial_green_leaves_the_full_record_alone(tiered: Tiered) -> None:
+    tiered.check()
+    tiered.subset()
+    assert tiered.has(FULL_RECORD) and tiered.has(FULL_LOG) and tiered.has(PARTIAL)
+
+
+@pytest.mark.parametrize("how", ["partial", "full", "direct"])
+def test_a_red_run_drops_every_record(tiered: Tiered, tmp_path: Path, how: str) -> None:
+    flag = tmp_path / "red"
+    tiered.project.write(
+        OWN, f"import os\n\n\ndef test_ac1():\n    assert not os.path.exists({str(flag)!r})\n"
+    )
+    assert tiered.check().returncode == 0
+    assert tiered.subset().returncode == 0
+    flag.touch()  # outside the tree: the same state, now red
+    if how == "direct":
+        res = subprocess.run(
+            ["make", "check"], cwd=tiered.project.root, capture_output=True, text=True, check=False
+        )
+    else:
+        res = tiered.subset() if how == "partial" else tiered.check()
+    assert res.returncode != 0
+    assert not any(tiered.has(name) for name in (FULL_RECORD, FULL_LOG, PARTIAL))
+
+
+def test_a_doubt_runs_and_records_the_full_check(tiered: Tiered) -> None:
+    tiered.project.write("tests/conftest.py", "# new\n")
+    res = tiered.subset()
+    assert res.returncode == 0, _text(res)
+    assert tiered.ran() == sorted(["cov=", "lint", *ALL])
+    assert "full suite, not only the tests of 1.1.1: tests/conftest.py" in res.stdout
+    assert "PARTIAL CHECK" not in res.stdout
+    assert tiered.has(FULL_RECORD) and not tiered.has(PARTIAL)
+
+
+@pytest.mark.parametrize("also", ["", "pyproject.toml"])
+def test_a_file_git_ignores_reuses_no_green(tiered: Tiered, also: str) -> None:
+    """The records do not describe an ignored file: a green from before it says nothing."""
+    tiered.project.write(".gitignore", "harness\n.claude/\n__pycache__/\n*.json\n")
+    if also:
+        tiered.project.write(also, "[project]\nname = 'y'\n")
+    tiered.check()
+    tiered.project.write("tests/fixtures/accounts.json", "{}\n")
+    res = tiered.subset("--reuse")
+    assert tiered.ran() == sorted(["cov=", "lint", *ALL]), _text(res)
+
+
+def test_a_counterfactual_partial_check_records_nothing(tiered: Tiered) -> None:
+    res = tiered.subset("--assume", "task:1.1")
+    assert res.returncode == 0, _text(res)
+    assert tiered.ran() == sorted(["cov=1", "lint", OWN, UNIT])
+    assert not tiered.has(FULL_RECORD) and not tiered.has(PARTIAL)
+
+
+def test_a_startup_hook_runs_everything(tiered: Tiered) -> None:
+    tiered.project.write("src/sitecustomize.py", "")
+    res = tiered.subset()
+    assert set(ALL) <= set(tiered.ran()), _text(res)
+
+
+# ── the oracles out of the list are not missing evidence ─────────────────────
+
+
+def test_only_the_selected_oracles_need_evidence(tiered: Tiered) -> None:
+    project = tiered.project
+    env = {**os.environ, "CLAUDE_PROJECT_DIR": str(project.root)}
+    for sid in ("1.1.1", "1.2.1"):
+        rel = f"tests/acceptance/test_{sid}.py"
+        digest = subprocess.run(
+            ["sha256sum", rel], cwd=project.root, text=True, capture_output=True, check=True
+        ).stdout
+        project.write(f"progress/acceptance_{sid}.sha256", digest)
+    for args in (["baseline-create", "--from", "HEAD"], ["baseline-seal"]):
+        subprocess.run(
+            ["python3", str(TOOLKIT / "lib/_oracle.py"), *args],
+            cwd=project.root, env=env, check=True, capture_output=True,
+        )  # fmt: skip
+    project.commit_all("chore: baseline")
+    res = tiered.subset()
+    assert "not executed by the normal check" not in _text(res), _text(res)
+    assert tiered.has(PARTIAL)
+    project.write(OWN, "import pytest\n\npytestmark = pytest.mark.skip\n\n\n" + PASS)
+    res = tiered.subset()
+    assert f"oracle {OWN}: not executed" in _text(res)  # a selected one still does
+
+
+# ── the re-gate's third run ──────────────────────────────────────────────────
+
+
+def _tolerating(tiered: Tiered, tmp_path: Path, files: str, *task: str) -> tuple[int, str]:
+    """run_check_tolerating as the gate script defines it, on its own."""
+    source = (TOOLKIT / "lib/review_with_codex.sh").read_text()
+    start = source.index("read_tests_var() {")
+    body = source[start : source.index("\nnew_log() {")]
+    log = tmp_path / "third.log"
+    script = (
+        f'set -uo pipefail\nHARNESS_DIR="{tiered.project.root}/harness"\n'
+        f'. "$HARNESS_DIR/_clean_env.sh"\n{body}\nrun_check_tolerating "$@"\n'
+    )
+    tiered.log.unlink(missing_ok=True)
+    res = subprocess.run(
+        ["bash", "-c", script, "t", str(log), "task:1.1", files, *task],
+        cwd=tiered.project.root, text=True, capture_output=True, check=False,
+        env={**os.environ, "TEST_FILES": FAR},
+    )  # fmt: skip
+    return res.returncode, log.read_text() if log.exists() else _text(res)
+
+
+def test_the_third_run_leaves_t_out_of_the_list(tiered: Tiered, tmp_path: Path) -> None:
+    tiered.project.write(OWN, FAIL)  # red by design
+    tiered.project.commit_all("chore: oracle")
+    tiered.project.write(UNIT, PASS + "# changed\n")
+    rc, log = _tolerating(tiered, tmp_path, OWN, "1.1.1")
+    assert rc == 0, log
+    assert tiered.ran() == sorted(["cov=1", "lint", UNIT])
+    assert "PARTIAL CHECK of 1.1.1" in log
+    rc, log = _tolerating(tiered, tmp_path, OWN)  # as every gate calls it today
+    assert rc == 0, log
+    assert tiered.ran() == sorted(["cov=1", "lint", *(set(ALL) - {OWN})])
+    assert "PARTIAL CHECK" not in log
+
+
+def test_the_third_run_with_nothing_else_to_run_runs_the_rest(
+    tiered: Tiered, tmp_path: Path
+) -> None:
+    tiered.project.write(OWN, FAIL)
+    rc, log = _tolerating(tiered, tmp_path, f"{OWN}\n{UNIT}", "1.1.1")
+    assert rc == 0, log
+    assert tiered.ran() == sorted(["cov=1", "lint", *(set(ALL) - {OWN, UNIT})])
+
+
+# ── a real installed project ─────────────────────────────────────────────────
+
+
+def test_an_installed_project_with_the_template_target(tmp_path: Path) -> None:
+    """The change delivery 2 would make to templates/Makefile, on the real toolchain: the
+    coverage threshold is off in the partial check and on in the full one."""
+    project = install_project(tmp_path, "python")
+    makefile = project.root / "Makefile"
+    text = makefile.read_text()
+    old = '-m "$(TEST_SELECT)" ||'
+    assert text.count(old) == 1
+    text = text.replace(old, '-m "$(TEST_SELECT)" $(TEST_FILES) ||')
+    makefile.write_text(text.replace("TEST_SELECT :=", "TEST_FILES ?=\nTEST_SELECT :=", 1))
+    pyproject = project.root / "pyproject.toml"
+    pyproject.write_text(pyproject.read_text().replace("fail_under = 0", "fail_under = 80"))
+    (project.root / "src/demo/greet.py").write_text(
+        'def greet(name: str) -> str:\n    return f"hello {name}"\n'
+    )
+    project.run("git", "add", "-A")
+    project.run("git", "commit", "-qm", "chore: tiered suite")
+    res = project.run("python3", "harness/_test_select.py", "active")
+    assert res.returncode == 0, _text(res)
+    unit = project.root / "tests/unit/test_greet.py"
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    unit.write_text('def test_one() -> None:\n    """One."""\n    assert True\n')
+    rel = "TEST_FILES=tests/unit/test_greet.py"
+    full = project.run("make", "test", rel)
+    assert full.returncode != 0 and "fail-under=80" in _text(full), _text(full)
+    partial = project.run("env", "HARNESS_NO_COV_THRESHOLD=1", "make", "test", rel)
+    assert partial.returncode == 0, _text(partial)

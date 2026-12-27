@@ -17,10 +17,17 @@ the record, in .git/harness-check.log:
 
 Anything missing, unreadable or in doubt means no reuse: the suite runs.
 
+A partial check (`run_check.sh --subset`: the tests of one task) has a record of its own,
+.git/harness-check-partial.log, bound to the list of tests it ran. The two are never each
+other: another file, another first word, and no harness-check.ok, which is what the PR, a
+manual commit and the Stop hook read.
+
   env                      print the digest of those files and that environment (exit 1:
                            cannot tell)
-  write <fp> <env> <body>  save <body> (a file) as the output of the green run <fp> <env>
-  read <fp> <env>          print that output (exit 1: none for exactly this state)
+  write <fp> <env> <body> [<list>]
+                           save <body> (a file) as the output of the green run <fp> <env>;
+                           <list>, the digest of its tests: of the partial one
+  read <fp> <env> [<list>] print that output (exit 1: none for exactly this state)
 """
 
 from __future__ import annotations
@@ -41,6 +48,8 @@ from urllib.parse import unquote, urlparse
 TOOLKIT = Path(__file__).resolve().parent.parent
 LOG_NAME = "harness-check.log"
 MAGIC = "harness-green-check-1"
+PARTIAL_LOG_NAME = "harness-check-partial.log"
+PARTIAL_MAGIC = "harness-partial-check-1"
 
 # Variables that differ between Claude's shell, its hooks and a gate and that say nothing
 # about the check. A fixed list: any other difference means another environment.
@@ -193,9 +202,9 @@ def environment_digest(root: Path) -> str:
     return digest.hexdigest()
 
 
-def log_path(root: Path) -> Path:
+def log_path(root: Path, tests: str = "") -> Path:
     res = subprocess.run(
-        ["git", "rev-parse", "--git-path", LOG_NAME],
+        ["git", "rev-parse", "--git-path", PARTIAL_LOG_NAME if tests else LOG_NAME],
         cwd=root,
         text=True,
         capture_output=True,
@@ -206,34 +215,44 @@ def log_path(root: Path) -> Path:
     return root / res.stdout.strip()
 
 
-def _header(fp: str, env: str, stamp: str, body: bytes) -> bytes:
-    said = f"{MAGIC} {fp} {env} {stamp}"
+def _header(fp: str, env: str, stamp: str, body: bytes, tests: str = "") -> bytes:
+    said = f"{f'{PARTIAL_MAGIC}:{tests}' if tests else MAGIC} {fp} {env} {stamp}"
     return f"{said} {hashlib.sha256(said.encode() + body).hexdigest()}".encode()
 
 
-def save(root: Path, fp: str, env: str, body: bytes) -> None:
-    """Replace the saved run in one step (0600: a test log may hold project data)."""
+def save(root: Path, fp: str, env: str, body: bytes, tests: str = "") -> None:
+    """Replace the saved run in one step (0600: a test log may hold project data). <tests>:
+    the digest of the list of a partial run, which goes to its own record."""
     if not fp or not env:
         raise ValueError("no fingerprint to save the output for")
-    target = log_path(root)
+    target = log_path(root, tests)
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     fd, tmp = tempfile.mkstemp(prefix=f"{LOG_NAME}.", dir=target.parent)
     try:
         with os.fdopen(fd, "wb") as out:
-            out.write(_header(fp, env, stamp, body) + b"\n" + body)
+            out.write(_header(fp, env, stamp, body, tests) + b"\n" + body)
         os.replace(tmp, target)
     finally:
         Path(tmp).unlink(missing_ok=True)
 
 
-def load(root: Path, fp: str, env: str) -> tuple[str, bytes] | None:
-    """(when it ran, its output) of the green run of exactly this state, or None."""
-    head, _, body = log_path(root).read_bytes().partition(b"\n")
+def load(root: Path, fp: str, env: str, tests: str = "") -> tuple[str, bytes] | None:
+    """(when it ran, its output) of the green run of exactly this state, or None. With
+    <tests>, of the partial run of that list; without it, of the full one."""
+    head, _, body = log_path(root, tests).read_bytes().partition(b"\n")
     fields = head.decode("ascii", "replace").split(" ")
     stamp = fields[3] if len(fields) == 5 else ""
-    if not fp or not env or head != _header(fp, env, stamp, body):
+    if not fp or not env or head != _header(fp, env, stamp, body, tests):
         return None
     return stamp, body
+
+
+def _list_digest(args: list[str]) -> str:
+    """The digest of the list of a partial run, "" when none is given. An empty one is a
+    caller's mistake: it must not turn a partial run into a full one."""
+    if args and not args[0]:
+        raise ValueError("an empty digest of the list of tests")
+    return args[0] if args else ""
 
 
 def _env(root: Path, args: list[str]) -> int:
@@ -242,12 +261,12 @@ def _env(root: Path, args: list[str]) -> int:
 
 
 def _write(root: Path, args: list[str]) -> int:
-    save(root, args[0], args[1], Path(args[2]).read_bytes())
+    save(root, args[0], args[1], Path(args[2]).read_bytes(), _list_digest(args[3:]))
     return 0
 
 
 def _read(root: Path, args: list[str]) -> int:
-    found = load(root, args[0], args[1])
+    found = load(root, args[0], args[1], _list_digest(args[2:]))
     if found is None:
         return 1
     stamp, body = found
@@ -255,11 +274,12 @@ def _read(root: Path, args: list[str]) -> int:
     return 0
 
 
-COMMANDS = {"env": (_env, 0), "write": (_write, 3), "read": (_read, 2)}
+# command -> what runs it, and how many arguments it takes.
+COMMANDS = {"env": (_env, (0,)), "write": (_write, (3, 4)), "read": (_read, (2, 3))}
 
 
 def main(argv: list[str]) -> int:
-    if not argv or argv[0] not in COMMANDS or len(argv) - 1 != COMMANDS[argv[0]][1]:
+    if not argv or argv[0] not in COMMANDS or len(argv) - 1 not in COMMANDS[argv[0]][1]:
         print(__doc__, file=sys.stderr)
         return 2
     try:

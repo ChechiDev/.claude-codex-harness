@@ -125,14 +125,23 @@ index_flags_clear() {
   flags="$(git ls-files -v 2>&1)" || return 1
   ! printf '%s\n' "$flags" | grep -E '^([a-z]|S)' >/dev/null
 }
-# $1 = log file. Returns the check's exit code.
-run_check_recorded() { bash "$RUN_CHECK" --decision --record --log "$1"; }
+# Tiered suite (off unless the project's Makefile declares TEST_FILES, see run_check.sh
+# --subset): the helpers below take an optional last argument, a subtask or its task, and
+# then run only its tests. No step passes it yet. The PR barrier, task-close, phase-close,
+# the issue gate and any other step that needs the full check never pass it: a partial
+# green is another record, which green_record_current does not read.
+# $1 = log file, $2 = task (optional). Returns the check's exit code.
+run_check_recorded() {
+  bash "$RUN_CHECK" --decision --record ${2:+--subset "$2"} --log "$1"
+}
 # The same, but a green run of exactly this tree and environment is handed on instead of
 # run again: its real output goes to the log, and stdout says so. Only for the steps that
 # ask whether the tree is green (code, doc, close, task-close, phase-close); a gate that
 # needs the evidence of its own run (red by design, sealed oracles) always runs it.
 # HARNESS_FRESH_CHECK=1 before the gate's command forces the run.
-run_check_reusing() { bash "$RUN_CHECK" --decision --record --reuse --log "$1"; }
+run_check_reusing() {
+  bash "$RUN_CHECK" --decision --record --reuse ${2:+--subset "$2"} --log "$1"
+}
 # PR barrier: exit 0 only when the green record matches the exact current state.
 green_record_current() {
   local fp
@@ -140,8 +149,8 @@ green_record_current() {
   [ -n "$fp" ] && [ -n "$GREEN_RECORD" ] && [ -f "$GREEN_RECORD" ] &&
     [ "$(cat "$GREEN_RECORD")" = "$fp" ]
 }
-# $1 = log file, $2 = target (roadmap | phase:NN | issue:ISS-n).
-run_check_assuming() { bash "$RUN_CHECK" --assume "$2" --log "$1"; }
+# $1 = log file, $2 = target (roadmap | phase:NN | issue:ISS-n), $3 = task (optional).
+run_check_assuming() { bash "$RUN_CHECK" --assume "$2" ${3:+--subset "$3"} --log "$1"; }
 # The C template's test list: "<origin of TESTS>" then one file per line.
 read_tests_var() {
   local mk rc
@@ -155,9 +164,10 @@ read_tests_var() {
 # Issue gate, third run (issue #31): `make check` assuming the issue approved, with the
 # test files of T (one per line in $3) excluded by code: pytest --ignore for Python,
 # a `TESTS=` override on the command line for a C Makefile that assigns TESTS.
-# $1 = log, $2 = target. Returns 99 when the exclusion cannot be applied.
+# $1 = log, $2 = target, $4 = task (optional, Python only). Returns 99 when the exclusion
+# cannot be applied.
 run_check_tolerating() {
-  local log="$1" target="$2" files="$3" label out origin keep=() t f skip args=()
+  local log="$1" target="$2" files="$3" task="${4:-}" label out origin keep=() t f skip args=()
   # The build and test configuration must be what the last approved close committed
   # (the leader cannot commit outside it): a changed or new Makefile, pyproject.toml,
   # setup.cfg, tox.ini, pytest.ini or conftest.py (git-ignored ones too, and tracked
@@ -212,11 +222,28 @@ run_check_tolerating() {
     [ -z "$ev" ] || q="$(python3 -E -s -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' \
       "$ev/junit.xml")" || q=""
     [ -z "$q" ] || opts="$opts --junitxml=$q -o junit_family=xunit1"
+    # Only the tests of a task, T taken out of the list: pytest runs a file named on its
+    # command line whatever --ignore says. In any doubt, or with none left, all but T run.
+    local select="$HARNESS_DIR/_test_select.py" subset="" only=() unselected=""
+    local clean=("${CLEAN_ENV[@]}")
+    "${CLEAN_ENV[@]}" python3 -E -s "$select" active >/dev/null 2>&1
+    [ $? -eq 4 ] || clean+=(-u TEST_FILES)  # 4: not declared, the name is the project's
+    if [ -n "$task" ] && subset="$("${CLEAN_ENV[@]}" python3 -E -s "$select" select "$task" \
+        --without "$label" 2>/dev/null)" && [ -n "$subset" ]; then
+      only=("TEST_FILES=$(printf '%s\n' "$subset" | paste -sd' ' -)")
+      unselected=",$("${CLEAN_ENV[@]}" python3 -E -s "$select" unselected \
+        "$(printf '%s\n' "$subset" | paste -sd, -)" 2>/dev/null)"
+    fi
+    : >"$log"
+    [ ${#only[@]} -eq 0 ] ||
+      printf 'PARTIAL CHECK of %s without %s: %s\n' "$task" "$label" "${only[0]}" >"$log"
     # Excluded tests lower the coverage by design: the threshold is off for this run
     # only (the Python profile's `make test` still measures and reports it).
-    "${CLEAN_ENV[@]}" HARNESS_ASSUME_APPROVED="$target" HARNESS_EXPECT_RED="$label" \
-      HARNESS_NO_COV_THRESHOLD=1 PYTEST_ADDOPTS="$opts" make check >"$log" 2>&1 </dev/null
+    "${clean[@]}" HARNESS_ASSUME_APPROVED="$target" HARNESS_EXPECT_RED="$label" \
+      HARNESS_NO_COV_THRESHOLD=1 PYTEST_ADDOPTS="$opts" make check "${only[@]}" \
+      >>"$log" 2>&1 </dev/null
     rc=$?
+    label="$label$unselected"  # a partial run is no evidence about the other oracles
     if [ -n "$q" ]; then third_run_evidence "$log" "$label" --junit "$ev/junit.xml"
     else third_run_evidence "$log" "$label"; fi
     [ -z "$ev" ] || rm -rf -- "$ev"
