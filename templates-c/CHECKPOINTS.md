@@ -19,7 +19,10 @@
 - [ ] Every `done` leaf has `review_<N.M.K>.md` = `APPROVED`.
 - [ ] `progress/current.md` describes the active session (no leftover junk).
 
-## C3 — The architecture is respected
+## C3 — The chosen architecture is respected
+> Read `docs/stack.md` `## Architecture`. `hexagonal` or no answer: the four boxes
+> apply. `layered` or another architecture: check the rules of `docs/architecture.md`
+> instead. `none`: nothing to check here; mark all four `[x]` as not applicable.
 - [ ] `core` code does not `#include` adapter/platform headers (deps point inward).
 - [ ] Public API only in `include/<name>/`; opaque types where appropriate.
 - [ ] Dependencies injected (context struct / function pointers); no global mutable state.

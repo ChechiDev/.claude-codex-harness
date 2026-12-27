@@ -1,7 +1,15 @@
 # Architecture (C)
 
-> What "good work" means in this repo. The hexagonal idea still applies, adapted
-> to C: dependencies point toward the core; I/O and platform code sit at the edges.
+> What "good work" means in this repo. The architecture is the project's choice,
+> recorded in `docs/stack.md` `## Architecture` (`decision:` starts with `hexagonal`,
+> `layered`, `none` or another name). Read it first:
+>
+> - **hexagonal**, or **no answer** (no `docs/stack.md`, or a project
+>   started before the stack step): the layers below apply, adapted to C:
+>   dependencies point toward the core; I/O and platform code sit at the edges.
+> - **layered / another**: replace the layers below with the project's own rules.
+> - **none**: no layering or dependency rules are enforced; delete the layers.
+>   Modules, memory and ownership rules below still apply.
 
 ## Layers (dependencies point inward)
 

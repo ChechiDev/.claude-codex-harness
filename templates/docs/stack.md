@@ -18,6 +18,9 @@
 - why: ‹who uses it and how›
 
 ## Architecture
+<!-- The first word of `decision` is the value that selects the rules of
+     docs/architecture.md and CHECKPOINTS.md C3: hexagonal | layered | none | the
+     name of another architecture. `none` means no layering rules are enforced. -->
 - decision: ‹hexagonal | layered | none | … | not applicable›
 - why: ‹the reason, or why it does not apply›
 

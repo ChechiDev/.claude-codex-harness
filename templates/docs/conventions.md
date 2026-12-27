@@ -28,7 +28,7 @@ Code, names, and comments in **English**.
 
 - Domain-specific exception hierarchy (`DomainError` base).
 - Do not catch generic `Exception` except at the boundaries; never silence errors.
-- In `interfaces/`, translate domain exceptions to HTTP responses/exit codes.
+- At the entry layer (`interfaces/` in a hexagonal project, otherwise where the program meets the outside), translate domain exceptions to HTTP responses/exit codes.
 
 ## Dependency injection
 

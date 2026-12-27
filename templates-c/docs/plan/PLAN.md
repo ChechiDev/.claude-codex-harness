@@ -19,7 +19,7 @@
 
 ## Architecture overview
 
-‹core / adapters / interfaces, public API in include/, build, integrations, key risks›
+‹architecture (docs/stack.md), public API in include/, build, integrations, key risks›
 
 ## How this folder works
 
@@ -90,7 +90,7 @@ Pure function that splits an address at its single '@'…
 ```
 
 - `status` ∈ `pending | in_progress | done | blocked | baseline` (`baseline`: already built before the harness; only the phase gate reviews it).
-- `layer` ∈ `core | adapters | interfaces` (adapt to your project).
+- `layer`: `core | adapters | interfaces` for a hexagonal project (or no stack decision); otherwise the layer names of `docs/architecture.md`, or `none`.
 - `depends`: `none` or subtask ids (`1.1.1, 1.2.3`) that must be `done` first.
 - `files:` the **1-3 production files under `src/` or `include/`** it
   creates/modifies (the harness blocks writes outside them), or an empty `files:`
