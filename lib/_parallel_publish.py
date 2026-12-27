@@ -60,7 +60,7 @@ import _parallel_registry as registry
 import _parallel_task
 import _pr
 import _verdict
-from _parallel import LineData, Refusal, Refused
+from _parallel import Refusal, Refused
 from _parallel_lock import close_lock_problems
 from _parallel_registry import Line, PullRequest, Registry, RegistryError
 from _status import say
@@ -452,25 +452,6 @@ def _require_main_inside(line: str) -> None:
         )
 
 
-def _published(entry: Line) -> LineData:
-    """The other line for the clash rules. One that is over holds nothing any more: what it
-    did is in origin/main, which HEAD contains."""
-    nothing: frozenset[str] = frozenset()
-    if entry.state == "abandoned" or _parallel.closed_in_main(entry.id):
-        return LineData("", nothing, nothing, nothing, nothing)
-    files, context, depends = map(frozenset, (entry.files, entry.context, entry.depends))
-    return LineData(entry.id, files, context, depends, migrates=nothing)
-
-
-def _clashes(data: LineData, found: Registry) -> list[Refusal]:
-    """C4-C7, with everything the branch changed since origin/main."""
-    other = pair._other(found, data.line)
-    theirs = _published(other)
-    sealed = _parallel.sealed_among(data.footprint | theirs.footprint)
-    facts = _parallel.plan_facts(data.line, other.id, sealed)
-    return _parallel.clash_problems(data, theirs, facts)
-
-
 def _reservation(line: str, head: str) -> registry.Change:
     """main is looked at again after GitHub, every time: the PR that has just ended, of
     either line, may have been merged since."""
@@ -484,7 +465,7 @@ def _reservation(line: str, head: str) -> registry.Change:
         _require_unfinished(line)
         _require_main_inside(line)
         data = _parallel.published_data(line)
-        problems = [*close_lock_problems(line, found), *_clashes(data, found)]
+        problems = [*close_lock_problems(line, found), *pair.clashes(data, found)]
         problems += _other_pr(found, line, theirs)
         if problems:
             raise Refused(*problems)

@@ -420,7 +420,8 @@ leaf_done() {
   ids="$(python3 "$HARNESS_PY" done-ids)" || { fail "cannot read the done leaves" >&2; exit 1; }
   printf '%s\n' "$ids" | grep -Fxq -- "$1"
 }
-# Repair mode of `doc` on a pending close (message waiting, spec done): $1 = id.
+# Repair mode of `doc` on a pending close (message waiting, spec done): $1 = id. It only
+# looks: the snapshot of the repair is taken once nothing else can refuse the gate.
 doc_repair_ready() {
   local id="$1" subjects rc
   subjects="$(git log --format=%s HEAD 2>/dev/null)" ||
@@ -445,7 +446,6 @@ sys.exit(_harness.read_verdict(Path(sys.argv[2])) != "APPROVED")' "$HARNESS_DIR"
       "changelog fragment is owed: run ./harness/review_with_codex.sh close $id" >&2
     return 1
   fi
-  doc_repair_tree "$id" begin
 }
 # $1 = id, $2 = the failures (doc gate, owed fragment). REPAIR_DOC / REPAIR_FRAG say
 # what to fix.
@@ -513,6 +513,13 @@ doc_repair_loop() {
         "completes $(repair_what), then: ./harness/review_with_codex.sh close $id" >&2
       return 1
     fi
+    # In a pair the documenter may have clashed: it does not run again over that.
+    if ! pair_reserve "$id"; then
+      attempt_end close "$id" fail "the pair of parallel lines refused it"
+      fail "no repair of $(repair_what) of $id, and nothing committed. Once that is solved:" \
+        "./harness/review_with_codex.sh doc $id" >&2
+      return 1
+    fi
     why="$R_DOC"; [ -n "$REPAIR_DOC" ] || why="$R_FRAG"
     attempt_end close "$id" fail "$why"
     attempt_begin close "$id" || return 1
@@ -533,6 +540,14 @@ doc_repair_loop() {
       return 1
     fi
   done
+}
+# In a pair, origin has what the close of $1 is about to commit.
+close_reserve() {
+  pair_reserve "$1" && return 0
+  CLOSE_WHY="the pair of parallel lines refused it"
+  fail "nothing committed for $1. Once that is solved:" \
+    "./harness/review_with_codex.sh close $1" >&2
+  return 1
 }
 # Commit a close: the documenter's message, only with the check green.
 close_commit() {
@@ -572,6 +587,8 @@ close_commit() {
       "./harness/review_with_codex.sh doc $id" >&2
     return 1
   fi
+  # With what the documenter wrote, before the long check.
+  close_reserve "$id" || return 1
   log="$(new_log close)"
   if ! run_check_recorded "$log"; then
     CLOSE_WHY="check red after the close"
@@ -582,6 +599,7 @@ close_commit() {
   # The check itself may rewrite files: the approval must still cover what is staged.
   CLOSE_WHY="the check changed what the approval covers"
   code_gate_fresh "$id" || return 1
+  close_reserve "$id" || return 1  # nor may they be files of the other line of a pair
   # Stage only the subtask's manifest (issue #40): a foreign path in the tree or the
   # index blocks the close with its reason; the manifest is never widened.
   local scope_py="$HARNESS_DIR/_close_scope.py" scope
@@ -678,6 +696,10 @@ pair_dropped() {
   [ -z "$3" ] || in_pair drop "$1" >/dev/null 2>&1 ||
     warn "the PR of the pair stays reserved for $1; $2" >&2
 }
+# The footprint of the line of $1 (a task, an issue or a subtask): it clashes with nothing of
+# the other line, and origin has it before Codex runs or anything is committed. Outside a
+# pair it does and prints nothing. The PR does the same in `ready`.
+pair_reserve() { python3 "$HARNESS_DIR/_parallel_pair.py" reserve "$1"; }
 # The state of the PR of branch $1 (OPEN, MERGED, CLOSED; empty: none or unknown).
 pr_state() { "$GH" pr view "$1" --json state --jq .state 2>/dev/null; }
 # The number of the open PR of branch $1, empty when none is seen.
@@ -1013,8 +1035,10 @@ esac
 [ -z "$MODE_FILE" ] || [ -f "$MODE_FILE" ] || { echo "mode prompt not found: $MODE_FILE" >&2; exit 1; }
 
 MIGRATE_PY="$HARNESS_DIR/_migrate_replan.py"
+SKIPPED_STEP=""  # the question of the task gate about the tasks that a pair skips
 REPLAN_SNAP=""; REPAIR=""; DOC_FAILS=""; FRAG_FAILS=""; REPAIR_DOC=""; REPAIR_FRAG=""
-# Preconditions: never review a step whose prerequisite is not approved yet.
+# Preconditions: never review a step whose prerequisite is not approved yet. In a pair of
+# parallel lines the last one is pair_reserve: a clash refuses the gate, and writes nothing.
 case "$PHASE" in
   # The roadmap waits for an approved, intact docs/stack.md (issue #115).
   roadmap) python3 "$HARNESS_PY" roadmap-ready || exit 1
@@ -1025,10 +1049,13 @@ case "$PHASE" in
   releases) python3 "$HARNESS_DIR/_parallel_lock.py" gate releases || exit 1
            python3 "$HARNESS_DIR/_releases.py" ready || exit 1 ;;
   phase)   python3 "$HARNESS_PY" phase-ready "$ID" || exit 1 ;;
-  task)    python3 "$HARNESS_PY" task-ready "$ID" && python3 "$HARNESS_DIR/_parallel_task.py" claim "$ID" || exit 1 ;;
-  task-close)  python3 "$HARNESS_PY" task-close-ready "$ID" || exit 1 ;;
+  task)    python3 "$HARNESS_PY" task-ready "$ID" && pair_reserve "$ID" || exit 1
+           SKIPPED_STEP="$(python3 "$HARNESS_DIR/_parallel_pair.py" skipped "$ID")" || exit 1
+           [ -z "$SKIPPED_STEP" ] || SKIPPED_STEP=$'\n\n'"$SKIPPED_STEP"
+           python3 "$HARNESS_DIR/_parallel_task.py" claim "$ID" || exit 1 ;;
+  task-close)  python3 "$HARNESS_PY" task-close-ready "$ID" && pair_reserve "$ID" || exit 1 ;;
   phase-close) python3 "$HARNESS_PY" phase-close-ready "$ID" || exit 1 ;;
-  issue)   python3 "$HARNESS_PY" issue-ready "$ID" || exit 1 ;;
+  issue)   python3 "$HARNESS_PY" issue-ready "$ID" && pair_reserve "$ID" || exit 1 ;;
   doc)     if project_sync_busy; then
              fail "a project-sync is running in this checkout: retry when it ends:" \
                "./harness/review_with_codex.sh doc $ID" >&2
@@ -1050,8 +1077,10 @@ case "$PHASE" in
                "./harness/review_with_codex.sh close $ID (the doc gate would regenerate" \
                "it; to get a new one, the human removes it first)" >&2
              exit 1
-           fi ;;
-  plan)    python3 "$HARNESS_PY" subtask-ready "$ID" || exit 1
+           fi
+           pair_reserve "$ID" || exit 1
+           [ -z "$REPAIR" ] || doc_repair_tree "$ID" begin || exit 1 ;;
+  plan)    python3 "$HARNESS_PY" subtask-ready "$ID" && pair_reserve "$ID" || exit 1
            python3 "$MIGRATE_PY" ready "$ID" || exit 1
            if [ -f "progress/acceptance_$ID.sha256" ]; then  # a re-plan (issue #125)
              REPLAN_SNAP="$(python3 "$HARNESS_DIR/_oracle.py" replan-snapshot "$ID")" ||
@@ -1508,7 +1537,7 @@ Test suite: this sandbox cannot run it (local sockets are blocked).
 Do NOT run \`make check\`, \`make verify\`, the tests or anything that runs them.
 The harness ran \`$CHECK_CMD\` outside the sandbox just before this session:
 exit code $CHECK_RC, full output in $CHECK_LOG.
-That result is the one AGENTS.md step 1 asks for.$ASSUME_STEP$CLOSE_STEP$POLICY_STEP$REPLAN_STEP
+That result is the one AGENTS.md step 1 asks for.$ASSUME_STEP$CLOSE_STEP$POLICY_STEP$REPLAN_STEP$SKIPPED_STEP
 
 Respect your role's output contract (write the verdict/result to the indicated
 progress/ file and return a single reference line).

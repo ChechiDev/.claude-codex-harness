@@ -53,7 +53,9 @@ Commands:
   issue-of <id>          print the issue id of issue subtask <id> (exit 1 for a task leaf)
   issue-field <ISS-n> <key>  print a field of issue ISS-n (type, priority, interrupts…)
                          (these gates also ask origin: a live parallel pair closes some of
-                         them and orders its two task-closes, see _parallel_lock.py)
+                         them and orders its two task-closes, see _parallel_lock.py; the
+                         files of a line are checked and reserved by the next step of its
+                         gate, `_parallel_pair.py reserve`: these commands only read)
   verdict <file>         print the verdict of a Codex review file (empty if none)
   branch <N.M|ISS-n>     print the task branch (harness.toml [git] branch) or issue branch
   branch-of <id>         print the branch of the task or issue that leaf <id> belongs to

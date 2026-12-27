@@ -30,7 +30,7 @@ import re
 import subprocess
 import sys
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import _close_scope
@@ -66,6 +66,8 @@ GLOBAL_PATHS = (
     "docs/releases.md",
     "progress/parallel.json",
 )
+# Any close may edit these: a real conflict is solved in `parallel-update`, not refused here.
+SHARED_DOCS = frozenset({"docs/architecture.md", "docs/conventions.md"})
 GLOBAL_NAMES = frozenset(
     {
         "pyproject.toml",
@@ -600,6 +602,15 @@ def _touching(paths: frozenset[str], others: frozenset[str]) -> list[str]:
     return sorted(p for p in paths if any(_overlap(p, o) for o in others))
 
 
+def _without_shared_docs(data: LineData) -> LineData:
+    """<data> as C4 and C5 compare it with the other line."""
+    footprint, context = (
+        frozenset(p for p in paths if _path(p) not in SHARED_DOCS)
+        for paths in (data.footprint, data.context)
+    )
+    return replace(data, footprint=footprint, context=context)
+
+
 def _is_global(rel: str) -> bool:
     return not GLOBAL_NAMES.isdisjoint(_path(rel).split("/")) or any(
         _overlap(rel, known) for known in GLOBAL_PATHS
@@ -616,7 +627,7 @@ def _shared_files(first: LineData, second: LineData) -> list[Refusal]:
     return [
         Refusal(
             f"{one.line} and {two.line} both touch {', '.join(paths)}",
-            "re-plan one so their files do not overlap, or run them one at a time",
+            "take them out of one (undo the change, or re-plan it), or run them one at a time",
         )
     ]
 
@@ -676,6 +687,7 @@ def _sealed_and_global(data: LineData, facts: PlanFacts) -> list[Refusal]:
 
 def clash_problems(first: LineData, second: LineData, facts: PlanFacts) -> list[Refusal]:
     """Rules C4-C7, always in both directions. Pure: it reads and writes nothing."""
+    first, second = _without_shared_docs(first), _without_shared_docs(second)
     return [
         *_shared_files(first, second),
         *_needs(first, second, facts),
@@ -767,13 +779,18 @@ def complete_in_main() -> frozenset[str]:
         raise ParallelError(f"cannot read the plan of origin/main: {exc!r}") from exc
 
 
-def plan_facts(running: str, new: str, sealed: frozenset[str]) -> PlanFacts:
-    """<sealed> is `sealed_among` both footprints."""
+def skipped_tasks(pair: Pair) -> list[_harness.Item]:
+    """The tasks that <pair> jumps over and nobody has closed yet, in the order of the plan."""
     try:
-        pid = str((_harness._task(running) or _harness._task(new) or {}).get("phase"))
-        skipped = frozenset(t for t in _skipped(Pair(running, new)) if not _closed(t, pid))
+        tasks = [task for tid in _skipped(pair) if (task := _harness._task(tid))]
+        return [task for task in tasks if not _closed(str(task["id"]), str(task["phase"]))]
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise ParallelError(f"cannot read the skipped tasks: {exc!r}") from exc
+
+
+def plan_facts(running: str, new: str, sealed: frozenset[str]) -> PlanFacts:
+    """<sealed> is `sealed_among` both footprints."""
+    skipped = frozenset(str(task["id"]) for task in skipped_tasks(Pair(running, new)))
     return PlanFacts(complete_in_main(), skipped, sealed)
 
 
