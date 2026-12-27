@@ -42,6 +42,8 @@ class Command:
     stdin: list[str] = field(default_factory=list)  # here-doc / here-string bodies
     # per body: Bash expands `$…` and backticks in it (unquoted here-doc, here-string)
     stdin_expands: list[bool] = field(default_factory=list)
+    # the `( … )` it is in, outermost first: two commands in the same one share its number
+    subshell: tuple[int, ...] = ()
 
 
 def _respell(part: Part) -> str:
@@ -148,6 +150,7 @@ class Lexer:
         self.i = 0
         self.commands: list[Command] = [Command()]
         self.unsure = False  # a construct read differently from Bash (fail closed)
+        self.subshells: list[int] = []  # the open `(`, each by its position
         # (command, delimiter, strip tabs, body expands)
         self.heredocs: list[tuple[Command, str, bool, bool]] = []
 
@@ -327,6 +330,13 @@ class Lexer:
             cmd.stdin_expands.append(expands)
         self.heredocs.clear()
 
+    def _next_command(self, separator: str) -> None:
+        if separator == "(":
+            self.subshells.append(self.i)
+        elif separator == ")":
+            self.subshells = self.subshells[:-1]
+        self.commands.append(Command(subshell=tuple(self.subshells)))
+
     def run(self) -> list[Command]:
         text = self.text
         while self.i < len(text):
@@ -338,12 +348,12 @@ class Lexer:
                 self.i = len(text) if end < 0 else end
             elif ch == "\n":
                 self.i += 1
-                self.commands.append(Command())
+                self._next_command(ch)
                 if self.heredocs:
                     self._read_heredocs()
             elif ch in SEPARATORS:
                 self.i += 1
-                self.commands.append(Command())
+                self._next_command(ch)
             elif ch == "&" or (ch in REDIRECT_START and text[self.i + 1 : self.i + 2] != "("):
                 self._redirect()
             else:

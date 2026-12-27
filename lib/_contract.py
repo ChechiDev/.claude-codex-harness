@@ -47,6 +47,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _oracle  # noqa: E402
+import _parallel_lock  # noqa: E402
 from _status import say  # noqa: E402
 
 Inventory = dict[str, str]
@@ -756,6 +757,9 @@ COMMANDS = {
     "contract-approve": contract_approve,
 }
 
+# They decide or change what is sealed for every line: closed during a parallel pair (C8).
+RESEALING = ("baseline-create", "baseline-seal", "contract-review", "contract-approve")
+
 
 def main(argv: list[str]) -> int:
     os.chdir(ROOT)
@@ -764,7 +768,10 @@ def main(argv: list[str]) -> int:
     if command is None:
         print(__doc__, file=sys.stderr)
         return 2
-    return int(command(rest))
+    problems = _parallel_lock.gate_problems(cmd) if cmd in RESEALING else []
+    for problem in problems:
+        say("FAIL", problem)
+    return 1 if problems else int(command(rest))
 
 
 if __name__ == "__main__":

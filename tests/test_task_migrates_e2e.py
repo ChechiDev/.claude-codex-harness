@@ -153,11 +153,23 @@ def _phase_01_done(project: Installed) -> None:
         _write(project, f"progress/{name}", f"# Review\n\n**Verdict:** {verdict}\n{matrix}")
 
 
+def _no_open_prs(gh: Path) -> None:
+    """The task gate reads the open PRs of `origin` (claim): answer `gh pr list` with none."""
+    gh.write_text(
+        gh.read_text().replace(
+            'if [ "$1 $2" = "pr view" ]',
+            'if [ "$1 $2" = "pr list" ]; then echo "[]"; exit 0; fi\nif [ "$1 $2" = "pr view" ]',
+            1,
+        )
+    )
+
+
 def _setup(tmp_path: Path) -> tuple[Installed, dict[str, str]]:
     """Phase 01 done and committed; phase 02 approved; task 2.1 gated (real gate)."""
     project = install_project(tmp_path, "python")
     env = fake_tools(project, tmp_path, ORACLE2, _oracle("2.1.1", "Hi"), SPEC2)
     (tmp_path / "fakebin" / "codex").write_text(MIGRATING_CODEX)
+    _no_open_prs(tmp_path / "fakebin" / "gh")
     env["I0_PR_OWNER"] = "2.1"
     stack_step(project, env)
     _phase_01_done(project)

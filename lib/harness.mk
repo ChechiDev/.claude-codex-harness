@@ -58,6 +58,8 @@ status-export:
 # with HARNESS_CHECK_LOCK_HELD=1, which runs the body without locking again.
 # No -o: the lock fd is inherited, so it stays held while any child of the check
 # still runs, even if the flock process itself dies.
+# A red direct run drops the green record (harness-check.ok, .log): a tree seen red is
+# never reused as green. A run of run_check.sh keeps or drops it itself.
 HARNESS_CHECK_LOCK_TIMEOUT ?= 1800
 
 check:
@@ -80,6 +82,8 @@ check:
 	  $(MAKE) --no-print-directory check; rc=$$?; \
 	if [ $$rc -eq 75 ]; then \
 	  echo "make check: timed out after $(HARNESS_CHECK_LOCK_TIMEOUT)s waiting for $$lock (another check is running; HARNESS_CHECK_LOCK_TIMEOUT sets the wait)" >&2; \
+	elif [ $$rc -ne 0 ] && [ -z "$${HARNESS_RUN_CHECK:-}" ]; then \
+	  rm -f -- "$${lock%.lock}.ok" "$${lock%.lock}.log"; \
 	fi; \
 	exit $$rc
 
@@ -123,3 +127,31 @@ project-sync:
 .PHONY: project-init
 project-init:
 	@python3 -B harness/project_init.py $(PROJECT_INIT_FLAGS)
+
+# A pair of parallel lines (docs: WORKFLOW.md "A pair of parallel lines"):
+#   make parallel-start T=1.5 [FOR=<login>] start the second line: worktree, pair, session
+#   make parallel-join T=1.5                take your line of a pair: worktree, session
+#     (T=ISS-14 in both: an issue, which they also claim)
+#   make parallel-update                    merge origin/main into the branch of this line
+#   make parallel-update SHOW=1             show the resolution of its conflicts, and its print
+#   make parallel-update APPROVED=<print>   commit exactly that, if make check is green
+#   make parallel-release [ABANDON=1.5]     release a pair that is over, or give up a line
+#     (ABANDON=ISS-14 also gives up a `now` issue that pauses a task of the pair)
+# The program reads the variables from the environment (make exports the ones of its
+# command line) and checks them: no value goes through the shell of a recipe, and a
+# SHELL= or a PYTHONPATH= on the command line does not run them.
+.PHONY: parallel-start parallel-join parallel-update parallel-release
+parallel-start parallel-join parallel-update parallel-release: override SHELL := /bin/sh
+parallel-start parallel-join parallel-update parallel-release: override .SHELLFLAGS := -c
+
+parallel-start:
+	@python3 -B -E -s harness/_parallel_launch.py make
+
+parallel-join:
+	@python3 -B -E -s harness/_parallel_launch.py make-join
+
+parallel-update:
+	@python3 -B -E -s harness/_parallel_update.py make
+
+parallel-release:
+	@python3 -B -E -s harness/_parallel_update.py make-release

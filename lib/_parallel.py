@@ -30,7 +30,7 @@ import re
 import subprocess
 import sys
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import _close_scope
@@ -39,9 +39,14 @@ import _contract
 import _harness
 import _issue
 import _oracle
+import _parallel_lock
 import _parallel_registry
 import _plan_lint
 import sync_plan
+from _parallel_lock import SHARED_DOCS
+from _parallel_lock import Refusal as Refusal
+from _parallel_lock import overlap as _overlap
+from _parallel_lock import plain_path as _path
 from _status import say
 
 REGISTRY_REF = _parallel_registry.REF
@@ -86,15 +91,6 @@ GLOBAL_NAMES = frozenset(
 
 class ParallelError(Exception):
     """Something that has to be read cannot be: refuse, never assume it is empty."""
-
-
-@dataclass(frozen=True)
-class Refusal:
-    reason: str
-    action: str
-
-    def __str__(self) -> str:
-        return f"parallel: {self.reason} → {self.action}"
 
 
 class Refused(Exception):
@@ -251,14 +247,16 @@ class Branches:
 
 def live_lines(origin: Origin, branches: Branches) -> dict[str, list[str]]:
     """Every line open in origin, with what shows it. By identity: the claim and the PR of
-    a line of the pair are that line. Whoever takes a place (a pair, a join, a claim)
-    writes its own ref first and then looks here: if there are more than two, it takes its
-    ref back. Of two that write at once, at least one sees the other."""
+    a line of the pair are that line, and those of the issue that pauses a task are the
+    task. Whoever takes a place (a pair, a join, a claim) writes its own ref first and then
+    looks here: if there are more than two, it takes its ref back. Of two that write at once,
+    at least one sees the other."""
     found = [(line.id, "pair") for line in origin.pair.lines] if origin.pair else []
     found += [(line, "claim") for line in origin.claimed_lines()]
     found += [(owner, "open PR") for head in origin.pr_heads if (owner := branches.owner(head))]
     lines: dict[str, list[str]] = {}
-    for line, proof in found:
+    for name, proof in found:
+        line = origin.pair.place_of(name) if origin.pair else name
         if proof not in lines.setdefault(line, []):
             lines[line].append(proof)
     return lines
@@ -328,7 +326,22 @@ def _has_specs(tid: str) -> bool:
     )
 
 
-def _check_new_task(tid: str, origin: Origin, branches: Branches) -> list[Refusal]:
+def _check_new_branch(line: str, origin: Origin, branches: Branches) -> list[Refusal]:
+    """Somebody has work on <line>, in this clone or in origin."""
+    local = _git_out("for-each-ref", HEADS_PREFIX, "--format=%(refname:short)").split()
+    branch = branches.of_task(line, local + origin.branches())
+    if not branch:
+        return []
+    kind = "issue" if _harness.RE_ISSUE_ID.match(line) else "task"
+    return [
+        Refusal(
+            f"{kind} {line} already has a branch ({branch})",
+            f"delete it (local and origin) or pick another {kind}",
+        )
+    ]
+
+
+def _check_new_task(tid: str, origin: Origin) -> list[Refusal]:
     problems = []
     if tid in origin.claimed_lines():
         problems.append(
@@ -337,15 +350,6 @@ def _check_new_task(tid: str, origin: Origin, branches: Branches) -> list[Refusa
     if _has_specs(tid):
         problems.append(
             Refusal(f"task {tid} already has subtask specs", "it was started: pick another task")
-        )
-    local = _git_out("for-each-ref", HEADS_PREFIX, "--format=%(refname:short)").split()
-    branch = branches.of_task(tid, local + origin.branches())
-    if branch:
-        problems.append(
-            Refusal(
-                f"task {tid} already has a branch ({branch})",
-                "delete it (local and origin) or pick another task",
-            )
         )
     return problems
 
@@ -391,7 +395,9 @@ def check_shape(pair: Pair, origin: Origin, branches: Branches) -> list[Refusal]
     if len(tasks) == 2:
         problems += _check_phase(pair)
     if pair.new in tasks and _harness._task(pair.new) is not None:
-        problems += _check_new_task(pair.new, origin, branches)
+        problems += _check_new_task(pair.new, origin)
+    if pair.new in issues or _harness._task(pair.new) is not None:
+        problems += _check_new_branch(pair.new, origin, branches)
     owners = {branches.owner(head) for head in origin.pr_heads}
     problems += [
         Refusal(f"{line} already has an open PR", "merge or close it first")
@@ -414,7 +420,19 @@ def _claim_token(oid: str) -> str:
 def _check_running_issue(n: int, origin: Origin) -> list[Refusal]:
     claim = _issue._load_claim(n)
     if claim and claim.get("releasing"):
-        return [Refusal(f"issue ISS-{n} is being released", f"finish it: make issue-release N={n}")]
+        return [
+            Refusal(
+                f"issue ISS-{n} is being released", f"finish it: ./harness/issue.sh release {n}"
+            )
+        ]
+    paused = claim.get("interrupts") if claim else None
+    if paused:
+        return [
+            Refusal(
+                f"ISS-{n} interrupted {paused}, which would be a third line",
+                "finish the issue alone and go back to that task",
+            )
+        ]
     oid = origin.refs.get(f"{CLAIM_PREFIX}ISS-{n}")
     if claim and oid and claim.get("token") == _claim_token(oid):
         return []
@@ -430,7 +448,9 @@ def _check_new_issue(n: int, origin: Origin, owner: str) -> list[Refusal]:
     if f"ISS-{n}" in origin.claimed_lines():
         return [Refusal(f"issue ISS-{n} is already claimed", "pick another issue or release it")]
     try:
-        _issue._check_startable(_issue._view(n), owner or _issue._me())
+        issue = _issue._view(n)
+        _issue._check_startable(issue, owner or _issue._me())
+        _issue.issue_type(issue["labels"])
     except _issue.IssueError as exc:
         return [Refusal(str(exc), "fix it or pick another issue")]
     return []
@@ -601,20 +621,17 @@ class PlanFacts:
     sealed: frozenset[str]  # I4/I5 sealed inputs that the footprints could touch
 
 
-def _path(rel: str) -> str:
-    """Comparable form of a path; "" is the whole project."""
-    norm = posixpath.normpath(rel)
-    return "" if norm == "." else norm
-
-
-def _overlap(one: str, other: str) -> bool:
-    """The same path, or one inside the other (git gives a nested repository as `x/`)."""
-    a, b = _path(one), _path(other)
-    return a == b or not a or not b or a.startswith(f"{b}/") or b.startswith(f"{a}/")
-
-
 def _touching(paths: frozenset[str], others: frozenset[str]) -> list[str]:
     return sorted(p for p in paths if any(_overlap(p, o) for o in others))
+
+
+def _without_shared_docs(data: LineData) -> LineData:
+    """<data> as C4 and C5 compare it with the other line."""
+    footprint, context = (
+        frozenset(p for p in paths if _path(p) not in SHARED_DOCS)
+        for paths in (data.footprint, data.context)
+    )
+    return replace(data, footprint=footprint, context=context)
 
 
 def _is_global(rel: str) -> bool:
@@ -633,7 +650,7 @@ def _shared_files(first: LineData, second: LineData) -> list[Refusal]:
     return [
         Refusal(
             f"{one.line} and {two.line} both touch {', '.join(paths)}",
-            "re-plan one so their files do not overlap, or run them one at a time",
+            "take them out of one (undo the change, or re-plan it), or run them one at a time",
         )
     ]
 
@@ -693,6 +710,7 @@ def _sealed_and_global(data: LineData, facts: PlanFacts) -> list[Refusal]:
 
 def clash_problems(first: LineData, second: LineData, facts: PlanFacts) -> list[Refusal]:
     """Rules C4-C7, always in both directions. Pure: it reads and writes nothing."""
+    first, second = _without_shared_docs(first), _without_shared_docs(second)
     return [
         *_shared_files(first, second),
         *_needs(first, second, facts),
@@ -702,34 +720,11 @@ def clash_problems(first: LineData, second: LineData, facts: PlanFacts) -> list[
     ]
 
 
-def _link_hop(path: str, root: str) -> tuple[str, str] | None:
-    """(the first symlink on <path>, the path it leads to), None when there is none."""
-    parts = path.split("/")
-    for i in range(1, len(parts) + 1):
-        link = "/".join(parts[:i])
-        if link != ".." and os.path.islink(link):
-            target = os.path.join(os.path.dirname(link), os.readlink(link), *parts[i:])
-            return link, os.path.relpath(os.path.abspath(target), root)
-    return None
-
-
-def _real_names(path: str, every_link: bool) -> set[str]:
-    """<path> and what it is when symlinks lead to it. <every_link> adds the links on the
-    way (retargeting one changes what is read); without it, only those it is itself."""
-    root = os.path.realpath(os.curdir)
-    names, current = {path}, _path(path)
-    for _ in range(40):
-        hop = _link_hop(current, root)
-        if hop is None:
-            return names | {current or "."}
-        if every_link or hop[0] == current:
-            names.add(hop[0])
-        current = hop[1]
-    raise ParallelError(f"{path} goes through too many symlinks")
-
-
 def _with_link_targets(paths: Iterable[str], every_link: bool = False) -> frozenset[str]:
-    return frozenset(name for path in paths for name in _real_names(path, every_link))
+    try:
+        return _parallel_lock.with_link_targets(paths, every_link)
+    except _parallel_registry.RegistryError as exc:
+        raise ParallelError(exc.reason) from exc
 
 
 def _context_paths(text: str) -> list[str]:
@@ -807,12 +802,18 @@ def complete_in_main() -> frozenset[str]:
         raise ParallelError(f"cannot read the plan of origin/main: {exc!r}") from exc
 
 
-def plan_facts(running: str, new: str, sealed: frozenset[str]) -> PlanFacts:
-    """<sealed> is `sealed_among` both footprints."""
+def skipped_tasks(pair: Pair) -> list[_harness.Item]:
+    """The tasks that <pair> jumps over and nobody has closed yet, in the order of the plan."""
     try:
-        skipped = frozenset(_skipped(Pair(running, new)))
+        tasks = [task for tid in _skipped(pair) if (task := _harness._task(tid))]
+        return [task for task in tasks if not _closed(str(task["id"]), str(task["phase"]))]
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise ParallelError(f"cannot read the skipped tasks: {exc!r}") from exc
+
+
+def plan_facts(running: str, new: str, sealed: frozenset[str]) -> PlanFacts:
+    """<sealed> is `sealed_among` both footprints."""
+    skipped = frozenset(str(task["id"]) for task in skipped_tasks(Pair(running, new)))
     return PlanFacts(complete_in_main(), skipped, sealed)
 
 
@@ -882,14 +883,16 @@ def problems_of(pair: Pair) -> list[Refusal]:
 
 
 def _skipped(pair: Pair) -> list[str]:
-    """Pending tasks of the phase before the higher member, outside the pair."""
+    """Tasks of the phase before the higher member, outside the pair, that this branch does
+    not show as closed: what `validate` will ask the ledger about, offline. One that is
+    closed only in origin/main is here too, until this branch has that merge."""
     tasks = [_harness._task(line) for line in pair.lines]
     if tasks[0] is None or tasks[1] is None:
         return []
     pid = str(tasks[0]["phase"])
     ordered = [str(t["id"]) for t in _harness.phase_tasks(pid)]
     last = max(ordered.index(line) for line in pair.lines)
-    return [t for t in ordered[:last] if t not in pair.lines and not _closed(t, pid)]
+    return [t for t in ordered[:last] if t not in pair.lines and not _harness.task_closed(t, pid)]
 
 
 def check(pair: Pair) -> int:
@@ -911,7 +914,11 @@ def _problems_in(exc: Exception) -> tuple[Refusal, ...]:
     if isinstance(exc, _parallel_registry.RegistryError):
         return (Refusal(exc.reason, exc.action),)
     if isinstance(exc, ParallelError | _issue.IssueError | _config.ConfigError):
-        return (Refusal(" ".join(str(exc).split()), "fix it and retry"),)
+        text = " ".join(str(exc).split())
+        reason, _, action = text.removeprefix("parallel: ").rpartition(" → ")
+        if reason and text.startswith("parallel: "):  # a rule of the pair, seen by the lane
+            return (Refusal(reason, action),)
+        return (Refusal(text, "fix it and retry"),)
     return (Refusal(f"cannot read the project state: {exc!r}", "fix it and retry"),)
 
 

@@ -70,6 +70,7 @@ OTHER_PROTECTED = (
     ".harness/templates.json",
     # RE_CODEX_OWNED's .git/harness-* (verdict slots, attempt ledger, supersede tickets).
     ".git/harness-check.ok",
+    ".git/harness-check.log",
     ".git/harness-verdict/review_1.1.1.md",
 )
 # What Claude writes itself with Edit/Write: a deny rule here breaks the workflow.
@@ -174,6 +175,10 @@ def test_no_general_purpose_command_is_excluded() -> None:
         "harness/",
         "make issue",
         "make plan",
+        "make parallel-start",
+        "make parallel-join",
+        "make parallel-update",
+        "make parallel-release",
         "python3 harness/_contract.py contract-propose",
         "python3 harness/_oracle.py contract-propose",
         "python3 harness/_oracle.py replan-history ",
@@ -532,6 +537,21 @@ def test_filesystem_isolation_switched_off_warns(tmp_path: Path) -> None:
 # writer fails this test until it is classified.
 
 RUN_BY_CLAUDE: dict[str, tuple[str, ...]] = {
+    # register/join commit the ledger (progress/parallel.json)
+    "_parallel_launch.py": (
+        "make parallel-start T=1.5",
+        "make parallel-start T=1.5 FOR=bea",
+        "make parallel-join T=1.5",
+        "make parallel-start T=ISS-14",
+        "make parallel-join T=ISS-14",
+    ),
+    "_parallel_ledger.py": ("make parallel-start T=1.5", "make parallel-join T=1.5"),
+    "_parallel_update.py": (
+        "make parallel-update",
+        "make parallel-update SHOW=1",
+        f"make parallel-update APPROVED={'0' * 40}",
+        "make parallel-release",
+    ),
     "review_with_codex.sh": ("./harness/review_with_codex.sh plan 1.1.1",),
     "_issue.py": (
         "harness/issue.sh new",
@@ -559,10 +579,6 @@ NOT_IN_CLAUDES_SANDBOX: dict[str, str] = {
     "_legacy.py": "human-run (legacy_inventory.sh create/review/seal are denied)",
     "_migrate.py": "human-run install.sh --migrate",
     "_migrate_replan.py": "run by the plan gate (excluded); its history retry is the human's",
-    # Only `_parallel_pair.py register/join/release` calls it, and no make target or
-    # launcher runs that yet. Step 11 (`make parallel-*`, which Claude may run) must
-    # move it to RUN_BY_CLAUDE with its sandbox.excludedCommands entry in settings.json.
-    "_parallel_ledger.py": "no command Claude runs reaches it until step 11",
     "_pr.py": "run by review_with_codex.sh pr / close (excluded)",
     # Claude also runs `python3 harness/_resume.py` (WORKFLOW.md): that only reads; the
     # attempt ledger it keeps is written under .git/harness-*, by the excluded gates.
@@ -581,7 +597,8 @@ NOT_IN_CLAUDES_SANDBOX: dict[str, str] = {
     "project_init.py": "human-run make project-init (asks; gh needs network)",
     "_verdict.py": "run by review_with_codex.sh (excluded); a sealer for Claude",
     "check.sh": "reads only",
-    "run_check.sh": "writes $TMPDIR and .git/harness-check.ok, never progress/",
+    "run_check.sh": "writes $TMPDIR and .git/harness-check.{ok,log}, never progress/",
+    "_green_seal.py": "run by run_check.sh; writes .git/harness-check.log, never progress/",
 }
 # A coarse net, not a proof: it over-includes (then classify the script as not a
 # writer) rather than miss one. Python: any open/write/rename/dump; shell: any

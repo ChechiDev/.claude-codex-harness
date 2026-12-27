@@ -46,7 +46,9 @@ closes (single commit). The `implementer` (Claude subagent) writes the code.
   task gate. Stop for the user's OK at each level.
 - ✅ With `[project]` in `harness.toml` the gates mirror the plan into its GitHub
   Project themselves; a `[WARN] project-sync` line never changes a gate's verdict:
-  report it, the user runs `make project-sync`.
+  report it, the user runs `make project-sync`. A phase card is shared by every clone:
+  a sync adds its finished tasks to the checklist and never unticks or counts fewer for
+  what it cannot see; the full count arrives once a checkout has merged the work.
 - ✅ After the last subtask of a task: task-close gate (`TASK_CLOSE_APPROVED`, needed
   by the next task's kickoff); after the last task of a phase: phase-close gate
   (`PHASE_CLOSE_APPROVED`, needed by the next phase's breakdown). Any gap blocks.
@@ -167,6 +169,124 @@ claude-planner subagents keep the model of their own frontmatter, unless the use
 approves Opus for the implementer after 2 `code` gate rejections (see "Model
 routing").
 
+### A pair of parallel lines
+
+Two tasks, or a task and an issue, may run at the same time as a **pair**, only when the
+human asks for it. Origin keeps the pair (`refs/harness/parallel`): its two lines, with their owner,
+branch and worktree. Every command below refuses with one line, `[FAIL] parallel: <reason>
+→ <what to do>`; without a pair, or without an `origin` remote, it changes nothing.
+
+`make parallel-start T=N.M` (in the worktree of the task in progress) starts the second
+line on this machine: it checks the pair, makes the worktree `<repo>-N.M` next to the
+repository, installs the harness there, registers the pair, creates the branch from
+`origin/main` and opens its session (a herdr tab, or it prints the command to run). With
+`FOR=<login>` of another person it only reserves the place for them. Run again after a
+crash, it goes on; a step that fails removes the worktree and branch it made, unless
+origin may already have their token. A reserved place that nobody takes is given up with
+`make parallel-release ABANDON=N.M`.
+
+`make parallel-join T=N.M` (in your clone) takes a line that is already registered: one
+reserved for you, or an abandoned one to do again, on a new branch from `origin/main`. It
+does what `parallel-start` does on that machine, with the same rollback. It refuses the
+machine of the other line unless `[parallel] tests = "isolated"` in `harness.toml`. In both
+commands one run at a time works on the worktree of a line; a second one waits.
+
+**Each line keeps its files in origin.** In a pair, every gate (`task`, `issue`, `plan`,
+`doc`, `close`, `task-close`) and the PR first look at what the line really touches: the
+`files:` of all its subtasks plus everything changed in its worktree, committed or not. They
+refuse, before Codex runs or anything is committed, when the two lines touch the same file,
+one depends on or reads what the other changes, or a line touches what is sealed or global
+(`pyproject.toml`, `harness.toml`, a lock file…). Otherwise that list goes to origin in the
+same step, so a wider `files:` is reserved before anybody works on it. If origin cannot be
+read, the gate refuses. After a clash the leader explains it and the **human** chooses: re-plan
+one line, undo the change that nobody planned, or wait for the merge of the other line. The
+task gate also gives Codex the goals of the tasks that the pair skips, to confirm that the
+line needs none of them. `docs/architecture.md` and `docs/conventions.md` are the exception:
+both lines may change them, and `make parallel-update` brings the two versions together.
+
+`make parallel-update` merges `origin/main` into the branch of the line whose worktree it
+runs in (a merge commit, never a rebase). It is what a line needs when the other one was
+merged: the task-close and the PR of the second line do not pass before it.
+
+- **What the harness derives is solved by it:** the index of `docs/plan/PLAN.md` and
+  `feature_list.json` are generated again, `progress/current.md` stays as in this branch,
+  `progress/history.md` and `progress/parallel.json` keep the entries of both. With
+  nothing else in conflict it commits the merge and runs `make check`. If that is red the
+  merge stays: fix it in the line and run `make parallel-update` again, which checks again.
+- **Something sealed in conflict** (a spec or anything in `docs/plan/`, an oracle or its
+  seals, a test selection or lint/type/build input, `docs/stack.md`, `harness.toml`): the
+  merge is undone. Nobody solves it by hand: the leader guides the re-plan of the line
+  that is not merged, by its gate, and then the update runs again.
+- **Any other conflict** stops with the merge half done. The leader explains both versions
+  of each file and asks the human, **one conflict at a time**; Claude writes what the
+  human chose, only in those files. Then:
+  1. `make parallel-update SHOW=1` stages them and prints the whole index against HEAD
+     (the solved files, and everything else the merge brings) and its **print**, which
+     names that tree and its two parents.
+  2. The human reads it. If they approve it, `make parallel-update APPROVED=<print>`
+     checks that the index and the files still are exactly that, the seals, the plan and
+     `make check`, and only then commits that tree. Claude never runs it without that
+     approval, and never commits the merge.
+  3. A red `make check` commits nothing: solve those files again, and back to 1.
+
+  `git merge --abort` (the human) gives the update up at any moment before the commit.
+
+A command that died half way is run again: it goes on from where it was. If `make` itself
+stops because the project `Makefile` is in conflict, the human runs it as
+`make -f harness/harness.mk parallel-update`.
+
+`make parallel-release` deletes the pair from origin once **both** lines are closed in
+`origin/main`; `make parallel-update` does it too when it finds them closed, from any
+clone. `make parallel-release ABANDON=<line>` gives a line up: only the human decides it.
+
+**An issue in a pair.** `T=ISS-<n>` starts or joins a queued issue in the same way; two
+issues never pair. Each worktree has at most one `in_progress` leaf of its own.
+
+- **Claim:** the command itself claims the issue in its new worktree, before it takes its
+  place, and makes its branch and header (never run `make issue-start` for it). If the step
+  fails, the claim is given back before the worktree is removed; if it cannot be, the
+  worktree stays and the same command goes on.
+- **Start:** no other task may be open besides the pair. A `now` issue of the pair
+  interrupts nothing. Beside a running issue only the next task of the phase starts: no
+  task is skipped. An issue that interrupted a task cannot open a pair.
+- **PR:** the pair has one open PR at a time. The issue has no closing order: its PR is
+  opened at its last close, once every subtask is `done`. If the task has the PR, the issue
+  waits for its merge, then `make parallel-update` and
+  `./harness/review_with_codex.sh pr ISS-<n>`; and the same the other way round.
+- **Give it up:** `make parallel-release ABANDON=ISS-<n>`, not `./harness/issue.sh release`,
+  once the human has deleted its worktree and branch and closed its PR, as for a task. It
+  deletes the claim and puts the issue back in the queue as `next`; an issue that is closed
+  or assigned to somebody else on GitHub is left as it is. If the pair never got to start
+  and the issue is still in its worktree, only the pair ends: the issue goes on alone.
+
+**A `now` issue while a pair is open.** It takes the place of one of the two tasks, which
+waits: there are still two lines. `next` and `backlog` wait for the end of the pair.
+
+- **Start:** `make issue-start N=<n>` in the worktree of a task of the pair, between two of
+  its subtasks. It reserves the place in origin, claims the issue and makes its branch there.
+  From any other clone or by another login, with the other task already paused, or when
+  that task is closed or has the PR of the pair, it is refused.
+- **Meanwhile** no gate of the paused task passes. The gates of the issue publish its files
+  and refuse what it shares with **either** task; the other line goes on, and cannot take
+  them either. `make parallel-update` there updates the branch of the issue. Its PR is the
+  only one of the pair while it is open.
+- **End:** once its PR is merged, `./harness/issue.sh resume` checks that in `origin/main`
+  and goes back to the branch of the task; then `make parallel-update`. Before any work,
+  `./harness/issue.sh release <n>` gives the issue back and the task goes on. With work done,
+  or its PR closed without a merge, the human deletes its branch (here and in origin) and
+  runs `make parallel-release ABANDON=ISS-<n>`, from any clone. Each of these commands can be
+  run again if it dies half way.
+
+### One green check for the same tree
+
+When the implementer stops, a hook runs the full check on its final tree (`make verify` in a
+project with its own `check`). The code gate, the close and the task-close and phase-close
+gates reuse the last green run of exactly the same tree (`reused the green record`); the
+planning gates always run it. So launch the code gate right after the implementer: a note in
+`progress/current.md` in between is a change, and the suite runs again. Only the human decides to force a run
+(`HARNESS_FRESH_CHECK=1` before the command): suggest it when a test depends on the hour,
+the network or a database, or fails now and then.
+
 ### Task flow and phases broken down whole
 
 A phase sealed with its specs (broken down whole, before the task flow) keeps
@@ -198,6 +318,13 @@ out (the third run), so run the re-plan only after them: a rejected plan gate ta
 the subtask out of that run. A done subtask's plan gate never runs again (nor
 `seal <id>` on a changed oracle): its sealed oracle changes only through the
 `migrates:` of a later subtask, in either lane (issue #149).
+
+A first plan gate that requests changes leaves the in-progress subtask's oracle red and
+unsealed. If its specs then change, re-gate them as above. This is the one rejected plan
+gate that stays in the third run: while its verdict is the last one, the oracle was never
+sealed and no code approval exists, that run leaves out the subtask's own oracle (never its
+`migrates:`, nor a changed test configuration), and the plan gate, run after the re-gates,
+rewrites it. Never move or delete that test by hand. Any other red test still blocks.
 
 A re-plan may take two rounds: a defect of the oracle itself (e.g. `ruff format
 --check` red on it) is rewritten by Codex, who then requests changes, because no run has
@@ -273,7 +400,8 @@ gates. Design: the toolkit's `docs/design/issues-lane.md`.
   answered, `harness/issue.sh unblock <n> [PRIORITY]`. A parked issue never starts.
 - **Start** (claims it: assigned, `status:in-progress`): `make issue-start N=<n>`
   → branch `<type>/ISS-<n>-<slug>` from `origin/main` + header in
-  `docs/plan/issues/ISS-<n>-<slug>.md`.
+  `docs/plan/issues/ISS-<n>-<slug>.md`. At the same time as a task, only as a pair:
+  `make parallel-start T=ISS-<n>` (see "A pair of parallel lines").
 - **Plan**: agree it with the user (one question at a time); claude-planner writes the specs, ids `ISS-<n>.<k>`
   in `docs/plan/issues/ISS-<n>-<slug>/` (same format and rules as `N.M.K`; a
   sealed oracle it must rewrite goes in `migrates:`) → `make plan` →
@@ -282,7 +410,8 @@ gates. Design: the toolkit's `docs/design/issues-lane.md`.
 - **Per subtask**: the usual cycle (plan gate, implementer, code gate, close).
   The last close opens one PR with `Closes #<n>`.
 - **After a `now` issue**: once its PR is merged, `harness/issue.sh resume`
-  returns to the interrupted task and updates it from `main`.
+  returns to the interrupted task and updates it from `main`. With a pair open, see
+  "A pair of parallel lines".
 - **New issue**: `make issue-new` → draft `progress/issue_draft.md` →
   `./harness/review_with_codex.sh issue-draft` → `DRAFT_APPROVED` → the user's OK
   → `harness/issue.sh publish`.

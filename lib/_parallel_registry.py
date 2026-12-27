@@ -10,7 +10,9 @@ keeps its last copy under another name (CACHE), which nothing decides on.
   read()                        what origin has now; None only when origin says there is none
   is_mine(entry)                whether this worktree has the token of <entry>
   taken_over(line)              the state of the entry this worktree took with its token
+  intend(entry, step)           save that <step> is about <entry>, before other effects
   forget_old(entry, step)       whether an unanswered <step> was about another attempt
+  adopt(name, token), forget    this worktree has, or no longer has, the token of an interrupt
   begin(line)                   the token of this clone for <line>, saved before it is used
   create(line, registry)        register a pair; refused when there is one
   update(line, step, change)    change the entry of <line>, or delete the registry
@@ -59,6 +61,7 @@ HOSTLESS = ("reserved", "abandoned")  # a reserved line has no machine until its
 PR_STATES = ("pending", "open")
 
 RE_LINE = re.compile(r"\d+\.\d+|ISS-\d+")
+RE_ISSUE = re.compile(r"ISS-\d+")
 RE_PHASE = re.compile(r"\d+")
 RE_COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 RE_TOKEN = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -87,6 +90,19 @@ class RegistryError(Exception):
 
 
 @dataclass(frozen=True)
+class Interrupt:
+    """The `now` issue that works in the place of a task, which waits for it (D5)."""
+
+    id: str
+    branch: str
+    token: str  # the unique part of the token of its claim: this very attempt
+    files: tuple[str, ...] = ()
+    context: tuple[str, ...] = ()
+    depends: tuple[str, ...] = ()
+    leaving: bool = False  # somebody gives it up: from here on it writes nothing more
+
+
+@dataclass(frozen=True)
 class Line:
     """The entry of one line. Paths are relative to the project."""
 
@@ -100,7 +116,7 @@ class Line:
     context: tuple[str, ...] = ()
     depends: tuple[str, ...] = ()
     state: str = "active"
-    interrupt: None = None  # the step that brings `now` issues defines it
+    interrupt: Interrupt | None = None  # what pauses it, only a task that is active
 
 
 @dataclass(frozen=True)
@@ -110,8 +126,9 @@ class PullRequest:
     id: str
     token: str
     branch: str
-    head: str
+    head: str  # the commit its line reserved it for
     state: str
+    number: int | None = None  # which PR of GitHub it is, once it is open
 
 
 @dataclass(frozen=True)
@@ -126,9 +143,33 @@ class Registry:
         return next((line for line in self.lines if line.id == name), None)
 
     def with_line(self, entry: Line) -> Registry:
-        """The same pair with <entry> in the place of the line of its id."""
+        """The same pair with <entry> in the place of the line of its id. Of an interrupt
+        (`member`), only its footprint changes."""
+        paused = self.paused_by(entry.id)
+        if paused and paused.interrupt:
+            now = replace(
+                paused.interrupt, files=entry.files, context=entry.context, depends=entry.depends
+            )
+            entry = replace(paused, interrupt=now)
         first, second = (entry if line.id == entry.id else line for line in self.lines)
         return replace(self, lines=(first, second))
+
+    def paused_by(self, name: str) -> Line | None:
+        """The task that waits for the issue <name>."""
+        return next((e for e in self.lines if e.interrupt and e.interrupt.id == name), None)
+
+    @property
+    def members(self) -> tuple[Line, ...]:
+        """Whoever holds files here: the two lines, and what pauses one, seen as a line."""
+        return (*self.lines, *(_as_line(line) for line in self.lines if line.interrupt))
+
+    def member(self, name: str) -> Line | None:
+        return next((entry for entry in self.members if entry.id == name), None)
+
+    def place_of(self, name: str) -> str:
+        """The line whose entry says <name>: itself, or the task that it pauses."""
+        paused = self.paused_by(name)
+        return paused.id if paused else name
 
     @property
     def pair(self) -> str:
@@ -137,6 +178,23 @@ class Registry:
 
     def __str__(self) -> str:
         return ", ".join(f"{line.id} {line.owner}" for line in self.lines)
+
+
+def _as_line(paused: Line) -> Line:
+    found = paused.interrupt
+    assert found
+    return Line(
+        kind="issue",
+        id=found.id,
+        branch=found.branch,
+        owner=paused.owner,
+        host=paused.host,
+        token=found.token,
+        files=found.files,
+        context=found.context,
+        depends=found.depends,
+        state=paused.state,
+    )
 
 
 @dataclass(frozen=True)
@@ -153,8 +211,9 @@ Change = Callable[[Registry], Registry | None]
 def _payload(registry: Registry) -> dict[str, Any]:
     data = {"v": VERSION, **asdict(registry)}
     for line in data["lines"]:
-        for name in ("files", "context", "depends"):
-            line[name] = sorted(set(line[name]))
+        for holder in (line, line["interrupt"] or {}):
+            for name in {"files", "context", "depends"} & holder.keys():
+                holder[name] = sorted(set(holder[name]))
     return data
 
 
@@ -186,13 +245,30 @@ def _texts(data: dict[str, Any], name: str) -> tuple[str, ...]:
     return tuple(values)
 
 
+def _parse_interrupt(raw: object, line: str, state: str) -> Interrupt | None:
+    if raw is None:
+        return None
+    data = _object(raw, list(Interrupt.__dataclass_fields__), f"the interrupt of {line}")
+    if line.startswith("ISS-") or state != "active":
+        raise ValueError(f"{line} is {state} and has an interrupt: only an active task has one")
+    if not isinstance(data["leaving"], bool):
+        raise ValueError(f"leaving of the interrupt of {line} is not true or false")
+    return Interrupt(
+        leaving=data["leaving"],
+        id=_text(data, "id", RE_ISSUE),
+        branch=_text(data, "branch", RE_BRANCH),
+        token=_text(data, "token", RE_TOKEN),
+        files=_texts(data, "files"),
+        context=_texts(data, "context"),
+        depends=_texts(data, "depends"),
+    )
+
+
 def _parse_line(raw: object) -> Line:
     data = _object(raw, list(Line.__dataclass_fields__), "a line")
     name = _text(data, "id", RE_LINE)
     if data["kind"] != ("issue" if name.startswith("ISS-") else "task"):
         raise ValueError(f"bad kind of {name}: {data['kind']!r}")
-    if data["interrupt"] is not None:
-        raise ValueError(f"{name} has an interrupt, which this version does not know")
     state = _choice(data, "state", STATES)
     host = None if data["host"] is None else _text(data, "host", RE_HOST)
     if (host is None and state not in HOSTLESS) or (host and state == "reserved"):
@@ -208,6 +284,7 @@ def _parse_line(raw: object) -> Line:
         context=_texts(data, "context"),
         depends=_texts(data, "depends"),
         state=state,
+        interrupt=_parse_interrupt(data["interrupt"], name, state),
     )
 
 
@@ -215,21 +292,36 @@ def _parse_lines(raw: object) -> tuple[Line, Line]:
     if not isinstance(raw, list) or len(raw) != 2:
         raise ValueError("it does not have two lines")
     first, second = _parse_line(raw[0]), _parse_line(raw[1])
-    if first.id == second.id or first.token == second.token or first.branch == second.branch:
-        raise ValueError("its two lines are the same")
+    found: list[Line | Interrupt] = [first, second]
+    found += [line.interrupt for line in (first, second) if line.interrupt]
+    if len(found) > 3:
+        raise ValueError("its two lines have an interrupt")
+    columns = zip(*((entry.id, entry.token, entry.branch) for entry in found), strict=True)
+    if any(len(set(column)) < len(found) for column in columns):
+        raise ValueError("two of its lines are the same")
     return first, second
+
+
+def _names(lines: tuple[Line, Line]) -> tuple[str, ...]:
+    return tuple(e.id for line in lines for e in (line, line.interrupt) if e)
 
 
 def _parse_pr(raw: object, lines: tuple[Line, Line]) -> PullRequest | None:
     if raw is None:
         return None
     data = _object(raw, list(PullRequest.__dataclass_fields__), "pr")
+    number = data["number"]
+    if number is not None and (type(number) is not int or number < 1):
+        raise ValueError(f"bad number: {number!r}")
+    if (number is None) != (data["state"] == "pending"):
+        raise ValueError(f"bad number of a pr that is {data['state']}: {number!r}")
     return PullRequest(
-        id=_choice(data, "id", tuple(line.id for line in lines)),
+        id=_choice(data, "id", _names(lines)),
         token=_text(data, "token", RE_TOKEN),
         branch=_text(data, "branch", RE_BRANCH),
         head=_text(data, "head", RE_COMMIT),
         state=_choice(data, "state", PR_STATES),
+        number=number,
     )
 
 
@@ -497,6 +589,29 @@ def forget_old(entry: Line, step: str, done: str) -> bool:
             return False
         _settle(entry.id)
         return True
+
+
+def intend(entry: Line, step: str) -> None:
+    """Save that <step> is about <entry> as it is, before its first effect out of the
+    registry: if it dies there, `forget_old` still knows which attempt it was about."""
+    with _lock(entry.id):
+        intent = _load(entry.id)
+        if intent.pending and intent.pending.step == step:
+            return  # an earlier run of it, about this same entry
+        # A target that no push has: it is neither a delete nor something that can land.
+        about = Pending(step, "", "not pushed", "", "", entry.token, entry.state)
+        _save(entry.id, replace(intent, pending=about))
+
+
+def adopt(name: str, token: str) -> None:
+    """This worktree has the interrupt <name>, whose <token> was made out of here."""
+    with _lock(name):
+        _save(name, Intent(token))
+
+
+def forget(name: str) -> None:
+    with _lock(name):
+        _intent_path(name).unlink(missing_ok=True)
 
 
 def _lock(line: str) -> IO[str]:

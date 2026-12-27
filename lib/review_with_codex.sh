@@ -97,6 +97,7 @@ usage() {
 PHASE="${1:-}"; shift || true
 HARNESS_PY="$HARNESS_DIR/_harness.py"
 PR_PY="$HARNESS_DIR/_pr.py"
+PUBLISH_PY="$HARNESS_DIR/_parallel_publish.py"
 CHECK_CMD="${HARNESS_CHECK_CMD:-make check}"
 
 # Every decision run goes through the trusted launcher harness/run_check.sh (issue
@@ -126,6 +127,12 @@ index_flags_clear() {
 }
 # $1 = log file. Returns the check's exit code.
 run_check_recorded() { bash "$RUN_CHECK" --decision --record --log "$1"; }
+# The same, but a green run of exactly this tree and environment is handed on instead of
+# run again: its real output goes to the log, and stdout says so. Only for the steps that
+# ask whether the tree is green (code, doc, close, task-close, phase-close); a gate that
+# needs the evidence of its own run (red by design, sealed oracles) always runs it.
+# HARNESS_FRESH_CHECK=1 before the gate's command forces the run.
+run_check_reusing() { bash "$RUN_CHECK" --decision --record --reuse --log "$1"; }
 # PR barrier: exit 0 only when the green record matches the exact current state.
 green_record_current() {
   local fp
@@ -419,7 +426,8 @@ leaf_done() {
   ids="$(python3 "$HARNESS_PY" done-ids)" || { fail "cannot read the done leaves" >&2; exit 1; }
   printf '%s\n' "$ids" | grep -Fxq -- "$1"
 }
-# Repair mode of `doc` on a pending close (message waiting, spec done): $1 = id.
+# Repair mode of `doc` on a pending close (message waiting, spec done): $1 = id. It only
+# looks: the snapshot of the repair is taken once nothing else can refuse the gate.
 doc_repair_ready() {
   local id="$1" subjects rc
   subjects="$(git log --format=%s HEAD 2>/dev/null)" ||
@@ -444,7 +452,6 @@ sys.exit(_harness.read_verdict(Path(sys.argv[2])) != "APPROVED")' "$HARNESS_DIR"
       "changelog fragment is owed: run ./harness/review_with_codex.sh close $id" >&2
     return 1
   fi
-  doc_repair_tree "$id" begin
 }
 # $1 = id, $2 = the failures (doc gate, owed fragment). REPAIR_DOC / REPAIR_FRAG say
 # what to fix.
@@ -512,6 +519,13 @@ doc_repair_loop() {
         "completes $(repair_what), then: ./harness/review_with_codex.sh close $id" >&2
       return 1
     fi
+    # In a pair the documenter may have clashed: it does not run again over that.
+    if ! pair_reserve "$id"; then
+      attempt_end close "$id" fail "the pair of parallel lines refused it"
+      fail "no repair of $(repair_what) of $id, and nothing committed. Once that is solved:" \
+        "./harness/review_with_codex.sh doc $id" >&2
+      return 1
+    fi
     why="$R_DOC"; [ -n "$REPAIR_DOC" ] || why="$R_FRAG"
     attempt_end close "$id" fail "$why"
     attempt_begin close "$id" || return 1
@@ -532,6 +546,14 @@ doc_repair_loop() {
       return 1
     fi
   done
+}
+# In a pair, origin has what the close of $1 is about to commit.
+close_reserve() {
+  pair_reserve "$1" && return 0
+  CLOSE_WHY="the pair of parallel lines refused it"
+  fail "nothing committed for $1. Once that is solved:" \
+    "./harness/review_with_codex.sh close $1" >&2
+  return 1
 }
 # Commit a close: the documenter's message, only with the check green.
 close_commit() {
@@ -571,8 +593,10 @@ close_commit() {
       "./harness/review_with_codex.sh doc $id" >&2
     return 1
   fi
+  # With what the documenter wrote, before the long check.
+  close_reserve "$id" || return 1
   log="$(new_log close)"
-  if ! run_check_recorded "$log"; then
+  if ! run_check_reusing "$log"; then
     CLOSE_WHY="check red after the close"
     fail "$CHECK_CMD is red after the close of $id: nothing committed (log: $log)" >&2
     tail -n 30 "$log" >&2
@@ -581,6 +605,7 @@ close_commit() {
   # The check itself may rewrite files: the approval must still cover what is staged.
   CLOSE_WHY="the check changed what the approval covers"
   code_gate_fresh "$id" || return 1
+  close_reserve "$id" || return 1  # nor may they be files of the other line of a pair
   # Stage only the subtask's manifest (issue #40): a foreign path in the tree or the
   # index blocks the close with its reason; the manifest is never widened.
   local scope_py="$HARNESS_DIR/_close_scope.py" scope
@@ -655,10 +680,49 @@ cleanup_claim() {
     warn "could not drop the claim of $1; $2" >&2
 }
 
+# The pair of parallel lines (lib/_parallel_publish.py): $1 = publish | ready | creating |
+# seen | opened | drop, $2 = task or issue. Outside a pair it does and prints nothing.
+in_pair() { HARNESS_GH="$GH" python3 "$PUBLISH_PY" "$@"; }
+# One attempt of line $1 at a time: its lock file on descriptor 9, which `ready` locks and
+# open_pr_attempt closes; it fails if it cannot be opened. Only the worktree that has the token of the line has one.
+pair_attempt() {
+  local token
+  token="$(git rev-parse --git-path "harness-parallel-$1" 2>/dev/null)" || return 1
+  [ ! -f "$token" ] || { exec 9>>"$token.pr"; } 2>/dev/null
+}
+# The PR of $1 is open: say it in the pair ($3 = its reserved commit, empty outside one;
+# $4 = the number gh said, when it did; if it does not load, the list may show the PR).
+pair_opened() {
+  [ -z "$3" ] || { [ -n "$4" ] && in_pair seen "$1" "$4" >&2; } || in_pair opened "$1" >&2 ||
+    warn "the PR of $1 is open, but the pair does not say it yet; $2" >&2
+}
+# This attempt made no PR: the other line of the pair may have its turn. Refused when an
+# earlier attempt may have made one.
+pair_dropped() {
+  [ -z "$3" ] || in_pair drop "$1" >/dev/null 2>&1 ||
+    warn "the PR of the pair stays reserved for $1; $2" >&2
+}
+# The footprint of the line of $1 (a task, an issue or a subtask): it clashes with nothing of
+# the other line, and origin has it before Codex runs or anything is committed. Outside a
+# pair it does and prints nothing. The PR does the same in `ready`.
+pair_reserve() { python3 "$HARNESS_DIR/_parallel_pair.py" reserve "$1"; }
+# The state of the PR of branch $1 (OPEN, MERGED, CLOSED; empty: none or unknown).
+pr_state() { "$GH" pr view "$1" --json state --jq .state 2>/dev/null; }
+# The number of the open PR of branch $1, empty when none is seen.
+pr_open_number() {
+  "$GH" pr view "$1" --json number,state --jq 'select(.state == "OPEN") | .number' 2>/dev/null
+}
+# Push branch $1; in a pair, exactly the reserved commit $2.
+push_branch() {
+  if [ -z "$2" ]; then git push -q -u origin "$1"; return; fi
+  git push -q origin "$2:refs/heads/$1" || return 1
+  git branch -q --set-upstream-to="origin/$1" >/dev/null 2>&1 || true
+}
+
 # Push the current (task) branch and open the PR of task $1. Never fails the
 # caller: the close is already committed, so problems become a warning.
 open_pr() {
-  local tid="$1" branch base title body retry
+  local tid="$1" branch base title body retry reserved pr_was="" number=""
   branch="$(git rev-parse --abbrev-ref HEAD)"
   base="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null)"
   base="${base#origin/}"; : "${base:=main}"
@@ -668,6 +732,14 @@ open_pr() {
     warn "a project-sync is running in this checkout: the PR for task $tid waits; $retry" >&2
     return 0
   fi
+  # In a pair, the close of the task goes in its PR: committed here if it is not yet.
+  case "$tid" in ISS-*) ;; *)
+    if ! in_pair publish "$tid" >/dev/null; then
+      PR_WHY="the close of $tid is not committed"
+      fail "the PR for task $tid was not pushed or opened; $retry" >&2
+      return 1
+    fi ;;
+  esac
   # PR barrier (issue #55): never push or open a PR for a state without a green
   # full check. The Stop hook only warns; this is where the check is enforced.
   # git push sends only HEAD: uncommitted changes (untracked included) would let a
@@ -716,32 +788,95 @@ open_pr() {
     warn "gh not found: the PR for task $tid was not opened; $retry" >&2
     return 0
   fi
-  if ! git push -q -u origin "$branch"; then
+  # In a pair: its rules, and its only PR reserved for this commit, the one the check
+  # above was green on.
+  if ! pair_attempt "$tid"; then
+    PR_WHY="could not open the lock of its publication"
+    fail "could not open the lock of the publication of $tid: its PR was not pushed or" \
+      "opened; $retry" >&2
+    return 1
+  fi
+  if ! reserved="$(in_pair ready "$tid" "$branch")"; then
+    PR_WHY="the pair of parallel lines refused it"
+    fail "the PR for task $tid was not pushed or opened; $retry" >&2
+    return 1
+  fi
+  read -r reserved pr_was <<<"$reserved"
+  if [ -n "$reserved" ] &&
+      { [ "$(git rev-parse HEAD)" != "$reserved" ] || ! green_record_current; }; then
+    PR_WHY="the tree changed after its green check"
+    pair_dropped "$tid" "$retry" "$reserved"
+    fail "the tree changed after its green check: the PR for task $tid was not pushed or" \
+      "opened; $retry" >&2
+    return 1
+  fi
+  if ! push_branch "$branch" "$reserved"; then
     PR_WHY="could not push $branch"
+    pair_dropped "$tid" "$retry" "$reserved"
     warn "could not push $branch: the PR for task $tid was not opened; $retry" >&2
     return 0
   fi
-  if "$GH" pr view "$branch" --json url >/dev/null 2>&1; then
+  # In a pair an older PR of the branch, merged or closed, is not this one.
+  if "$GH" pr view "$branch" --json url >/dev/null 2>&1 &&
+      { [ -z "$reserved" ] || { number="$(pr_open_number "$branch")" && [ -n "$number" ]; }; }
+  then
     ok "PR already open for $branch (pushed the new commits)"
     # Only an open PR is an outcome: a merged or closed one is not (attempt ledger).
-    if [ "$("$GH" pr view "$branch" --json state --jq .state 2>/dev/null)" = "OPEN" ]; then
+    # In a pair it is known already (its number).
+    if [ -n "$number" ] || [ "$(pr_state "$branch")" = "OPEN" ]; then
       PR_OK=1
+      pair_opened "$tid" "$retry" "$reserved" "$number"
     else
       PR_WHY="the PR of $branch is not open (merged, closed or unknown)"
     fi
     cleanup_claim "$tid" "$retry"
     return 0
   fi
+  # Reserved as open: that PR is asked for by its number. Closed since, it is free for the
+  # other line, so no new one here.
+  if [ "$pr_was" = "open" ]; then
+    if in_pair opened "$tid" >/dev/null 2>&1; then
+      ok "PR already open for $branch (pushed the new commits)"
+      PR_OK=1
+      cleanup_claim "$tid" "$retry"
+      return 0
+    fi
+    PR_WHY="the PR of $branch was closed meanwhile"
+    warn "the PR for task $tid was merged or closed meanwhile: no other was opened; $retry" >&2
+    return 0
+  fi
   title="$(python3 "$PR_PY" title "$tid")"
   body="$(mktemp "${TMPDIR:-/tmp}/harness-pr.XXXXXX")"
   if ! python3 "$PR_PY" body "$tid" "$base" >"$body"; then
     PR_WHY="could not build the PR body"
+    pair_dropped "$tid" "$retry" "$reserved"
     warn "could not build the PR body for task $tid; $retry" >&2
     return 0
   fi
-  if "$GH" pr create --head "$branch" --base "$base" --title "$title" --body-file "$body"; then
+  if [ -n "$reserved" ] && ! in_pair creating "$tid" >/dev/null; then
+    rm -f "$body"
+    PR_WHY="could not note that the PR is being created"
+    pair_dropped "$tid" "$retry" "$reserved"
+    warn "the PR for task $tid was not opened; $retry" >&2
+    return 0
+  fi
+  # In a pair the address gh prints says which PR it is: no listing has to show it yet.
+  local url=""
+  # In a pair a failed gh is asked again, for the PR and for the list: it may have created
+  # the PR. If neither shows one, the reservation stays pending for the retry.
+  if [ -n "$reserved" ]; then
+    url="$("$GH" pr create --head "$branch" --base "$base" --title "$title" --body-file "$body")"
+  else
+    "$GH" pr create --head "$branch" --base "$base" --title "$title" --body-file "$body"
+  fi
+  if [ $? -eq 0 ] || { [ -n "$reserved" ] &&
+      { { number="$(pr_open_number "$branch")" && [ -n "$number" ]; } ||
+        in_pair opened "$tid" >/dev/null 2>&1; }; }; then
+    [ -z "$url" ] || printf '%s\n' "$url"
+    [[ ! "$url" =~ /pull/([0-9]+)[[:space:]]*$ ]] || number="${BASH_REMATCH[1]}"
     ok "PR opened for task $tid ($branch -> $base)"
     PR_OK=1
+    pair_opened "$tid" "$retry" "$reserved" "$number"
     cleanup_claim "$tid" "$retry"
   else
     PR_WHY="gh pr create failed"
@@ -757,6 +892,7 @@ open_pr_attempt() {
   local rc
   PR_WHY="the PR step stopped early"; PR_OK=""
   open_pr "$1"; rc=$?
+  exec 9>&-
   if [ -n "$PR_OK" ]; then attempt_end pr "$1" ok "PR open"
   else attempt_end pr "$1" fail "$PR_WHY"; fi
   return $rc
@@ -782,6 +918,22 @@ open_pr_if_due() {
     return 0
   fi
   open_pr_attempt "$tid" || true
+}
+
+# After an approved task-close: in a pair, commit the close of task $1 and open its PR
+# (harness.toml auto_pr). It never changes the verdict: problems are said, with the retry.
+publish_close() {
+  local due
+  if ! due="$(in_pair publish "$1")"; then
+    warn "the close of $1 was not committed; retry with: ./harness/review_with_codex.sh pr $1" >&2
+    return 0
+  fi
+  [ -n "$due" ] || return 0
+  if ! attempt_begin pr "$due"; then
+    warn "the PR for task $due was not pushed or opened (see above)" >&2
+    return 0
+  fi
+  open_pr_attempt "$due" || true
 }
 
 # GitHub Project mirror (docs/configuration.md [project], opt-in): once a gate's verdict
@@ -889,19 +1041,27 @@ esac
 [ -z "$MODE_FILE" ] || [ -f "$MODE_FILE" ] || { echo "mode prompt not found: $MODE_FILE" >&2; exit 1; }
 
 MIGRATE_PY="$HARNESS_DIR/_migrate_replan.py"
+SKIPPED_STEP=""  # the question of the task gate about the tasks that a pair skips
 REPLAN_SNAP=""; REPAIR=""; DOC_FAILS=""; FRAG_FAILS=""; REPAIR_DOC=""; REPAIR_FRAG=""
-# Preconditions: never review a step whose prerequisite is not approved yet.
+# Preconditions: never review a step whose prerequisite is not approved yet. In a pair of
+# parallel lines the last one is pair_reserve: a clash refuses the gate, and writes nothing.
 case "$PHASE" in
   # The roadmap waits for an approved, intact docs/stack.md (issue #115).
   roadmap) python3 "$HARNESS_PY" roadmap-ready || exit 1
            python3 "$HARNESS_DIR/_stack.py" roadmap-ready || exit 1 ;;
-  stack)   python3 "$HARNESS_DIR/_stack.py" ready || exit 1 ;;
-  releases) python3 "$HARNESS_DIR/_releases.py" ready || exit 1 ;;
+  # A live parallel pair closes the gates of the whole plan (_harness.py asks for the rest).
+  stack)   python3 "$HARNESS_DIR/_parallel_lock.py" gate stack || exit 1
+           python3 "$HARNESS_DIR/_stack.py" ready || exit 1 ;;
+  releases) python3 "$HARNESS_DIR/_parallel_lock.py" gate releases || exit 1
+           python3 "$HARNESS_DIR/_releases.py" ready || exit 1 ;;
   phase)   python3 "$HARNESS_PY" phase-ready "$ID" || exit 1 ;;
-  task)    python3 "$HARNESS_PY" task-ready "$ID" || exit 1 ;;
-  task-close)  python3 "$HARNESS_PY" task-close-ready "$ID" || exit 1 ;;
+  task)    python3 "$HARNESS_PY" task-ready "$ID" && pair_reserve "$ID" || exit 1
+           SKIPPED_STEP="$(python3 "$HARNESS_DIR/_parallel_pair.py" skipped "$ID")" || exit 1
+           [ -z "$SKIPPED_STEP" ] || SKIPPED_STEP=$'\n\n'"$SKIPPED_STEP"
+           python3 "$HARNESS_DIR/_parallel_task.py" claim "$ID" || exit 1 ;;
+  task-close)  python3 "$HARNESS_PY" task-close-ready "$ID" && pair_reserve "$ID" || exit 1 ;;
   phase-close) python3 "$HARNESS_PY" phase-close-ready "$ID" || exit 1 ;;
-  issue)   python3 "$HARNESS_PY" issue-ready "$ID" || exit 1 ;;
+  issue)   python3 "$HARNESS_PY" issue-ready "$ID" && pair_reserve "$ID" || exit 1 ;;
   doc)     if project_sync_busy; then
              fail "a project-sync is running in this checkout: retry when it ends:" \
                "./harness/review_with_codex.sh doc $ID" >&2
@@ -923,8 +1083,10 @@ case "$PHASE" in
                "./harness/review_with_codex.sh close $ID (the doc gate would regenerate" \
                "it; to get a new one, the human removes it first)" >&2
              exit 1
-           fi ;;
-  plan)    python3 "$HARNESS_PY" subtask-ready "$ID" || exit 1
+           fi
+           pair_reserve "$ID" || exit 1
+           [ -z "$REPAIR" ] || doc_repair_tree "$ID" begin || exit 1 ;;
+  plan)    python3 "$HARNESS_PY" subtask-ready "$ID" && pair_reserve "$ID" || exit 1
            python3 "$MIGRATE_PY" ready "$ID" || exit 1
            if [ -f "progress/acceptance_$ID.sha256" ]; then  # a re-plan (issue #125)
              REPLAN_SNAP="$(python3 "$HARNESS_DIR/_oracle.py" replan-snapshot "$ID")" ||
@@ -1030,19 +1192,15 @@ if [ "$MODE_EXEC" = "auto" ]; then
   attempt_begin "$STEP" "$ID" || exit 1
 fi
 CHECK_LOG="$(new_log "$PHASE")"
-# Close gates (issue #62) read a state the last close already checked: when the green
-# record matches this exact state, reuse it instead of a second full check.
-if { [ "$PHASE" = "task-close" ] || [ "$PHASE" = "phase-close" ]; } && green_record_current; then
-  printf 'reused the green record %s (fingerprint %s): no new %s run\n' \
-    "$GREEN_RECORD" "$(cat "$GREEN_RECORD")" "$CHECK_CMD" >"$CHECK_LOG"
-  ok "reused the green record: $CHECK_CMD already passed on this exact state"
-  CHECK_RC=0
-elif [ -n "$REPAIR" ]; then
+if [ -n "$REPAIR" ]; then
   # A repair reads what failed; the full check runs again at the close.
   repair_fails >"$CHECK_LOG"
   CHECK_RC=1
 else
-  run_check_recorded "$CHECK_LOG"
+  case "$PHASE" in
+    code|doc|task-close|phase-close) run_check_reusing "$CHECK_LOG" ;;
+    *) run_check_recorded "$CHECK_LOG" ;;
+  esac
   CHECK_RC=$?
 fi
 [ "$PHASE" != "code" ] || code_gate_record "$ID" "$CHECK_RC" "$CHECK_LOG"
@@ -1066,13 +1224,19 @@ third_run_step() {
   local iid="$1" target="$2" files rc log mode="issue mode" why
   why="a test of its own in-progress subtask's sealed oracle (red by design while it is built,
 or one its re-plan must fix (a defect of the test) or remove or move to another subtask (a
-criterion an approved spec changed or reassigned)) or a migrated oracle"
+criterion an approved spec changed or reassigned)), a migrated oracle,
+or a test of its own in-progress subtask's unsealed oracle, only when
+its last plan gate requested changes before any seal (that gate, run again after this one,
+rewrites it)"
   if [ "$iid" = "leaf" ]; then
     mode="$PHASE gate"
     why="a test of the in-progress subtask's sealed oracle: red by design while it is built, or
 one its re-plan must fix (a defect of the test) or remove or move to another subtask (a
 criterion an approved spec changed or reassigned), or an oracle in its approved migrates:
-(rewritten at its plan gate, red until it is built); its own plan and code gates decide it"
+(rewritten at its plan gate, red until it is built); its own plan and code gates decide it;
+or a test of that subtask's unsealed oracle, only when
+its last plan gate requested changes before any seal (that gate, run again after this one,
+rewrites it)"
   fi
   files="$(python3 "$HARNESS_DIR/_expect_red.py" "$iid" 2>&1)"; rc=$?
   if [ "$rc" -eq 3 ]; then
@@ -1375,7 +1539,7 @@ Test suite: this sandbox cannot run it (local sockets are blocked).
 Do NOT run \`make check\`, \`make verify\`, the tests or anything that runs them.
 The harness ran \`$CHECK_CMD\` outside the sandbox just before this session:
 exit code $CHECK_RC, full output in $CHECK_LOG.
-That result is the one AGENTS.md step 1 asks for.$ASSUME_STEP$CLOSE_STEP$POLICY_STEP$REPLAN_STEP
+That result is the one AGENTS.md step 1 asks for.$ASSUME_STEP$CLOSE_STEP$POLICY_STEP$REPLAN_STEP$SKIPPED_STEP
 
 Respect your role's output contract (write the verdict/result to the indicated
 progress/ file and return a single reference line).
@@ -1445,9 +1609,18 @@ if [ "$MODE_EXEC" = "manual" ]; then
     echo "python3 harness/_verdict.py receipt $PHASE $ID"
     echo "--- then keep it in the review history ---"
     echo "python3 harness/_pr.py record $PHASE $ID $VERDICT_FILE"
+    if [ "$PHASE" = "task-close" ]; then
+      echo "--- if TASK_CLOSE_APPROVED, give back the claim of the task in origin ---"
+      echo "python3 harness/_parallel_task.py release $ID"
+    fi
     if [ "$PHASE" = "code" ]; then
       echo "--- if APPROVED, bind it to this gate's record (the close needs it) ---"
       echo "python3 harness/_gate_run.py approve $ID $$"
+    fi
+    if [ "$PHASE" = "task-close" ] &&
+        [ -f "$(git rev-parse --git-path "harness-parallel-$ID" 2>/dev/null)" ]; then
+      echo "--- if TASK_CLOSE_APPROVED, commit it and open the PR of this line of the pair ---"
+      echo "./harness/review_with_codex.sh pr $ID"
     fi
   fi
   exit 0
@@ -1542,6 +1715,14 @@ trap - EXIT TERM INT
 python3 "$PR_PY" record "$PHASE" "$ID" "$VERDICT_FILE" ||
   warn "could not record $VERDICT_FILE in progress/review_history/" >&2
 
+# A closed task gives its claim back (claim/task-N.M, written at its kickoff): it would
+# count as an open line for ever. A failure only warns: the verdict stands.
+if [ "$PHASE" = "task-close" ] && [ "$TOKEN" = "TASK_CLOSE_APPROVED" ]; then
+  python3 "$HARNESS_DIR/_parallel_task.py" release "$ID" ||
+    warn "could not give back the claim of task $ID; retry with:" \
+      "python3 harness/_parallel_task.py release $ID" >&2
+fi
+
 # Seal what Codex just approved (roadmap, phase breakdown, or the subtask's
 # acceptance tests + spec): check.sh then fails if it changes afterwards,
 # whichever tool changed it.
@@ -1576,5 +1757,6 @@ if [ -n "$SEAL_ON" ] && [ "$TOKEN" = "$SEAL_ON" ]; then
   fi
 fi
 attempt_end "$STEP" "$ID" ok "$TOKEN"
+[ "$PHASE $TOKEN" != "task-close TASK_CLOSE_APPROVED" ] || publish_close "$ID"
 if project_sync_due "$PHASE" "$ID" "$TOKEN" "$SEAL_ON"; then project_sync_after; fi
 exit 0

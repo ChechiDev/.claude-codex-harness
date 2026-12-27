@@ -377,3 +377,18 @@ def test_context_names_existing_paths_without_extension_or_slash(project: Repo) 
 def test_a_tox_ini_only_the_other_line_has_is_an_input(project: Repo) -> None:
     path = "packages/app/tox.ini"
     assert _parallel.sealed_among(frozenset({path})) == {path}
+
+
+# ── the two documents that any close may edit ────────────────────────────────
+
+
+@pytest.mark.parametrize("doc", ["docs/architecture.md", "docs/conventions.md"])
+def test_the_shared_documents_do_not_clash(doc: str) -> None:
+    first = line("1.3", (doc, "src/a.py"), context=(doc,))
+    second = line("1.5", (f"./{doc}", "src/b.py"), context=(doc,))
+    assert both_ways(first, second) == []
+
+
+@pytest.mark.parametrize("path", ["docs/stack.md", "docs/usage.md", "sub/docs/architecture.md"])
+def test_other_documents_still_clash(path: str) -> None:
+    assert both_ways(line("1.3", (path,)), line("1.5", (path,)))
