@@ -4,6 +4,8 @@
 Usage: python3 _parallel_pair.py register <running> <new> [--for <login>]
        python3 _parallel_pair.py join <line>
        python3 _parallel_pair.py release [--abandon <line>]
+       python3 _parallel_pair.py reserve <line or subtask>
+       python3 _parallel_pair.py skipped <N.M>
   register  from the worktree of <running>, on its branch: check the pair, reserve both
             places in origin and commit the ledger. <new> stays reserved until its join
   join      from the worktree of <line>, on its branch: take the reserved place, or do an
@@ -13,17 +15,29 @@ Usage: python3 _parallel_pair.py register <running> <new> [--for <login>]
             has already deleted, and deletes its claim. While another line is open the
             pair stays registered: the higher task still waits for the lower one,
             abandoned or not
+  reserve   at every gate that can widen what a line touches, before Codex (task, issue,
+            plan, doc, close and task-close; the PR does the same in `_parallel_publish`):
+            the clash rules C4-C7 on its effective footprint, which goes to origin in that
+            same write. A clash writes nothing. The other line reads it only from there
+  skipped   what the task gate asks Codex of the tasks the pair jumps over: they have no
+            specs yet, so no rule can see that <N.M> needs one. Only that text on stdout
 
 Whoever takes a place writes first and looks afterwards: its entry is born `provisional`,
 the live lines of origin are listed again, and if there are more than two it is taken
 back. Only then is the ledger committed and the entry `active`. Every command can be run
 again after a crash or a lost answer: it goes on from what origin has.
 
-No gate calls this yet. Every refusal is one line: `[FAIL] parallel: <reason> → <action>`.
+`reserve` and `skipped` say nothing and exit 0 without an `origin` remote, without a pair
+and for a line outside it. A worktree that has no token of the line was never that line, so
+there an origin that does not answer stops nobody.
+
+Every refusal is one line: `[FAIL] parallel: <reason> → <action>`.
 """
 
 from __future__ import annotations
 
+import contextlib
+import os
 import re
 import sys
 import uuid
@@ -36,9 +50,10 @@ import _harness
 import _issue
 import _parallel
 import _parallel_ledger
+import _parallel_lock
 import _parallel_registry as registry
 import _parallel_task
-from _parallel import Pair, Refusal, Refused
+from _parallel import LineData, Pair, Refusal, Refused
 from _parallel_registry import Line, Registry, RegistryError
 from _status import say
 
@@ -387,6 +402,99 @@ def join(line: str, resumes: bool = False) -> int:
     return 0
 
 
+# ── reserve: the footprint of a line, at each of its gates ───────────────────
+
+
+def _holds(entry: Line) -> LineData:
+    """What <entry> keeps from the other line, as it published it. A line that is over holds
+    nothing any more: what it did is in origin/main."""
+    nothing: frozenset[str] = frozenset()
+    if entry.state == "abandoned" or _parallel.closed_in_main(entry.id):
+        return LineData("", nothing, nothing, nothing, nothing)
+    files, context, depends = map(frozenset, (entry.files, entry.context, entry.depends))
+    return LineData(entry.id, files, context, depends, migrates=nothing)
+
+
+def clashes(data: LineData, found: Registry) -> list[Refusal]:
+    """C4-C7 of <data>, the line of this worktree, with the other line of <found>. The caller
+    has just refreshed origin/main."""
+    other = _other(found, data.line)
+    theirs = _holds(other)
+    sealed = _parallel.sealed_among(data.footprint | theirs.footprint)
+    facts = _parallel.plan_facts(data.line, other.id, sealed)
+    return _parallel.clash_problems(data, theirs, facts)
+
+
+def _never_in_a_pair(line: str) -> bool:
+    """No token of <line> here, and no registry in origin that says anything else."""
+    if registry._load(line).token:
+        return False
+    try:
+        return not registry._remote_oid()
+    except RegistryError:  # not readable, and nothing here says that there is a pair
+        return True
+
+
+def _pair_with(line: str) -> Registry | None:
+    """The live pair that has <line>, None when there is none."""
+    if not _parallel_lock._has_origin() or _never_in_a_pair(line):
+        return None
+    found = registry.read()
+    return found.registry if found and found.registry.line(line) else None
+
+
+def _require_member(found: Registry, line: str) -> Line:
+    entry = _entry(found, line)
+    problems = _parallel_lock.member_problems(entry)
+    if problems:
+        raise Refused(*problems)
+    return entry
+
+
+def _reserved(line: str) -> registry.Change:
+    """Everything is looked at again on each attempt: the other line may have written, or
+    may have been merged, since the last one."""
+
+    def change(found: Registry) -> Registry:
+        entry = _require_member(found, line)
+        _refresh_main()
+        data = _parallel.published_data(line)
+        problems = clashes(data, found)
+        if problems:
+            raise Refused(*problems)
+        return found.with_line(_with_data(entry, data))
+
+    return change
+
+
+def reserve(line: str) -> int:
+    found = _pair_with(line)
+    if found is None:
+        return 0
+    _require_member(found, line)
+    made = registry.update(line, "reserve", _reserved(line))
+    held = len(_entry(made.registry, line).files) if made else 0
+    say("OK", f"parallel: {line} clashes with nothing, and origin has its {held} paths")
+    return 0
+
+
+def skipped(tid: str) -> str:
+    """The question about the skipped tasks for the prompt of the task gate, "" with none."""
+    found = _pair_with(tid)
+    if found is None:
+        return ""
+    tasks = _parallel.skipped_tasks(_as_pair(found))
+    if not tasks:
+        return ""
+    goals = "\n".join(f"  - {t['id']} {t['title']}: {t['goal'] or '(no goal)'}" for t in tasks)
+    return f"""Skipped tasks: {tid} is a line of a parallel pair ({found}), which jumps over these
+tasks of its phase. They are not done, and with no specs no check can see that {tid} needs one:
+{goals}
+Read each goal against every spec of {tid} and confirm that {tid} does not need it. Your
+verdict adds a `## Skipped tasks` section, one line per task: `<N.M>: not needed (why)` or
+`<N.M>: needed (what for)`. Any needed one means CHANGES_REQUESTED."""
+
+
 # ── release ──────────────────────────────────────────────────────────────────
 
 
@@ -549,6 +657,24 @@ _LINE = r"(?:\d+\.\d+|ISS-\d+)"
 RE_REGISTER = re.compile(rf"register ({_LINE}) ({_LINE})(?: --for (\S+))?")
 RE_JOIN = re.compile(rf"join ({_LINE})")
 RE_RELEASE = re.compile(rf"release(?: --abandon ({_LINE}))?")
+RE_RESERVE = re.compile(rf"reserve ({_LINE})(?:\.\d+)?")  # a line, or one of its subtasks
+RE_SKIPPED = re.compile(r"skipped (\d+\.\d+)")
+
+
+def _answer_skipped(tid: str) -> int:
+    """The text goes in a prompt: anything else is said on stderr."""
+    answer = ""
+
+    def command() -> int:
+        nonlocal answer
+        answer = skipped(tid)
+        return 0
+
+    with contextlib.redirect_stdout(sys.stderr):
+        rc = _parallel.refusing(command)
+    if answer:
+        print(answer)
+    return rc
 
 
 def _command(argv: list[str]) -> Callable[[], int] | None:
@@ -562,16 +688,23 @@ def _command(argv: list[str]) -> Callable[[], int] | None:
     if found := RE_RELEASE.fullmatch(text):
         given_up = found[1]
         return (lambda: abandon(given_up)) if given_up else release
+    if found := RE_RESERVE.fullmatch(text):
+        held = found[1]
+        return lambda: reserve(held)
     return None
 
 
 def main(argv: list[str]) -> int:
+    if found := RE_SKIPPED.fullmatch(" ".join(argv)):
+        return _answer_skipped(found[1])
     command = _command(argv)
     if command is None:
         print(
             "usage: _parallel_pair.py register <N.M|ISS-n> <N.M|ISS-n> [--for LOGIN]\n"
             "       _parallel_pair.py join <N.M|ISS-n>\n"
-            "       _parallel_pair.py release [--abandon <N.M|ISS-n>]",
+            "       _parallel_pair.py release [--abandon <N.M|ISS-n>]\n"
+            "       _parallel_pair.py reserve <N.M|ISS-n|N.M.K|ISS-n.k>\n"
+            "       _parallel_pair.py skipped <N.M>",
             file=sys.stderr,
         )
         return 2
@@ -579,4 +712,6 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    # Every git below, also those of the other modules: the history that other clones see.
+    os.environ.update(GIT_NO_REPLACE_OBJECTS="1", GIT_GRAFT_FILE=os.devnull)
     raise SystemExit(main(sys.argv[1:]))

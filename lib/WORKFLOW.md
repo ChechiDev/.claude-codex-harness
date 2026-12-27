@@ -189,6 +189,19 @@ does what `parallel-start` does on that machine, with the same rollback. It refu
 machine of the other line unless `[parallel] tests = "isolated"` in `harness.toml`. In both
 commands one run at a time works on the worktree of a line; a second one waits.
 
+**Each line keeps its files in origin.** In a pair, every gate (`task`, `issue`, `plan`,
+`doc`, `close`, `task-close`) and the PR first look at what the line really touches: the
+`files:` of all its subtasks plus everything changed in its worktree, committed or not. They
+refuse, before Codex runs or anything is committed, when the two lines touch the same file,
+one depends on or reads what the other changes, or a line touches what is sealed or global
+(`pyproject.toml`, `harness.toml`, a lock file…). Otherwise that list goes to origin in the
+same step, so a wider `files:` is reserved before anybody works on it. If origin cannot be
+read, the gate refuses. After a clash the leader explains it and the **human** chooses: re-plan
+one line, undo the change that nobody planned, or wait for the merge of the other line. The
+task gate also gives Codex the goals of the tasks that the pair skips, to confirm that the
+line needs none of them. `docs/architecture.md` and `docs/conventions.md` are the exception:
+both lines may change them, and `make parallel-update` brings the two versions together.
+
 `make parallel-update` merges `origin/main` into the branch of the line whose worktree it
 runs in (a merge commit, never a rebase). It is what a line needs when the other one was
 merged: the task-close and the PR of the second line do not pass before it.
