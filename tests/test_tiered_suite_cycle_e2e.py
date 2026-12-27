@@ -4,8 +4,10 @@ Task 1.1 is closed: greet(). Subtask 1.2.1 adds hi() and breaks greet(), which o
 tests of task 1.1 see: its steps are green and it closes. The full suite of the PR and of
 the task-close is red. Only then does the task gate of 1.2 run the tests of its task
 alone, so the subtask that repairs it can be approved, built and closed, and the
-task-close, whole again, is green. Codex and gh are the fakes of i0_cycle; in the
-task gate and the task-close this Codex never approves over a red check.
+task-close, whole again, is green. The same way out serves a break that only an e2e test
+sees: `make test` leaves it out, so the PR opens and the task-close, which runs it, is red.
+Codex and gh are the fakes of i0_cycle; in the task gate and the task-close this Codex never
+approves over a red check.
 """
 
 from __future__ import annotations
@@ -15,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-from conftest import TOOLKIT
+from conftest import TOOLKIT, write_control
 from i0_cycle import FAKE_CODEX, fake_tools, gate, git, stack_step
 from i0_projects import Installed, install_project
 
@@ -55,7 +57,8 @@ case "$phase" in
     else verdict "$out" CHANGES_REQUESTED; fi ;;
   task-close)
     out="progress/task_close_$id.md"
-    if green; then verdict "$out" TASK_CLOSE_APPROVED; printf 'MATRIX' >> "$out"
+    if green || [ -n "${I0_BLIND:-}" ]; then
+      verdict "$out" TASK_CLOSE_APPROVED; printf 'MATRIX' >> "$out"
     else
       verdict "$out" CHANGES_REQUESTED
       failed | sed 's/.*/| broken: & | & | gap |/' >> "$out"
@@ -95,6 +98,15 @@ def _code(greeting: str, *, informal: bool = True) -> str:
 
 
 GOOD, BROKEN = "Hello, {name}!", "Hello {name}"
+# Green for every test but the e2e one, which greets nobody.
+BROKEN_FLOW = "Hello, {name or 'you'}!"
+FLOW = "tests/e2e/test_flow.py"
+FLOW_TEST = (
+    '"""The whole flow."""\n\nimport pytest\n\nfrom demo.greet import greet\n\n\n'
+    "@pytest.mark.e2e\ndef test_nobody() -> None:\n"
+    '    """Nobody is greeted."""\n    assert greet("") == "Hello, !"\n'
+)
+WHAT_LEFT_OUT_IS = "the tests that `make test` leaves out"
 
 
 def _stop_command() -> str:
@@ -204,9 +216,8 @@ def _task_11_closed(cycle: Cycle) -> None:
     cycle.verdict("task_close_1.1.md", "TASK_CLOSE_APPROVED", MATRIX.replace("\\n", "\n"))
 
 
-@pytest.fixture
-def cycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Cycle:
-    """Task 1.2 with its first subtask closed and greet(), of task 1.1, broken."""
+def _started(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, flow: bool = False) -> Cycle:
+    """Task 1.1 closed (with an e2e test: flow) and the breakdown of 1.2 approved."""
     monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
     project = install_project(tmp_path, "python")
     env = fake_tools(project, tmp_path, "", "", "")
@@ -223,6 +234,8 @@ def cycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Cycle:
     cycle = Cycle(project, env)
     stack_step(project, env)
     _task_11_closed(cycle)
+    if flow:
+        cycle.write(FLOW, FLOW_TEST)
     git(project, "add", "-A")
     git(project, "commit", "-qm", "task 1.1 done")
     git(project, "push", "-q", "origin", "main")
@@ -231,10 +244,17 @@ def cycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Cycle:
     cycle.spec("1.2.1", "pending")
     cycle.ok(cycle.gate("task", "1.2"), "task gate 1.2")
     assert WHAT_PARTIAL_IS not in cycle.prompt("task")  # a kickoff: the full suite
+    return cycle
+
+
+@pytest.fixture
+def cycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Cycle:
+    """Task 1.2 with its first subtask closed and greet(), of task 1.1, broken."""
+    cycle = _started(tmp_path, monkeypatch)
     out = cycle.subtask("1.2.1", _oracle("1.2.1", "hi", "Hi, Ana!"), _code(BROKEN))
     assert "is red after the close commit" in out and "task-close 1.2" in out
     assert not (tmp_path / "gh.log.body").exists()
-    assert "task-close 1.2" in cycle.ok(project.make("status"), "make status")
+    assert "task-close 1.2" in cycle.ok(cycle.project.make("status"), "make status")
     return cycle
 
 
@@ -272,3 +292,46 @@ def test_without_a_red_task_close_the_task_gate_is_full(cycle: Cycle) -> None:
     cycle.ok(cycle.gate("task", "1.2"), "task gate 1.2")
     assert WHAT_PARTIAL_IS not in cycle.prompt("task")
     assert cycle.token("task_review_1.2.md") == "CHANGES_REQUESTED"
+
+
+def test_a_break_only_an_e2e_test_sees_has_the_same_way_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cycle = _started(tmp_path, monkeypatch, flow=True)
+    out = cycle.subtask("1.2.1", _oracle("1.2.1", "hi", "Hi, Ana!"), _code(BROKEN_FLOW))
+    assert "PR opened for task 1.2" in out  # as before: `make test` does not run it
+
+    # In manual mode the human runs the reviewer and accepts its verdict.
+    write_control(cycle.project.root)
+    manual = cycle.ok(cycle.gate("task-close", "1.2"), "task-close 1.2 (manual)")
+    assert "do not write the receipt of an approval" in manual
+    (cycle.project.root / "harness.toml").unlink()
+
+    # A reviewer that approves over a red e2e test is not believed: nothing later runs it.
+    blind = cycle.gate("task-close", "1.2", I0_BLIND="1")
+    assert blind.returncode != 0 and "approval is refused" in blind.stdout + blind.stderr
+    assert not (cycle.project.root / "progress/task_close_1.2.md").exists()
+    assert "task-close 1.2" in cycle.ok(cycle.project.make("status"), "make status")
+
+    cycle.ok(cycle.gate("task-close", "1.2"), "task-close 1.2 (red)")
+    assert cycle.token("task_close_1.2.md") == "CHANGES_REQUESTED"
+    assert WHAT_LEFT_OUT_IS in cycle.prompt("task-close")
+    verdict = (cycle.project.root / "progress/task_close_1.2.md").read_text()
+    assert f"| broken: {FLOW} |" in verdict
+    assert cycle.recorded() == cycle.head()
+    assert "fix the gaps of task 1.2" in cycle.ok(cycle.project.make("status"), "make status")
+
+    why = f"Repairs {FLOW}."
+    cycle.spec("1.2.2", "pending", why)
+    cycle.ok(cycle.gate("task", "1.2"), "task gate 1.2 (the repair)")
+    assert cycle.token("task_review_1.2.md") == "TASK_APPROVED"
+    assert WHAT_PARTIAL_IS in cycle.prompt("task")
+    oracle = _oracle("1.2.2", "greet", "Hello, !").replace('greet("Ana")', 'greet("")')
+    cycle.subtask("1.2.2", oracle, _code(GOOD), why)
+    for phase in ("task", "plan", "code", "doc"):
+        assert WHAT_LEFT_OUT_IS not in cycle.prompt(phase)
+
+    cycle.ok(cycle.gate("task-close", "1.2"), "task-close 1.2 (green)")
+    assert cycle.token("task_close_1.2.md") == "TASK_CLOSE_APPROVED"
+    assert WHAT_LEFT_OUT_IS in cycle.prompt("task-close")
+    assert cycle.recorded() == "green"

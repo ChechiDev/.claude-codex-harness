@@ -22,7 +22,10 @@ a `gap` row.
 A red check → `CHANGES_REQUESTED`. Its log, in the prompt, is part of your input: one `gap`
 row per failure (the failing test and what broke), and under `## Gaps` the subtask that would
 repair it. In a tiered suite (the steps of a subtask run only the tests of its task) this is
-where a failure in another zone shows first.
+where a failure in another zone shows first, and the only gate that runs the `integration` and
+`e2e` tests, when the prompt says so. Of those, one that was skipped proves nothing; and one
+that failed, or was skipped, only because a service is not running is a `gap` row that names the
+service, with no subtask: the human starts it and the gate runs again.
 
 Verdict in `progress/task_close_<N.M>.md` (`progress/phase_close_<NN>.md`):
 

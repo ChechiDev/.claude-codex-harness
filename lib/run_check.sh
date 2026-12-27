@@ -5,6 +5,8 @@
 #
 #   harness/run_check.sh [--decision] [--record [--reuse]] [--subset <task>]
 #                        [--assume <target>] [--log <file>]
+#   harness/run_check.sh --left-out [--log <file>]
+#                                          only the tests that `make test` leaves out
 #   harness/run_check.sh --validate        findings only, the check does not run
 #   harness/run_check.sh --covers-verify   exit 0 when `make check` is the harness's own,
 #                                          so it runs the project's whole `make verify`
@@ -41,6 +43,11 @@
 #             full check. A partial green never writes the green record: it has its own,
 #             .git/harness-check-partial.log, that only another --subset run of the same
 #             list, tree and environment takes (which also takes a full one).
+# --left-out  the second half of a task-close in a tiered suite, after the check itself: `make
+#             test-integration` and `make test-e2e`, whichever markers TEST_SELECT deselects
+#             (_test_select.py left-out), under the check lock. Nothing to add, nothing said:
+#             exit 0. It appends to the log, and neither writes, takes nor drops a green
+#             record: those speak of `make check`.
 # --assume T  the gate's counterfactual run: HARNESS_ASSUME_APPROVED=T (issue #27).
 # --log F     check output and findings go to F; findings also go to stderr.
 set -uo pipefail
@@ -54,7 +61,7 @@ HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="${CLAUDE_PROJECT_DIR:-$PWD}"
 cd "$PROJECT_DIR" || exit 1
 
-DECISION=0; RECORD=0; REUSE=0; VALIDATE=0; COVERS=0; ASSUME=""; LOG=""; SUBSET=""; IGNORED=()
+DECISION=0; RECORD=0; REUSE=0; VALIDATE=0; COVERS=0; LEFT_OUT=0; ASSUME=""; LOG=""; SUBSET=""; IGNORED=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --decision) DECISION=1 ;;
@@ -62,6 +69,7 @@ while [ $# -gt 0 ]; do
     --reuse)    REUSE=1 ;;
     --validate) VALIDATE=1 ;;
     --covers-verify) COVERS=1 ;;
+    --left-out) LEFT_OUT=1 ;;
     --assume)   ASSUME="${2:-}"; shift ;;
     --subset)   SUBSET="${2:-}"; shift ;;
     --log)      LOG="${2:-}"; shift ;;
@@ -126,6 +134,14 @@ if [ -n "${TEST_FILES+set}" ]; then
     finding "run_check: TEST_FILES is set: it would leave tests out of the check; dropped —" \
       "fix: unset TEST_FILES"
   fi
+fi
+# In a tiered suite, TEST_SELECT too: with a `?=` it would leave out tests that --left-out
+# knows nothing of.
+if [ -n "${TEST_SELECT+set}" ] &&
+    "${ENVCMD[@]}" python3 -E -s "$HARNESS_DIR/_test_select.py" adds >/dev/null 2>&1; then
+  ENVCMD+=(-u TEST_SELECT)
+  finding "run_check: TEST_SELECT is set: it would leave tests out of the check; dropped —" \
+    "fix: unset TEST_SELECT"
 fi
 ENVCMD+=(PYTHONNOUSERSITE=1 HARNESS_RUN_CHECK=1)
 [ -z "$ASSUME" ] || ENVCMD+=(HARNESS_ASSUME_APPROVED="$ASSUME")
@@ -208,6 +224,49 @@ unset _found
 if [ "$COVERS" = 1 ]; then
   [ ${#FINDINGS[@]} -eq 0 ] && [ -z "${HARNESS_CHECK_CMD+set}" ]
   exit $?
+fi
+
+# ── the tests that `make test` leaves out ────────────────────────────────────
+# The check before it has already said the findings above.
+left_out() {
+  local out=/dev/stdout targets rc lock fd wait="${HARNESS_CHECK_LOCK_TIMEOUT:-1800}"
+  local select=("${ENVCMD[@]}" python3 -E -s "$HARNESS_DIR/_test_select.py")
+  [ -z "$LOG" ] || out="$LOG"
+  "${select[@]}" adds >/dev/null 2>&1
+  [ $? -ne 4 ] || return 0  # no tiered suite; any other failure is said below
+  # The lock of harness.mk, from here on: the selection runs `make -n`, which still runs the
+  # recipe lines that have $(MAKE). LOCK_HELD as there: a test may run `make check`.
+  if ! lock="$(git rev-parse --git-path harness-check.lock 2>/dev/null)" ||
+      ! command -v flock >/dev/null 2>&1 || ! exec {fd}>>"$lock"; then
+    fail "run_check: no check lock (git, flock): the tests that make test leaves out did not run" >>"$out"
+    return 1
+  fi
+  flock -E 75 -w "$wait" "$fd"; rc=$?
+  if [ "$rc" -ne 0 ]; then
+    fail "run_check: timed out after ${wait}s waiting for $lock (another check is running):" \
+      "the tests that make test leaves out did not run" >>"$out"
+    return 1
+  fi
+  targets="$("${select[@]}" left-out 2>&1)"; rc=$?
+  if [ "$rc" -ne 0 ]; then
+    fail "run_check: ${targets:-the tests that make test leaves out are not known}" >>"$out"
+    return 1
+  fi
+  [ -n "$targets" ] || return 0
+  mapfile -t targets <<<"$targets"
+  echo "LEFT-OUT TESTS: make ${targets[*]}" >>"$out"
+  # One command per target (make builds what two share only once), all of them even after a
+  # red one. -r: the failures, and why a test was skipped (a service that is not there?).
+  local target; rc=0
+  for target in "${targets[@]}"; do
+    "${ENVCMD[@]}" HARNESS_CHECK_LOCK_HELD=1 PYTEST_ADDOPTS=-rfEs \
+      make --no-print-directory "$target" >>"$out" 2>&1 </dev/null || rc=1
+  done
+  return "$rc"
+}
+if [ "$LEFT_OUT" = 1 ]; then
+  [ -z "${HARNESS_CHECK_CMD+set}" ] || exit 0  # a fixture's check is all there is
+  left_out; exit $?
 fi
 
 # ── report ───────────────────────────────────────────────────────────────────

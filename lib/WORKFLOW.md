@@ -301,6 +301,11 @@ code gate, doc, close). Without that line every step runs the full suite, as alw
   the full suite.
 - **Always the full suite:** task-close, phase-close, every other gate, the issues lane, the PR
   and a manual commit. A partial green never stands for a full one.
+- **The task-close also runs the tests that `make test` leaves out**, `integration` and `e2e`
+  (`make test-integration`, `make test-e2e`): no other step or gate does, the PR included. One
+  that fails makes it red, with the same way out as below. If it failed only because a service
+  is not running (a database, the network), no subtask repairs it: ask the human to start the
+  service, and run the task-close again.
 - **A regression in another zone shows after the last close**, in the check of the PR or in the
   task-close. The way out: run the **task-close gate** (its check is red, its verdict names
   what broke) → claude-planner writes the subtask that repairs it → **task gate** → user OK →

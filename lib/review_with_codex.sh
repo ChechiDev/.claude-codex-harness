@@ -143,6 +143,23 @@ run_check_recorded() {
 run_check_reusing() {
   bash "$RUN_CHECK" --decision --record --reuse ${2:+--subset "$2"} --log "$1"
 }
+# The task-close adds the tests that `make test` leaves out (tiered suite; no other step runs
+# them). $1 = log of the check, which it continues. Into CHECK_RC, red if either half is, and
+# LEFT_OUT_STEP, what the reviewer has to know; nothing changes when there is nothing to add.
+LEFT_OUT_STEP=""; LEFT_OUT_RC=0
+run_left_out() {
+  bash "$RUN_CHECK" --decision --left-out --log "$1"; LEFT_OUT_RC=$?
+  [ "$CHECK_RC" -ne 0 ] || CHECK_RC=$LEFT_OUT_RC
+  grep -q '^LEFT-OUT TESTS: ' "$1" || return 0
+  LEFT_OUT_STEP="
+
+After it the harness ran, in the same log from the line LEFT-OUT TESTS, the tests that \`make test\` leaves out
+(integration, e2e): exit code $LEFT_OUT_RC. The exit code above is red if either part is. A test
+skipped there proves nothing. If one failed, or was skipped (its line SKIPPED says why), only
+because a service it needs is not running (a database, the network), the work has no gap to
+repair: the verdict is CHANGES_REQUESTED all the same, and its row says which service the human
+has to start before this gate runs again."
+}
 # PR barrier: exit 0 only when the green record matches the exact current state.
 green_record_current() {
   local fp
@@ -168,9 +185,9 @@ close_note_file() { git rev-parse --git-path "harness-gate-runs/task-close-red_$
 # (a lock timeout, a test target that refuses to start, an invariant) is no reason to leave
 # tests out. So the last section of check.sh, which `make check` reaches even with a red
 # verify, has to be green, and pytest's summary (not a FAILED line, which a test may print)
-# or coverage has to say it.
+# or coverage has to say it. The tests of run_left_out come after that section.
 tests_red() {
-  awk '/^── 9\. Summary /{last = 1; ok = 0} last && /Harness invariants OK\./{ok = 1}
+  awk '/^LEFT-OUT TESTS: /{exit} /^── 9\. Summary /{last = 1; ok = 0} last && /Harness invariants OK\./{ok = 1}
     END{exit !ok}' "$1" &&
     grep -qE '[0-9]+ (failed|errors?)\b.* in [0-9.]+s|^Coverage failure: ' "$1"
 }
@@ -1315,6 +1332,7 @@ else
     *) run_check_recorded "$CHECK_LOG" "$SUBSET" ;;
   esac
   CHECK_RC=$?
+  [ "$PHASE" != "task-close" ] || run_left_out "$CHECK_LOG"
   [ "$PHASE" != "task-close" ] || close_red_note "$ID" "$CHECK_RC" "$CHECK_LOG" "$CLOSE_HEAD"
 fi
 [ "$PHASE" != "code" ] || code_gate_record "$ID" "$CHECK_RC" "$CHECK_LOG"
@@ -1669,7 +1687,7 @@ Test suite: this sandbox cannot run it (local sockets are blocked).
 Do NOT run \`make check\`, \`make verify\`, the tests or anything that runs them.
 The harness ran \`$CHECK_CMD\` outside the sandbox just before this session:
 exit code $CHECK_RC, full output in $CHECK_LOG.
-That result is the one AGENTS.md step 1 asks for.$PARTIAL_STEP$ASSUME_STEP$CLOSE_STEP$POLICY_STEP$REPLAN_STEP$SKIPPED_STEP
+That result is the one AGENTS.md step 1 asks for.$LEFT_OUT_STEP$PARTIAL_STEP$ASSUME_STEP$CLOSE_STEP$POLICY_STEP$REPLAN_STEP$SKIPPED_STEP
 
 Respect your role's output contract (write the verdict/result to the indicated
 progress/ file and return a single reference line).
@@ -1736,6 +1754,8 @@ if [ "$MODE_EXEC" = "manual" ]; then
       echo "./harness/review_with_codex.sh pr $LAST_TASK"
     fi
   else
+    [ "$LEFT_OUT_RC" -eq 0 ] ||
+      echo "--- the integration or e2e tests are red: do not write the receipt of an approval, run this gate again ---"
     echo "--- after Codex writes the verdict, write its receipt (human only) ---"
     echo "python3 harness/_verdict.py receipt $PHASE $ID"
     echo "--- then keep it in the review history ---"
@@ -1831,6 +1851,15 @@ if [ -n "$REPLAN_SNAP$REPLAN_DRIFT" ] && [ "$REPLAN_TOKEN" != "CHANGES_REQUESTED
     attempt_end "$STEP" "$ID" fail "re-plan oracle changes not accounted for"
     exit 1
   fi
+fi
+# No later check runs the tests that `make test` leaves out: over a red one of them an approval
+# is undone (the EXIT trap), and the gate has to run again.
+if [ "$LEFT_OUT_RC" -ne 0 ] &&
+    [ "$(python3 "$HARNESS_PY" verdict "$VERDICT_FILE" 2>/dev/null)" != "CHANGES_REQUESTED" ]; then
+  fail "task-close of $ID: the tests that make test leaves out are red (log: $CHECK_LOG): the" \
+    "approval is refused and the previous verdict restored; run the gate again" >&2
+  attempt_end "$STEP" "$ID" fail "approved over red integration or e2e tests"
+  exit 1
 fi
 # Validate and make the verdict final (receipt included); an invalid one is undone.
 if ! TOKEN="$(python3 "$VERDICT_PY" commit --owner $$ "$PHASE" "$VERDICT_FILE")"; then

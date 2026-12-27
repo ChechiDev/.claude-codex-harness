@@ -897,6 +897,11 @@ the PR is not opened and `make status` points to the task-close. Then:
 3. The usual cycle of that subtask. Its close opens the PR once the full suite is green.
 4. The task-close again, whole.
 
+The task-close also runs the `integration` and `e2e` tests, which `make test` leaves out and no
+other step runs. One that fails has the same way out; the PR may be open by then, so do not
+merge it before the task-close is green. If it is red only because a service is not running
+(a database, the network), there is nothing to repair: start it and run the task-close again.
+
 ## Recovery when a hook blocks Claude
 
 The two guards (`guard_write.sh`, `guard_bash.sh`) fail closed: if they cannot

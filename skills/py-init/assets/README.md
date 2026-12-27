@@ -33,7 +33,7 @@ make test              # every test except integration/e2e markers, with coverag
                        # (in parallel, pytest-xdist; TEST_JOBS=0 runs serially)
 make test TEST_FILES="tests/unit/test_x.py"  # only those files
 make test-integration  # tests marked integration (needs the services)
-make test-e2e          # tests marked e2e (by hand: real network)
+make test-e2e          # tests marked e2e (real network); the task-close gate runs both
 make audit             # known vulnerabilities (pip-audit; needs network)
 
 # Validate workflow YAML locally (pyyaml not in project deps — use --with)

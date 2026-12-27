@@ -359,11 +359,20 @@ a project whose Makefile declares `TEST_FILES` ([how to turn it on](configuratio
 |------|-------|
 | `plan`, implementer's Stop hook, `code`, `doc`, `close` of a task's subtask, with their counterfactual and third runs | those of the task and the touched ones |
 | `task`, only while the last `task-close` of that task had a red check | the same |
-| any other `task` gate, `task-close`, `phase-close`, the issues lane, the other gates, `pr`, `HARNESS_ALLOW_COMMIT=1` | all |
+| any other `task` gate, `phase-close`, the issues lane, the other gates, `pr`, `HARNESS_ALLOW_COMMIT=1` | all of `make test` |
+| `task-close` | all of `make test`, then the `integration` and `e2e` ones it leaves out |
 
 A partial green is its own record, `.git/harness-check-partial.log`, bound to the list, the
 tree and the environment. Only a partial check of the same list takes it (or a full green);
 nothing that needs the full check reads it.
+
+The last row is `run_check.sh --left-out`, after the check and in the same log (from the line
+`LEFT-OUT TESTS`): the `test-integration` and `test-e2e` targets whose marker `TEST_SELECT`
+deselects, unless `make verify` runs them. It takes the check lock, runs every time (no green
+record speaks of these tests, and it neither writes nor drops one) and makes the check of the
+gate red if one fails. A target that is missing or does nothing is red too, with the reason. An
+approval over a red one is refused, because no later check would run them; in manual mode the
+gate only tells the human not to write its receipt.
 
 `.git/harness-gate-runs/task-close-red_<N.M>` holds the commit on which the full check of the
 task-close was red. `review_with_codex.sh` writes it, never with a `HARNESS_CHECK_CMD`

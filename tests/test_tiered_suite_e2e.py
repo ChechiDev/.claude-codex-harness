@@ -435,6 +435,142 @@ def test_the_prompt_says_what_a_partial_check_is(tiered: Tiered) -> None:
     assert "PARTIAL CHECK" not in _step(tiered, "plan").stdout
 
 
+# ── the tests that `make test` leaves out: only the task-close runs them ─────
+
+E2E = "tests/e2e/test_flow.py"
+INTEGRATION = "tests/integration/test_db.py"
+MARK = "import pytest\n\npytestmark = pytest.mark.{0}\n\n\n"
+# `make test` deselects them; each marker has its own target, green when it has no test.
+SELECTED = (
+    "TEST_FILES :=\nTEST_SELECT := not integration and not e2e\n"
+    'test:\n\t@$(PYTEST) -m "$(TEST_SELECT)" $(TEST_FILES)\n'
+    + "".join(
+        f"test-{marker}:\n\t@$(PYTEST) -m {marker} || [ $$? -eq 5 ]\n"
+        for marker in ("integration", "e2e")
+    )
+)
+
+
+@pytest.fixture
+def marked(project: Project, tmp_path: Path) -> Tiered:
+    tiered = _tiered(project, tmp_path, SELECTED)
+    project.write(E2E, MARK.format("e2e") + PASS)
+    project.write(INTEGRATION, MARK.format("integration") + PASS)
+    project.commit_all("chore: marked tests")
+    return tiered
+
+
+def _left_out(tiered: Tiered, tmp_path: Path, env: dict[str, str] | None = None) -> tuple[int, str]:
+    log = tmp_path / "close.log"
+    log.write_text("the check\n")
+    tiered.log.unlink(missing_ok=True)
+    args = ("--decision", "--left-out", "--log", str(log))
+    res = tiered.project.run("run_check.sh", None, *args, env=env)
+    assert log.read_text().startswith("the check\n")  # it goes after the check's own
+    return res.returncode, log.read_text() + _text(res)
+
+
+def test_the_left_out_tests_run_after_the_check(marked: Tiered, tmp_path: Path) -> None:
+    assert marked.check().returncode == 0
+    assert marked.ran() == sorted(["cov=", "lint", *ALL])
+    rc, out = _left_out(marked, tmp_path)
+    assert rc == 0, out
+    assert marked.ran() == [E2E, INTEGRATION]
+    assert "LEFT-OUT TESTS" in out
+    assert marked.has(FULL_RECORD)
+
+
+def test_every_red_left_out_test_is_seen_in_one_run(marked: Tiered, tmp_path: Path) -> None:
+    for rel, marker in ((E2E, "e2e"), (INTEGRATION, "integration")):
+        marked.project.write(rel, MARK.format(marker) + FAIL)
+    rc, out = _left_out(marked, tmp_path)
+    assert rc != 0
+    assert f"FAILED {E2E}" in out and f"FAILED {INTEGRATION}" in out
+
+
+def test_two_targets_on_one_recipe_both_run(marked: Tiered, tmp_path: Path) -> None:
+    """Make builds a shared prerequisite once: with both in one command, only the first runs."""
+    makefile = marked.project.root / "Makefile"
+    text = makefile.read_text()
+    start = text.index("test-integration:")
+    end = text.index("env-check:")
+    shared = (
+        "test-integration: WHAT := integration\ntest-e2e: WHAT := e2e\n"
+        "test-integration test-e2e: marked\nmarked:\n\t@$(PYTEST) -m $(WHAT)\n"
+    )
+    makefile.write_text(text[:start] + shared + text[end:])
+    rc, out = _left_out(marked, tmp_path)
+    assert rc == 0, out
+    assert marked.ran() == [E2E, INTEGRATION]
+
+
+def test_no_left_out_test_is_green(tiered: Tiered, tmp_path: Path) -> None:
+    tiered.project.write(
+        "Makefile",
+        (tiered.project.root / "Makefile").read_text().replace(ONE_PASS, SELECTED),
+    )
+    rc, out = _left_out(tiered, tmp_path)
+    assert rc == 0, out
+    assert tiered.ran() == []
+
+
+def test_a_project_that_runs_everything_adds_nothing(tiered: Tiered, tmp_path: Path) -> None:
+    tiered.project.write(E2E, MARK.format("e2e") + FAIL)
+    rc, out = _left_out(tiered, tmp_path, {"TEST_SELECT": "not e2e"})
+    assert (rc, out) == (0, "the check\n")
+    assert tiered.ran() == []
+
+
+def test_a_missing_target_is_red_and_says_so(marked: Tiered, tmp_path: Path) -> None:
+    makefile = marked.project.root / "Makefile"
+    makefile.write_text(makefile.read_text().replace("test-e2e:", "other:"))
+    rc, out = _left_out(marked, tmp_path)
+    assert rc != 0 and "test-e2e" in out
+    assert marked.ran() == []
+
+
+def test_the_left_out_tests_wait_for_the_check_lock(marked: Tiered, tmp_path: Path) -> None:
+    lock = marked.project.root / ".git/harness-check.lock"
+    holder = subprocess.Popen(["flock", str(lock), "sh", "-c", "echo held; sleep 30"],
+                              stdout=subprocess.PIPE, text=True)  # fmt: skip
+    try:
+        assert holder.stdout is not None and holder.stdout.readline() == "held\n"
+        rc, out = _left_out(marked, tmp_path, {"HARNESS_CHECK_LOCK_TIMEOUT": "1"})
+    finally:
+        holder.terminate()
+        holder.wait()
+    assert rc != 0 and "timed out" in out
+    assert marked.ran() == []
+
+
+def test_the_log_says_why_a_left_out_test_was_skipped(marked: Tiered, tmp_path: Path) -> None:
+    """A skip is not red (it may be of another platform), and may hide a service that is not
+    there: the reviewer has to see its reason, and refuse then."""
+    skip = "def test_ac1() -> None:\n    pytest.skip('no database here')\n"
+    marked.project.write(INTEGRATION, MARK.format("integration") + skip)
+    rc, out = _left_out(marked, tmp_path)
+    assert rc == 0 and "SKIPPED [1]" in out and "no database here" in out
+    marked.project.write(E2E, MARK.format("e2e") + FAIL)
+    _, out = _left_out(marked, tmp_path)
+    assert "SKIPPED [1]" in out and "no database here" in out
+    assert f"FAILED {E2E}" in out
+
+
+def test_a_left_out_test_may_run_the_check_itself(marked: Tiered, tmp_path: Path) -> None:
+    """As a test of the check: the lock is held, so a `make check` inside does not wait for it."""
+    held = "def test_ac1() -> None:\n    assert os.environ['HARNESS_CHECK_LOCK_HELD'] == '1'\n"
+    marked.project.write(E2E, "import os\n\n" + MARK.format("e2e") + held)
+    rc, out = _left_out(marked, tmp_path)
+    assert rc == 0, out
+
+
+def test_the_steps_of_a_subtask_never_run_them(marked: Tiered) -> None:
+    for step in SUBTASK_STEPS:
+        res = _step(marked, step)
+        assert not {E2E, INTEGRATION} & set(marked.ran()), step
+        assert "LEFT-OUT TESTS" not in _text(res)
+
+
 # ── a real installed project ─────────────────────────────────────────────────
 
 

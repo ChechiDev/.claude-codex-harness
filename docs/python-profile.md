@@ -82,7 +82,8 @@ Not in the base, documented as opt-in:
   controller (0%). pytest-cov's own copy of the threshold is set to 0; the threshold is
   still `[tool.coverage.report]`, applied by `coverage report` after the run.
 - Markers are the only criterion: `make test-integration` (CI `integration` job, inside
-  `ci.yml`, with Postgres/Redis service containers) and `make test-e2e` (by hand). The
+  `ci.yml`, with Postgres/Redis service containers) and `make test-e2e`. In a tiered suite the
+  task-close gate runs both ([configuration](configuration.md#integration-and-e2e-tests-in-the-task-close)). The
   root `conftest.py` fails a test under `tests/integration/` or `tests/e2e/` that lacks
   its marker.
 - Contract: no test selected (empty scaffold, or only integration/e2e tests) is green;

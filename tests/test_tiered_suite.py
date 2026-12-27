@@ -958,6 +958,197 @@ def test_claude_cannot_write_the_partial_record(project: Project, tmp_path: Path
             assert res.returncode == BLOCKED, command
 
 
+# ── what the task-close adds: the tests `make test` leaves out ───────────────
+
+
+SELECT = "TEST_SELECT := not integration and not e2e\n"
+MARKED = """test-integration:
+\tpytest -m integration
+test-e2e:
+\tpytest -m e2e
+"""
+SELECTED = TIERED.replace("pytest ", 'pytest -m "$(TEST_SELECT)" ')
+BOTH = ["test-integration", "test-e2e"]
+
+
+def _left_out(
+    plan: Plan, makefile: str, env: dict[str, str] | None = None
+) -> tuple[int, list[str]]:
+    _put(plan, "Makefile", makefile)
+    res = subprocess.run(
+        ["python3", str(TOOLKIT / "lib/_test_select.py"), "left-out"],
+        cwd=plan.root, env={**os.environ, **(env or {})}, text=True, capture_output=True,
+        check=False,
+    )  # fmt: skip
+    return res.returncode, res.stdout.splitlines()
+
+
+@pytest.mark.parametrize(
+    ("select", "expected"),
+    [
+        ("not integration and not e2e", BOTH),
+        ("not (integration or e2e)", BOTH),
+        ("not e2e", ["test-e2e"]),
+        ("not integration and not slow", ["test-integration"]),
+        ("not slow", []),
+        ("not (integration and e2e)", ["test-e2e"]),  # the tests with both markers
+        ("unit", BOTH),
+        ("", []),
+        ("not e2e(kind=1)", BOTH),  # nothing here can read it: both run
+    ],
+)
+def test_the_tests_make_test_leaves_out(tiered: Plan, select: str, expected: list[str]) -> None:
+    makefile = f"TEST_SELECT := {select}\n{SELECTED}{MARKED}"
+    assert _left_out(tiered, makefile) == (0, expected)
+
+
+def test_the_python_template_leaves_both_out(tiered: Plan) -> None:
+    text = (TOOLKIT / "templates/Makefile").read_text()
+    assert _left_out(tiered, text) == (0, BOTH)
+
+
+def test_nothing_is_left_out_without_the_selection(tiered: Plan) -> None:
+    """`make test` runs every test already, whatever the environment says."""
+    env = {"TEST_SELECT": "not e2e"}
+    assert _left_out(tiered, TIERED + MARKED, env) == (0, [])
+
+
+def test_nothing_is_added_when_the_tiered_suite_is_off(tiered: Plan) -> None:
+    off = SELECTED.replace("TEST_FILES ?=\n", "").replace("$(TEST_FILES)", "")
+    assert _left_out(tiered, SELECT + off + MARKED) == (0, [])
+
+
+def test_a_c_project_adds_nothing(tiered: Plan) -> None:
+    assert _left_out(tiered, (TOOLKIT / "templates-c/Makefile").read_text()) == (0, [])
+
+
+def test_a_makefile_nobody_can_ask_adds_nothing_when_off(tiered: Plan) -> None:
+    broken = "ifneq ($(MAKECMDGOALS),check)\n$(error only check)\nendif\n"
+    assert _left_out(tiered, broken + SELECT + "check:\n\ttrue\n") == (0, [])
+
+
+def test_what_verify_already_runs_is_not_run_twice(tiered: Plan) -> None:
+    makefile = SELECT + SELECTED.replace("verify: test", "verify: test test-integration") + MARKED
+    assert _left_out(tiered, makefile) == (0, ["test-e2e"])
+
+
+def test_a_marker_without_its_target_is_said(tiered: Plan) -> None:
+    only = MARKED[: MARKED.index("test-e2e")]
+    rc, out = _left_out(tiered, SELECT + SELECTED + only)
+    assert rc == FULL
+    assert "test-e2e" in out[0] and "test-integration" not in out[0]
+
+
+def test_a_target_without_a_recipe_is_said(tiered: Plan) -> None:
+    """Make takes a .PHONY name alone as a target with nothing to do: green, and no test ran."""
+    only = MARKED[: MARKED.index("test-e2e")]
+    rc, out = _left_out(tiered, ".PHONY: test-e2e\n" + SELECT + SELECTED + only)
+    assert rc == FULL
+    assert "test-e2e" in out[0]
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["test: TEST_SELECT := not e2e\n",
+     "ifdef CI\nTEST_SELECT := not e2e\nendif\n",
+     "test: export TEST_SELECT = not e2e\n"],
+)  # fmt: skip
+def test_a_selection_out_of_sight_of_make_counts(tiered: Plan, line: str) -> None:
+    """Of one target, or under a condition: nothing says it holds in the check, so it does."""
+    assert _left_out(tiered, SELECTED + line + MARKED) == (0, ["test-e2e"])
+
+
+def test_an_inherited_selection_is_not_the_project_s(tiered: Plan) -> None:
+    makefile = "TEST_SELECT ?=\n" + SELECTED + MARKED
+    assert _left_out(tiered, makefile, {"TEST_SELECT": "not e2e"}) == (0, [])
+
+
+def test_a_step_of_verify_that_makes_the_target_runs_it(tiered: Plan) -> None:
+    steps = "verify: test\n\t@$(MAKE) --no-print-directory test-e2e\n"
+    makefile = SELECT + SELECTED.replace("verify: test\n", steps) + MARKED
+    assert _left_out(tiered, makefile) == (0, ["test-integration"])
+
+
+def test_a_python_project_may_have_no_pyproject(tiered: Plan) -> None:
+    (tiered.root / "pyproject.toml").unlink()
+    assert _left_out(tiered, SELECT + SELECTED + MARKED) == (0, BOTH)
+    assert _left_out(tiered, "TESTS := tests\n" + SELECT + SELECTED + MARKED) == (0, BOTH)
+
+
+def test_a_python_project_may_have_a_variable_named_tests(tiered: Plan) -> None:
+    assert _left_out(tiered, "TESTS := tests\n" + SELECT + SELECTED + MARKED) == (0, BOTH)
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["$(MAKE) -C front", "$(MAKE) --no-print-directory -C front",
+     "$(MAKE) --directory=front", "cd front && $(MAKE) --no-print-directory",
+     "$(MAKE) -sf front/Makefile", "$(MAKE) -sC front", "$(MAKE) -f front/Makefile",
+     "$(MAKE) --makefile=front/Makefile"],
+)  # fmt: skip
+def test_the_same_target_of_another_folder_is_another_one(tiered: Plan, command: str) -> None:
+    _put(tiered, "front/Makefile", "test-e2e:\n\tnpm test\n")
+    steps = f"verify: test\n\t@{command} test-e2e\n"
+    makefile = SELECT + SELECTED.replace("verify: test\n", steps) + MARKED
+    assert _left_out(tiered, makefile) == (0, BOTH)
+
+
+def test_with_nothing_left_out_no_recipe_is_looked_at(tiered: Plan) -> None:
+    """Make runs the lines with $(MAKE) even in a dry run: they may prepare a database."""
+    steps = "verify:\n\t@touch prepared; $(MAKE) test\n"
+    makefile = SELECTED.replace("verify: test\n", steps) + MARKED
+    assert _left_out(tiered, makefile) == (0, [])
+    assert not (tiered.root / "prepared").exists()
+
+
+def test_a_declaration_in_an_include_is_seen_when_make_does_not_answer(tiered: Plan) -> None:
+    """Not silence: the task-close says why it cannot tell."""
+    _put(tiered, "own.mk", "TEST_FILES :=\n" + SELECT)
+    broken = "include own.mk\nifneq ($(MAKECMDGOALS),check)\n$(error only check)\nendif\n"
+    rc, out = _left_out(tiered, broken + "check:\n\ttrue\n")
+    assert rc == FULL and "make cannot say" in out[0]
+
+
+def test_the_same_recipe_is_no_proof_that_verify_ran_the_marker(tiered: Plan) -> None:
+    run = "\t./run-unit-integration-e2e\n"
+    makefile = (
+        f"TEST_FILES :=\n{SELECT}verify: test\ntest: export WHAT := unit\ntest:\n{run}"
+        f"test-integration:\n{run}test-e2e:\n{run}"
+    )
+    assert _left_out(tiered, makefile) == (0, BOTH)
+
+
+def test_a_conditional_declaration_still_adds_them(tiered: Plan) -> None:
+    """In doubt a subtask runs every test of `make test`: these are still left out of it."""
+    under = "ifeq ($(MAKECMDGOALS),verify)\nTEST_FILES :=\nendif\n"
+    makefile = under + SELECT + SELECTED.replace("TEST_FILES ?=\n", "") + MARKED
+    assert _left_out(tiered, makefile) == (0, BOTH)
+
+
+def test_only_the_task_close_adds_them() -> None:
+    text = (TOOLKIT / "lib/review_with_codex.sh").read_text()
+    assert text.count("--left-out") == 1
+    call = '[ "$PHASE" != "task-close" ] || run_left_out "$CHECK_LOG"'
+    assert text.count('run_left_out "$') == 1 and call in text
+
+
+def test_a_red_left_out_test_opens_the_way_out(tiered: Plan) -> None:
+    """The check itself is green: the failure is in the part after it, whose output may
+    hold anything, a summary of check.sh too."""
+    (tiered.root / RUNS).mkdir()
+    log = f"=== 20 passed in 2.0s ===\n{END}\nLEFT-OUT TESTS: make test-e2e\n{SUMMARY}\n{RAN}"
+    assert _note(tiered, NOTE.format("1.1", 1), log=log) == (0, "")
+    assert _red(tiered)
+
+
+def test_left_out_tests_that_cannot_start_do_not_count(tiered: Plan) -> None:
+    (tiered.root / RUNS).mkdir()
+    log = f"=== 20 passed in 2.0s ===\n{END}\nLEFT-OUT TESTS: make test-e2e\ndocker: not found"
+    rc, out = _note(tiered, NOTE.format("1.1", 1), log=log)
+    assert rc == 0 and "its log shows no failed test" in out
+    assert not _red(tiered)
+
+
 # ── without the declaration the launcher is the one of today ─────────────────
 
 
@@ -995,6 +1186,23 @@ def test_a_variable_of_an_undeclared_project_still_passes(project: Project) -> N
     _, out, err = _launch(project, env={"TEST_FILES": "mine"})
     assert "files=[mine]" in out
     assert "TEST_FILES is set" not in out + err
+
+
+def test_an_inherited_selection_never_shrinks_a_check(project: Project) -> None:
+    show = "check:\n\t@echo select=[$(TEST_SELECT)]\n"
+    project.write("Makefile", "TEST_FILES :=\nTEST_SELECT ?=\n" + show)
+    project.commit_all("makefile")
+    _, out, err = _launch(project, env={"TEST_SELECT": "not e2e"})
+    assert "select=[]" in out and "TEST_SELECT is set" in out + err
+    project.write("Makefile", show)  # the tiered suite off: as before
+    project.commit_all("off")
+    _, out, err = _launch(project, env={"TEST_SELECT": "mine"})
+    assert "select=[mine]" in out and "TEST_SELECT is set" not in out + err
+    project.write("own.mk", "")
+    project.write("Makefile", "WHERE := .\ninclude $(WHERE)/own.mk\n" + show)
+    project.commit_all("an include nobody can follow")
+    _, out, err = _launch(project, env={"TEST_SELECT": "mine"})
+    assert "select=[mine]" in out and "TEST_SELECT is set" not in out + err
 
 
 def test_an_inherited_list_never_shrinks_a_full_check(project: Project) -> None:
