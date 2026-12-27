@@ -597,8 +597,8 @@ NOT_IN_CLAUDES_SANDBOX: dict[str, str] = {
     "project_init.py": "human-run make project-init (asks; gh needs network)",
     "_verdict.py": "run by review_with_codex.sh (excluded); a sealer for Claude",
     "check.sh": "reads only",
-    "run_check.sh": "writes $TMPDIR and .git/harness-check.{ok,log}, never progress/",
-    "_green_seal.py": "run by run_check.sh; writes .git/harness-check.log, never progress/",
+    "run_check.sh": "writes $TMPDIR and .git/harness-check*.{ok,log}, never progress/",
+    "_green_seal.py": "run by run_check.sh; writes .git/harness-check*.log, never progress/",
 }
 # A coarse net, not a proof: it over-includes (then classify the script as not a
 # writer) rather than miss one. Python: any open/write/rename/dump; shell: any

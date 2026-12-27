@@ -3,7 +3,8 @@
 # harness/run_check.sh. Gates, close and the PR barrier decide only through it; a
 # direct `make check` is a convenience run that reports but decides nothing.
 #
-#   harness/run_check.sh [--decision] [--record [--reuse]] [--assume <target>] [--log <file>]
+#   harness/run_check.sh [--decision] [--record [--reuse]] [--subset <task>]
+#                        [--assume <target>] [--log <file>]
 #   harness/run_check.sh --validate        findings only, the check does not run
 #   harness/run_check.sh --covers-verify   exit 0 when `make check` is the harness's own,
 #                                          so it runs the project's whole `make verify`
@@ -32,6 +33,14 @@
 # --reuse     with --record: when both are of exactly this tree and environment, say so,
 #             give the output of that run and do not run the check again. In any doubt it
 #             runs. HARNESS_FRESH_CHECK=1 (the human's way) always runs it.
+# --subset T  a partial check (tiered suite): only the tests of task T (N.M, or a subtask
+#             N.M.K of it) and the touched ones, which _test_select.py lists, handed to
+#             `make check` as TEST_FILES and without the coverage threshold; the rest of the
+#             check is whole. Only in a project whose Makefile declares TEST_FILES (without
+#             it the flag changes nothing), and in any doubt the full suite runs and it is a
+#             full check. A partial green never writes the green record: it has its own,
+#             .git/harness-check-partial.log, that only another --subset run of the same
+#             list, tree and environment takes (which also takes a full one).
 # --assume T  the gate's counterfactual run: HARNESS_ASSUME_APPROVED=T (issue #27).
 # --log F     check output and findings go to F; findings also go to stderr.
 set -uo pipefail
@@ -45,7 +54,7 @@ HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="${CLAUDE_PROJECT_DIR:-$PWD}"
 cd "$PROJECT_DIR" || exit 1
 
-DECISION=0; RECORD=0; REUSE=0; VALIDATE=0; COVERS=0; ASSUME=""; LOG=""; IGNORED=()
+DECISION=0; RECORD=0; REUSE=0; VALIDATE=0; COVERS=0; ASSUME=""; LOG=""; SUBSET=""; IGNORED=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --decision) DECISION=1 ;;
@@ -54,6 +63,7 @@ while [ $# -gt 0 ]; do
     --validate) VALIDATE=1 ;;
     --covers-verify) COVERS=1 ;;
     --assume)   ASSUME="${2:-}"; shift ;;
+    --subset)   SUBSET="${2:-}"; shift ;;
     --log)      LOG="${2:-}"; shift ;;
     *)          IGNORED+=("$1") ;;
   esac
@@ -106,6 +116,17 @@ while IFS= read -r -d '' _kv; do
   esac
 done < <("${CLEAN_ENV[0]}" -0)
 unset _kv _v
+# The list of a partial check comes only from --subset: inherited, it would shrink a full
+# one. A project that does not declare TEST_FILES (exit 4, and only then) may use the name
+# for something else.
+if [ -n "${TEST_FILES+set}" ]; then
+  "${ENVCMD[@]}" python3 -E -s "$HARNESS_DIR/_test_select.py" active >/dev/null 2>&1
+  if [ $? -ne 4 ]; then
+    ENVCMD+=(-u TEST_FILES)
+    finding "run_check: TEST_FILES is set: it would leave tests out of the check; dropped —" \
+      "fix: unset TEST_FILES"
+  fi
+fi
 ENVCMD+=(PYTHONNOUSERSITE=1 HARNESS_RUN_CHECK=1)
 [ -z "$ASSUME" ] || ENVCMD+=(HARNESS_ASSUME_APPROVED="$ASSUME")
 
@@ -126,6 +147,7 @@ done < <(find . \( -name .git -o -name node_modules \) -prune -o \
 unset _p
 
 # ── effective Makefile ───────────────────────────────────────────────────────
+_found=${#FINDINGS[@]}
 HARNESS_TARGETS=(plan status check issue issue-start issue-new)
 if [ -e GNUmakefile ]; then
   finding "run_check: GNUmakefile is read by make before Makefile — fix: git rm GNUmakefile"
@@ -178,6 +200,8 @@ else
   fi
   unset _db _over
 fi
+MAKEFILE_OK=0; [ ${#FINDINGS[@]} -ne "$_found" ] || MAKEFILE_OK=1
+unset _found
 
 # Without a finding, `check` is the one of harness.mk: the whole `make verify` of the
 # project, whatever it holds, plus the invariants.
@@ -204,9 +228,46 @@ else
 fi
 [ "$VALIDATE" = 0 ] || exit 0
 
+# ── the tests of a partial check ─────────────────────────────────────────────
+# PARTIAL: the digest of the list of tests, empty in a full check (the default).
+# FRESH: no saved green can stand for this run (git ignores a file a test may read, so no
+# record describes it, or the selector failed).
+PARTIAL=""; TEST_ARGS=(); UNSELECTED=(); FRESH=0
+say_both() {  # on the terminal, and in the log the reviewer reads
+  printf '%s\n' "$1"
+  [ -z "$LOG" ] || printf '%s\n' "$1" >>"$LOG"
+}
+select_tests() {
+  local list rc
+  list="$("${ENVCMD[@]}" python3 -E -s "$HARNESS_DIR/_test_select.py" select "$SUBSET" \
+    2>/dev/null)"; rc=$?
+  [ "$rc" -ne 4 ] || return 0  # the project does not declare TEST_FILES
+  case "$rc" in 0 | 3) ;; *) FRESH=1 ;; esac
+  if [ "$rc" -eq 0 ] && { [ "$MAKEFILE_OK" = 0 ] || [ "$STARTUP" = 1 ]; }; then
+    rc=3; list="the launcher warns about the Makefile or a startup hook"
+  fi
+  case "$rc" in 0 | 3 | 5) ;; *) list="the tests of $SUBSET could not be selected" ;; esac
+  if [ "$rc" -ne 0 ] || [ -z "$list" ]; then
+    say_both "note: run_check: full suite, not only the tests of $SUBSET: $list"
+    return 0
+  fi
+  PARTIAL="$(printf '%s\n' "$list" | git hash-object --stdin 2>/dev/null)" || PARTIAL=""
+  if [ -z "$PARTIAL" ]; then
+    say_both "note: run_check: full suite: git hash-object failed"
+    return 0
+  fi
+  TEST_ARGS=("TEST_FILES=$(printf '%s\n' "$list" | paste -sd' ' -)")
+  UNSELECTED=(--expect-red "$("${ENVCMD[@]}" python3 -E -s "$HARNESS_DIR/_test_select.py" \
+    unselected "$(printf '%s\n' "$list" | paste -sd, -)" 2>/dev/null)")
+  say_both "PARTIAL CHECK of $SUBSET: only these test files, without the coverage threshold;
+lint, types, dependencies and check.sh are whole. It never stands for the full check.
+$(printf '%s\n' "$list" | sed 's/^/  - /')"
+}
+
 # ── the check ────────────────────────────────────────────────────────────────
 GREEN_RECORD="$(git rev-parse --git-path harness-check.ok 2>/dev/null)"
 GREEN_LOG="$(git rev-parse --git-path harness-check.log 2>/dev/null)"
+PARTIAL_LOG="$(git rev-parse --git-path harness-check-partial.log 2>/dev/null)"
 # The fingerprint runs in the check's environment, with -E -s: an inherited
 # PYTHONPATH or a user site must not shape the state the record vouches for.
 fingerprint() { "${ENVCMD[@]}" python3 -E -s "$HARNESS_DIR/_guard.py" fingerprint 2>/dev/null; }
@@ -220,7 +281,7 @@ run() {
   if [ -n "${HARNESS_CHECK_CMD+set}" ]; then
     "${ENVCMD[@]}" bash -c "$HARNESS_CHECK_CMD" </dev/null
   else
-    "${ENVCMD[@]}" make check </dev/null
+    "${ENVCMD[@]}" make check "${TEST_ARGS[@]}" </dev/null
   fi
 }
 
@@ -248,18 +309,26 @@ if [ "$RECORD" = 1 ]; then
   before="$(fingerprint)" || before=""
   if reusable; then before_env="$(green_seal env)" || before_env=""; fi
 fi
+# After the fingerprint: a test that appears later moves it, so no list misses one.
+if [ -n "$SUBSET" ] && [ -z "${HARNESS_CHECK_CMD+set}" ]; then select_tests; fi
+[ -z "$PARTIAL" ] || ENVCMD+=(HARNESS_NO_COV_THRESHOLD=1)
 
 # ── reuse ────────────────────────────────────────────────────────────────────
-# The output of the green run of exactly this state, into file $1; exit 1 in any doubt.
+# The output of the green run of exactly this state, into file $1; exit 1 in any doubt. A
+# partial check takes a full one, or a partial one of its same list; never the other way.
 saved_green_run() {
-  [ "$REUSE" = 1 ] && [ -z "${HARNESS_FRESH_CHECK:-}" ] && reusable || return 1
-  [ -n "$before" ] && [ -n "$before_env" ] && [ -f "$GREEN_RECORD" ] || return 1
-  printf '%s' "$before" | cmp -s - "$GREEN_RECORD" && index_flags_clear || return 1
-  green_seal read "$before" "$before_env" >"$1"
+  [ "$REUSE" = 1 ] && [ "$FRESH" = 0 ] && [ -z "${HARNESS_FRESH_CHECK:-}" ] && reusable ||
+    return 1
+  [ -n "$before" ] && [ -n "$before_env" ] && index_flags_clear || return 1
+  if [ -f "$GREEN_RECORD" ] && printf '%s' "$before" | cmp -s - "$GREEN_RECORD" &&
+      green_seal read "$before" "$before_env" >"$1"; then return 0; fi
+  [ -n "$PARTIAL" ] && green_seal read "$before" "$before_env" "$PARTIAL" >"$1" || return 1
+  REUSED_WHAT="this partial check"
 }
+REUSED_WHAT="make check"
 if [ "$REUSE" = 1 ] && SAVED="$(mktemp "${TMPDIR:-/tmp}/run-check-reuse.XXXXXX")"; then
   if saved_green_run "$SAVED"; then
-    _said="$(ok "reused the green record: make check already passed on this exact tree and" \
+    _said="$(ok "reused the green record: $REUSED_WHAT already passed on this exact tree and" \
       "environment, so it was not run again (HARNESS_FRESH_CHECK=1 forces a run)")"
     # A log that cannot take the whole output is no evidence: then the check runs.
     if [ -z "$LOG" ]; then
@@ -305,7 +374,8 @@ oracle_evidence() {
     [ -f "$EVID/junit.xml" ] && args+=(--junit "$EVID/junit.xml")
     [ -f "$EVID/c.log" ] && args+=(--clog "$EVID/c.log")
   fi
-  "${ENVCMD[@]}" python3 -E -s "$HARNESS_DIR/_oracle.py" evidence "${args[@]}" 2>&1
+  "${ENVCMD[@]}" python3 -E -s "$HARNESS_DIR/_oracle.py" evidence \
+    "${args[@]}" "${UNSELECTED[@]}" 2>&1
 }
 
 # Without --log, a copy of the output is kept for the saved run.
@@ -348,25 +418,28 @@ if [ -n "$_ct" ]; then
   fi
 fi
 unset _ct
+drop_records() { rm -f -- "$GREEN_RECORD" "$GREEN_LOG" ${PARTIAL_LOG:+"$PARTIAL_LOG"}; }
 if [ "$RECORD" = 1 ] && [ -n "$GREEN_RECORD" ]; then
   after="$(fingerprint)" || after=""
   if [ "$rc" -eq 0 ] && [ -z "${HARNESS_CHECK_CMD+set}" ] && [ -z "$ASSUME" ] &&
       [ -z "${HARNESS_EXPECT_RED:-}" ] &&
       [ -n "$before" ] && [ "$before" = "$after" ] && index_flags_clear; then
-    printf '%s' "$after" >"$GREEN_RECORD" ||
+    # A partial green writes its own record; the full one stays as it was.
+    TARGET_LOG="$GREEN_LOG"; [ -z "$PARTIAL" ] || TARGET_LOG="$PARTIAL_LOG"
+    [ -n "$PARTIAL" ] || printf '%s' "$after" >"$GREEN_RECORD" ||
       warn "could not write the green record $GREEN_RECORD" >&2
     # Its output too, if the environment held still; without it nothing is reused.
     if [ -z "$before_env" ] || [ ! -f "${LOG:-$CAPTURE}" ] ||
         [ "$(green_seal env)" != "$before_env" ] ||
-        ! green_seal write "$after" "$before_env" "${LOG:-$CAPTURE}"; then
-      rm -f -- "$GREEN_LOG"
+        ! green_seal write "$after" "$before_env" "${LOG:-$CAPTURE}" ${PARTIAL:+"$PARTIAL"}; then
+      rm -f -- "$TARGET_LOG"
     fi
   else
-    rm -f -- "$GREEN_RECORD" "$GREEN_LOG"
+    drop_records
   fi
 elif [ "$rc" -ne 0 ] && [ -n "$GREEN_RECORD" ] && [ -z "${HARNESS_CHECK_CMD+set}" ] &&
     [ -z "$ASSUME" ] && [ -z "${HARNESS_EXPECT_RED:-}" ]; then
-  rm -f -- "$GREEN_RECORD" "$GREEN_LOG"  # the check itself was red: no green stands
+  drop_records  # the check itself was red: no green stands
 fi
 [ -z "$CAPTURE" ] || rm -f -- "$CAPTURE"
 exit "$rc"
