@@ -356,6 +356,13 @@ def test_an_ignored_test_out_of_the_test_tree_runs_everything(tiered: Plan, fold
     assert f"src/app/{folder}/test_mine.py" in _fresh(tiered)
 
 
+def test_a_virtualenv_mark_does_not_hide_the_tests_beside_it(tiered: Plan) -> None:
+    (tiered.root / ".git/info/exclude").write_text("test_mine.py\npyvenv.cfg\n")
+    _put(tiered, "src/app/pyvenv.cfg", "home = /usr/bin\n")
+    _put(tiered, "src/app/test_mine.py")
+    assert "src/app/test_mine.py" in _fresh(tiered)
+
+
 def test_ignored_files_no_test_reads_keep_the_selection(tiered: Plan) -> None:
     ignored = "__pycache__/\n.venv/\nenv/\nbuild/\n/harness/\n"
     (tiered.root / ".git/info/exclude").write_text(ignored)
@@ -675,6 +682,17 @@ def test_a_reviewer_that_died_leaves_nothing_to_go_by(noted: Plan, rc: int) -> N
     assert "does not count" in step and "task-close 1.1" in step and GAPS not in step
 
 
+def test_a_makefile_that_is_a_link_to_a_note_is_no_note(tiered: Plan) -> None:
+    (tiered.root / RUNS).mkdir()
+    _put(tiered, "progress/settings.md", "# ours\n")
+    (tiered.root / "settings.mk").symlink_to("progress/settings.md")
+    _put(tiered, "Makefile", "include settings.mk\n" + TIERED)
+    _commit(tiered, "makefile")
+    assert tiered.run_py("_test_select.py", "commit").returncode == 0
+    _put(tiered, "progress/settings.md", "export BROKEN := 1\n")
+    assert tiered.run_py("_test_select.py", "commit").returncode == 1
+
+
 @pytest.mark.parametrize("before", [True, False])
 def test_in_manual_mode_the_note_waits_for_a_new_verdict(tiered: Plan, before: bool) -> None:
     """The human runs the reviewer later, or never."""
@@ -684,6 +702,8 @@ def test_in_manual_mode_the_note_waits_for_a_new_verdict(tiered: Plan, before: b
         tiered.verdict("task_close_1.1.md", "CHANGES_REQUESTED")
     manual = CHECKED.format("1.1", 2) + f"; close_note_keep 1.1 {verdict}"
     assert _note(tiered, manual) == (0, "")
+    assert not _red(tiered)
+    tiered.verdict("task_close_1.1.md", "PLAN_APPROVED")  # of another gate
     assert not _red(tiered)
     text = "**Verdict:** CHANGES_REQUESTED\n\nnew round\n"
     _put(tiered, verdict, text)

@@ -90,6 +90,7 @@ CONFIG_NAMES = frozenset({*LOCKS, *_oracle.INI_FILES, _config.CONFIG_FILE})
 CACHE_DIRS = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"})
 IGNORED_DIRS = _oracle.PRUNE | CACHE_DIRS
 BUILT_DIRS = frozenset({"build", "dist", ".tox", ".nox", ".eggs"})
+CLOSE_VERDICTS = ("TASK_CLOSE_APPROVED", "CHANGES_REQUESTED")
 NOTE_SUFFIXES = frozenset({".md", ".json", ".sha256", ".msg"})
 SHARED_DIRS = frozenset({"fixtures", "support"})  # under tests/; a fixtures/ anywhere
 # What a subtask writes that no test depends on.
@@ -298,6 +299,17 @@ def _skipped(names: Iterable[str]) -> list[str]:
     ]
 
 
+def _is_installed(rel: str, virtualenvs: list[PurePosixPath]) -> bool:
+    """In the site-packages of a virtualenv; beside its pyvenv.cfg a test is one of ours."""
+    path = PurePosixPath(rel)
+    return any(
+        path.is_relative_to(env)
+        and path.relative_to(env).parts[0] in {"lib", "lib64", "Lib"}
+        and "site-packages" in path.relative_to(env).parts[1:3]
+        for env in virtualenvs
+    )
+
+
 def _ignored(root: Path) -> list[str]:
     """What git ignores among the files a test may read, installed or generated code aside.
     Nothing says whether they changed, and no green record describes them."""
@@ -306,14 +318,13 @@ def _ignored(root: Path) -> list[str]:
               ":(glob)**/conftest.py", ":(glob)**/fixtures/**")  # fmt: skip
     elsewhere = (":(glob)**/test_*.py", ":(glob)**/*_test.py")
     ignored = ("ls-files", "-o", "-i", "--exclude-standard", "-z", "--")
-    marks = _names(_git(root, *ignored, ":(glob)**/pyvenv.cfg"))  # each is a virtualenv
-    installed = [f":(exclude,literal){PurePosixPath(mark).parent}" for mark in marks]
+    marks = _names(_git(root, *ignored, ":(glob)**/pyvenv.cfg"))
+    virtualenvs = [PurePosixPath(mark).parent for mark in marks]
+    tests = _names(_git(root, *ignored, *elsewhere, *_skipped(IGNORED_DIRS | BUILT_DIRS)))
     return sorted(
         {
             *_names(_git(root, *ignored, *wanted, *_skipped(IGNORED_DIRS))),
-            *_names(
-                _git(root, *ignored, *elsewhere, *installed, *_skipped(IGNORED_DIRS | BUILT_DIRS))
-            ),
+            *(rel for rel in tests if not _is_installed(rel, virtualenvs)),
             # Under tests/ only what tools write: pytest collects a folder of any other name.
             *_names(_git(root, *ignored, "tests", *_skipped(CACHE_DIRS))),
         }
@@ -523,15 +534,25 @@ def is_on(root: Path) -> bool:
         return False
 
 
-def _is_session_note(root: Path, rel: str) -> bool:
-    """What a session leaves in progress/, which no test run reads."""
-    known = PurePosixPath(rel).suffix in NOTE_SUFFIXES and not _is_config(rel)
-    return rel.startswith("progress/") and known and rel not in _makefiles(root)
+def _read_elsewhere(root: Path) -> set[Path]:
+    """The real path of every makefile and of what each committed link points to."""
+    entries = _names(_git(root, "ls-files", "-s", "-z"))
+    links = [entry.split("\t", 1)[1] for entry in entries if entry.startswith("120000 ")]
+    return {Path(os.path.realpath(root / rel)) for rel in (*_makefiles(root), *links)}
+
+
+def _is_session_note(root: Path, rel: str, read: set[Path]) -> bool:
+    """What a session leaves in progress/, which no test run reads by this or another name."""
+    if not rel.startswith("progress/") or _is_config(rel):
+        return False
+    real = Path(os.path.realpath(root / rel))
+    return PurePosixPath(rel).suffix in NOTE_SUFFIXES and read.isdisjoint({real, *real.parents})
 
 
 def _commit(root: Path) -> int:
     try:
-        loose = [rel for rel in _changed(root) if not _is_session_note(root, rel)]
+        read = _read_elsewhere(root)
+        loose = [rel for rel in _changed(root) if not _is_session_note(root, rel, read)]
         head = _git(root, "rev-parse", "--verify", "HEAD").strip()
     except FullSuiteError:
         return 1
@@ -544,7 +565,7 @@ def _commit(root: Path) -> int:
 def _has_new_verdict(root: Path, task: str, before: str) -> bool:
     """The verdict of the task-close is there, and is not the one with that sha256."""
     path = root / _harness.task_close(task)
-    if not path.is_file() or not _harness.read_verdict(path):
+    if not path.is_file() or _harness.read_verdict(path) not in CLOSE_VERDICTS:
         return False
     return hashlib.sha256(path.read_bytes()).hexdigest() != before
 
