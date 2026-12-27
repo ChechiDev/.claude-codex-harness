@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 from conftest import LEAF_ID, Project, write_control
+from test_green_record_cold_bytecode import _cold_toolkit
 
 pytestmark = pytest.mark.e2e  # real install.sh / make check (#68)
 
@@ -206,6 +207,28 @@ def test_pr_passes_with_a_matching_record(project: Project, tmp_path: Path) -> N
     assert not marker.exists()  # a valid record: the check is not run again
     assert "pr create" in (tmp_path / "gh.log").read_text()
     assert _remote_has_branch(tmp_path)
+
+
+def test_pr_keeps_a_matching_record_when_it_compiles_the_toolkit(
+    project: Project, tmp_path: Path
+) -> None:
+    # Issue #140: `pr` imports modules nothing had compiled yet before it looks at the
+    # record. The bytecode Python writes for them is not a change of the toolkit.
+    cache = _cold_toolkit(project, tmp_path) / "__pycache__"
+    _makefile(project, 'check:\n\t@touch "$$CHECK_MARKER"\n')
+    marker = tmp_path / "check-ran"
+    env = {
+        **_gh_env(project, tmp_path),
+        "CHECK_MARKER": str(marker),
+        "PYTHONDONTWRITEBYTECODE": "",
+    }
+    _record(project).write_text(_fingerprint(project))
+    before = set(cache.glob("*.pyc"))
+    res = _pr(project, env)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert set(cache.glob("*.pyc")) > before  # the case under test did happen
+    assert not marker.exists()
+    assert "pr create" in (tmp_path / "gh.log").read_text()
 
 
 # ── close: the PR it opens at the end of a task ──────────────────────────────

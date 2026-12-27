@@ -35,7 +35,9 @@ from __future__ import annotations
 import fnmatch
 import glob
 import hashlib
+import importlib.util
 import json
+import marshal
 import os
 import re
 import shlex
@@ -4468,30 +4470,186 @@ def _mode(path: Path) -> str:
     return f"{path.stat().st_mode & 0o7777:o}"
 
 
-def _hash_tree(digest: Any, name: str, path: Path, seen: frozenset[str]) -> None:
-    """Hash a file, or every entry of a directory in name order, following links into
-    directories. A directory already on the current path (a link loop) is hashed as a
-    link to its target instead of walked. Raises OSError on anything unreadable
-    (a dangling link, a directory it cannot list, a file it cannot read)."""
+PYC_HEADER = 16  # magic, flags, mtime of the source, size of the source
+
+
+# The marshal format of a code object: the bytes of each plain constant, the width of the
+# length of each text and of the count of each container, and the parts of a code object
+# ("i": 4 bytes, "o": an object). Any other type is no constant: nothing vouches for it.
+MARSHAL_FIXED = {"N": 0, "F": 0, "T": 0, ".": 0, "S": 0, "i": 4, "g": 8, "y": 16}
+MARSHAL_TEXT = {"s": 4, "t": 4, "u": 4, "a": 4, "A": 4, "z": 1, "Z": 1}
+MARSHAL_MANY = {"(": 4, ")": 1, ">": 4}
+MARSHAL_CODE = "iiiii" + "oooooooo" + "i" + "oo"
+MARSHAL_REF = 0x80
+MARSHAL_UNMARKED = frozenset("NFT.Sr")  # Python writes no mark on them and reads none
+
+
+def _marshal_item(data: bytes, at: int, kind: str) -> tuple[int, str]:
+    """(where the item of <kind> at <at> ends, the parts that follow as items of it)."""
+    if kind in MARSHAL_FIXED:
+        return at + MARSHAL_FIXED[kind], ""
+    if kind == "c":
+        return at, MARSHAL_CODE
+    if kind == ":":  # a slice (Python 3.14)
+        return at, "ooo"
+    width = 4 if kind == "l" else {**MARSHAL_TEXT, **MARSHAL_MANY}[kind]
+    size = int.from_bytes(data[at : at + width], "little", signed=kind == "l")
+    if kind == "l":  # digits of 15 bits, the sign in their number
+        return at + width + 2 * abs(size), ""
+    if size > len(data):
+        raise ValueError("a marshal size past the end")
+    return (at + width, "o" * size) if kind in MARSHAL_MANY else (at + width + size, "")
+
+
+def _marshal_items(data: bytes) -> list[tuple[str, bytes | int]]:
+    """Marshalled code, item by item as it is in the file, nothing loaded: two files with
+    the same items load as the same code. Only what may differ between two runs of the
+    same compiler is left out: the mark on an object that nothing refers to later (it says
+    who else held it), and so the numbers of the references, which are given here by the
+    position of their object. Raises on anything else than one whole code object."""
+    items: list[tuple[str, bytes | int]] = []
+    marked: list[int] = []
+    at, todo = 0, ["o"]
+    while todo:
+        kind = todo.pop()
+        if kind == "o":
+            kind = chr(data[at] & ~MARSHAL_REF)
+            if data[at] & MARSHAL_REF:
+                if kind in MARSHAL_UNMARKED:
+                    raise ValueError("a mark no writer makes")
+                marked.append(len(items))
+            at += 1
+        if kind == "r":
+            items.append((kind, marked[int.from_bytes(data[at : at + 4], "little")]))
+            at += 4
+            continue
+        end, parts = _marshal_item(data, at, kind)
+        items.append((kind, data[at:end]))
+        todo.extend(reversed(parts))
+        at = end
+    if at != len(data) or items[0][0] != "c":
+        raise ValueError("not one whole code object")
+    return items
+
+
+# Compiles stdin (a source, its name, the texts to intern first) in a process of its own.
+COMPILER = """
+import marshal, sys
+source, name, texts = marshal.load(sys.stdin.buffer)
+interned = [sys.intern(text) for text in texts]
+code = compile(source, name, "exec", dont_inherit=True, optimize=0)
+sys.stdout.buffer.write(marshal.dumps(code))
+"""
+
+
+def _interned_letters(items: list[tuple[str, bytes | int]]) -> list[str]:
+    """The texts of one character, or none, that are marked as interned."""
+    texts = (
+        item[MARSHAL_TEXT[kind] :].decode("utf-8", "surrogatepass")
+        for kind, item in items
+        if kind in {"Z", "t"} and isinstance(item, bytes) and len(item) <= MARSHAL_TEXT[kind] + 2
+    )
+    return sorted({text for text in texts if len(text) <= 1})
+
+
+def _compiles_to(source: bytes, name: str, items: list[tuple[str, bytes | int]]) -> bool:
+    """This interpreter writes <items> for <source>. Python has one object for each text of
+    one character, and whether something in the process interned it shows in the .pyc (its
+    mark, its place in a set). So when they are not what this process writes, a new one
+    tries, with the same of those texts interned as the writer had."""
+    code = compile(source, name, "exec", dont_inherit=True, optimize=0)
+    if items == _marshal_items(marshal.dumps(code)):
+        return True
+    done = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", COMPILER],
+        input=marshal.dumps((source, name, _interned_letters(items))),
+        capture_output=True,
+        check=True,
+        timeout=60,
+    )
+    return items == _marshal_items(done.stdout)
+
+
+def _pyc_header(source: Path) -> bytes:
+    """The header this interpreter writes in the .pyc of <source> as it is now."""
+    info = source.stat()
+    words = (0, int(info.st_mtime) & 0xFFFFFFFF, info.st_size & 0xFFFFFFFF)
+    return importlib.util.MAGIC_NUMBER + b"".join(word.to_bytes(4, "little") for word in words)
+
+
+def _source_of(pyc: Path) -> Path | None:
+    """The source this interpreter compiles into <pyc>, by its name. None when it is the
+    file of another one, or no regular file: a pipe may say something else next time."""
+    stem, tag, rest = pyc.name.rpartition(f".{sys.implementation.cache_tag}.pyc")
+    if not stem or not tag or rest or pyc.is_symlink() or not pyc.is_file():
+        return None
+    return pyc.parent.parent / f"{stem}.py"
+
+
+def _is_own_bytecode(pyc: Path, sums: dict[str, str]) -> bool:
+    """A .pyc of a __pycache__ that is what this interpreter compiles from the source next
+    to that directory, the one hashed in <sums>: running it is running that source. False
+    in any doubt: planted, stale, orphan, of another interpreter or optimisation, a link."""
+    source = _source_of(pyc)
+    if source is None or str(source) not in sums:
+        return False
+    try:
+        data, text = pyc.read_bytes(), source.read_bytes()
+        if data[:PYC_HEADER] != _pyc_header(source):
+            return False
+        if hashlib.sha256(text).hexdigest() != sums[str(source)]:
+            return False
+        items = _marshal_items(data[PYC_HEADER:])
+        # Its own file name: Python replaces it on load, wherever it is the module's.
+        name = marshal.loads(data[PYC_HEADER:]).co_filename
+        return _compiles_to(text, name, items)
+    except Exception:  # whatever a file that is not ours raises: it is hashed instead
+        return False
+
+
+def _tree_entries(path: Path, sums: dict[str, str]) -> list[str] | None:
+    """The entries of a directory that count, in name order, its __pycache__ last (it is
+    compared with the sources hashed before). In a __pycache__, not the bytecode that says
+    nothing its source does not (issue #140: Python writes it when it first imports a
+    module); None when it holds nothing else, as if it was not there."""
+    entries = sorted(os.listdir(path), key=lambda entry: (entry == "__pycache__", entry))
+    if path.name != "__pycache__" or path.is_symlink():
+        return entries
+    return [entry for entry in entries if not _is_own_bytecode(path / entry, sums)] or None
+
+
+def _hash_tree(
+    digest: Any, name: str, path: Path, seen: frozenset[str], sums: dict[str, str]
+) -> None:
+    """Hash a file, or every entry of a directory in a fixed order, following links into
+    directories; <sums> gets the content hash of each file. A directory already on the
+    current path (a link loop) is hashed as a link to its target instead of walked. Raises
+    OSError on anything unreadable (a dangling link, a directory it cannot list, a file it
+    cannot read)."""
     real = os.path.realpath(path)
     if path.is_symlink() and not path.exists():
         raise OSError(f"dangling link: {path}")
     if path.is_file():
-        digest.update(_fs_bytes(f"f\0{name}\0{_mode(path)}\0{_sha256(path)}\0"))
+        sums[str(path)] = _sha256(path)
+        digest.update(_fs_bytes(f"f\0{name}\0{_mode(path)}\0{sums[str(path)]}\0"))
     elif path.is_dir():
         if real in seen:
             digest.update(_fs_bytes(f"loop\0{name}\0{os.readlink(path)}\0"))
             return
+        entries = _tree_entries(path, sums)
+        if entries is None:
+            return
         digest.update(_fs_bytes(f"d\0{name}\0"))
-        for entry in sorted(os.listdir(path)):
-            _hash_tree(digest, f"{name}/{entry}", path / entry, seen | {real})
+        for entry in entries:
+            _hash_tree(digest, f"{name}/{entry}", path / entry, seen | {real}, sums)
     else:
         raise OSError(f"not a file or directory: {path}")
 
 
 def _paths_part(digest: Any, section: str, names: tuple[str, ...]) -> bool:
     """Hash each of `names` (a file or a whole directory, links followed; bytecode
-    included, as Python may run a .pyc instead of its source), or mark it absent.
+    included, as Python may run a .pyc instead of its source, unless it is exactly what
+    that source compiles to), or mark it absent.
     False when any part cannot be read: no fingerprint then, never a stale green."""
     digest.update(f"{section}\0".encode())
     for name in names:
@@ -4500,7 +4658,7 @@ def _paths_part(digest: Any, section: str, names: tuple[str, ...]) -> bool:
             if _absent(path):
                 digest.update(_fs_bytes(f"absent\0{name}\0"))
                 continue
-            _hash_tree(digest, name, path, frozenset())
+            _hash_tree(digest, name, path, frozenset(), {})
         except OSError:
             return False
     return True
