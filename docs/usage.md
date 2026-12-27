@@ -208,7 +208,9 @@ OK. Launch the implementer, then the code gate. Stop before the close.
 
 The `implementer` subagent does inner TDD (`tests/unit/` + the declared `src/`
 files) until `make verify` is green and writes `progress/impl_1.1.1.md`. It
-does not commit or mark the subtask done. The leader then runs:
+does not commit or mark the subtask done. When it stops, a hook runs the full check on
+that tree (`make verify` in a project with its own `check`), and the code gate reuses its
+green run if nothing changed since. The leader then runs:
 
 ```bash
 ./harness/review_with_codex.sh code 1.1.1
@@ -869,7 +871,16 @@ when the session closes, so `stop_gate.sh` is advisory and cheap:
 The real full `make check` runs at the gates, at close and before a PR. Gates
 and close write the green record only after a clean, green check of an
 unchanged tree; the PR path blocks unless that record matches the exact current
-state. After each Edit/Write/MultiEdit/NotebookEdit, `post_write.sh` runs only `make lint` (feedback,
+state. The code gate, the close and the task-close and phase-close gates, on a tree and an
+environment that were already green, reuse that run
+and says `reused the green record`; to run the suite anyway:
+
+```bash
+HARNESS_FRESH_CHECK=1 ./harness/review_with_codex.sh code 1.1.1
+```
+
+Do so when a test depends on the hour, the network or a database, or fails now and then
+([what is compared](architecture.md#reusing-a-green-check)). After each Edit/Write/MultiEdit/NotebookEdit, `post_write.sh` runs only `make lint` (feedback,
 never blocks).
 
 ## Recovery when a hook blocks Claude

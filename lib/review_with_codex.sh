@@ -127,6 +127,12 @@ index_flags_clear() {
 }
 # $1 = log file. Returns the check's exit code.
 run_check_recorded() { bash "$RUN_CHECK" --decision --record --log "$1"; }
+# The same, but a green run of exactly this tree and environment is handed on instead of
+# run again: its real output goes to the log, and stdout says so. Only for the steps that
+# ask whether the tree is green (code, doc, close, task-close, phase-close); a gate that
+# needs the evidence of its own run (red by design, sealed oracles) always runs it.
+# HARNESS_FRESH_CHECK=1 before the gate's command forces the run.
+run_check_reusing() { bash "$RUN_CHECK" --decision --record --reuse --log "$1"; }
 # PR barrier: exit 0 only when the green record matches the exact current state.
 green_record_current() {
   local fp
@@ -590,7 +596,7 @@ close_commit() {
   # With what the documenter wrote, before the long check.
   close_reserve "$id" || return 1
   log="$(new_log close)"
-  if ! run_check_recorded "$log"; then
+  if ! run_check_reusing "$log"; then
     CLOSE_WHY="check red after the close"
     fail "$CHECK_CMD is red after the close of $id: nothing committed (log: $log)" >&2
     tail -n 30 "$log" >&2
@@ -1186,19 +1192,15 @@ if [ "$MODE_EXEC" = "auto" ]; then
   attempt_begin "$STEP" "$ID" || exit 1
 fi
 CHECK_LOG="$(new_log "$PHASE")"
-# Close gates (issue #62) read a state the last close already checked: when the green
-# record matches this exact state, reuse it instead of a second full check.
-if { [ "$PHASE" = "task-close" ] || [ "$PHASE" = "phase-close" ]; } && green_record_current; then
-  printf 'reused the green record %s (fingerprint %s): no new %s run\n' \
-    "$GREEN_RECORD" "$(cat "$GREEN_RECORD")" "$CHECK_CMD" >"$CHECK_LOG"
-  ok "reused the green record: $CHECK_CMD already passed on this exact state"
-  CHECK_RC=0
-elif [ -n "$REPAIR" ]; then
+if [ -n "$REPAIR" ]; then
   # A repair reads what failed; the full check runs again at the close.
   repair_fails >"$CHECK_LOG"
   CHECK_RC=1
 else
-  run_check_recorded "$CHECK_LOG"
+  case "$PHASE" in
+    code|doc|task-close|phase-close) run_check_reusing "$CHECK_LOG" ;;
+    *) run_check_recorded "$CHECK_LOG" ;;
+  esac
   CHECK_RC=$?
 fi
 [ "$PHASE" != "code" ] || code_gate_record "$ID" "$CHECK_RC" "$CHECK_LOG"

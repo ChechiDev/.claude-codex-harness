@@ -58,6 +58,8 @@ status-export:
 # with HARNESS_CHECK_LOCK_HELD=1, which runs the body without locking again.
 # No -o: the lock fd is inherited, so it stays held while any child of the check
 # still runs, even if the flock process itself dies.
+# A red direct run drops the green record (harness-check.ok, .log): a tree seen red is
+# never reused as green. A run of run_check.sh keeps or drops it itself.
 HARNESS_CHECK_LOCK_TIMEOUT ?= 1800
 
 check:
@@ -80,6 +82,8 @@ check:
 	  $(MAKE) --no-print-directory check; rc=$$?; \
 	if [ $$rc -eq 75 ]; then \
 	  echo "make check: timed out after $(HARNESS_CHECK_LOCK_TIMEOUT)s waiting for $$lock (another check is running; HARNESS_CHECK_LOCK_TIMEOUT sets the wait)" >&2; \
+	elif [ $$rc -ne 0 ] && [ -z "$${HARNESS_RUN_CHECK:-}" ]; then \
+	  rm -f -- "$${lock%.lock}.ok" "$${lock%.lock}.log"; \
 	fi; \
 	exit $$rc
 

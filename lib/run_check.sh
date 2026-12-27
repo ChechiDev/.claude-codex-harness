@@ -3,8 +3,10 @@
 # harness/run_check.sh. Gates, close and the PR barrier decide only through it; a
 # direct `make check` is a convenience run that reports but decides nothing.
 #
-#   harness/run_check.sh [--decision] [--record] [--assume <target>] [--log <file>]
+#   harness/run_check.sh [--decision] [--record [--reuse]] [--assume <target>] [--log <file>]
 #   harness/run_check.sh --validate        findings only, the check does not run
+#   harness/run_check.sh --covers-verify   exit 0 when `make check` is the harness's own,
+#                                          so it runs the project's whole `make verify`
 #
 # It (1) validates the effective Makefile: no GNUmakefile or lowercase makefile
 # shadowing Makefile, `include harness/harness.mk` present, every harness target
@@ -23,7 +25,13 @@
 # --decision  a gate/close/PR run: a HARNESS_CHECK_CMD override warns (test fixtures
 #             that write no record or approval may still use it quietly).
 # --record    write the green record on a clean green run of the default command
-#             whose fingerprint did not move; remove it on any other outcome.
+#             whose fingerprint did not move; remove it on any other outcome. Next to
+#             it goes harness-check.log, the environment and the output of that run
+#             (_green_seal.py), unless the run left something in doubt (an interpreter
+#             startup hook in the tree, an oracle without evidence).
+# --reuse     with --record: when both are of exactly this tree and environment, say so,
+#             give the output of that run and do not run the check again. In any doubt it
+#             runs. HARNESS_FRESH_CHECK=1 (the human's way) always runs it.
 # --assume T  the gate's counterfactual run: HARNESS_ASSUME_APPROVED=T (issue #27).
 # --log F     check output and findings go to F; findings also go to stderr.
 set -uo pipefail
@@ -37,12 +45,14 @@ HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="${CLAUDE_PROJECT_DIR:-$PWD}"
 cd "$PROJECT_DIR" || exit 1
 
-DECISION=0; RECORD=0; VALIDATE=0; ASSUME=""; LOG=""; IGNORED=()
+DECISION=0; RECORD=0; REUSE=0; VALIDATE=0; COVERS=0; ASSUME=""; LOG=""; IGNORED=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --decision) DECISION=1 ;;
     --record)   RECORD=1 ;;
+    --reuse)    REUSE=1 ;;
     --validate) VALIDATE=1 ;;
+    --covers-verify) COVERS=1 ;;
     --assume)   ASSUME="${2:-}"; shift ;;
     --log)      LOG="${2:-}"; shift ;;
     *)          IGNORED+=("$1") ;;
@@ -105,10 +115,12 @@ if [ "$DECISION" = 1 ] && [ -n "${HARNESS_CHECK_CMD+set}" ]; then
 fi
 
 # ── startup hooks in the tree ────────────────────────────────────────────────
+STARTUP=0
 while IFS= read -r -d '' _p; do
   case "$_p" in */site-packages/*.pth) continue ;; esac
   finding "run_check: ${_p#./} can run code at interpreter startup — fix: remove it" \
     "(or move the code into the project's tools)"
+  STARTUP=1
 done < <(find . \( -name .git -o -name node_modules \) -prune -o \
   \( -name sitecustomize.py -o -name usercustomize.py -o -name '*.pth' \) -print0 2>/dev/null)
 unset _p
@@ -167,6 +179,13 @@ else
   unset _db _over
 fi
 
+# Without a finding, `check` is the one of harness.mk: the whole `make verify` of the
+# project, whatever it holds, plus the invariants.
+if [ "$COVERS" = 1 ]; then
+  [ ${#FINDINGS[@]} -eq 0 ] && [ -z "${HARNESS_CHECK_CMD+set}" ]
+  exit $?
+fi
+
 # ── report ───────────────────────────────────────────────────────────────────
 report() {
   local f
@@ -187,6 +206,7 @@ fi
 
 # ── the check ────────────────────────────────────────────────────────────────
 GREEN_RECORD="$(git rev-parse --git-path harness-check.ok 2>/dev/null)"
+GREEN_LOG="$(git rev-parse --git-path harness-check.log 2>/dev/null)"
 # The fingerprint runs in the check's environment, with -E -s: an inherited
 # PYTHONPATH or a user site must not shape the state the record vouches for.
 fingerprint() { "${ENVCMD[@]}" python3 -E -s "$HARNESS_DIR/_guard.py" fingerprint 2>/dev/null; }
@@ -203,6 +223,53 @@ run() {
     "${ENVCMD[@]}" make check </dev/null
   fi
 }
+
+# The environment half of the record and the saved output (_green_seal.py), always read in
+# the environment as it is here: the per-run paths added below are not part of it.
+SEAL_ENV=("${ENVCMD[@]}")
+green_seal() { "${SEAL_ENV[@]}" python3 -E -s "$HARNESS_DIR/_green_seal.py" "$@" 2>/dev/null; }
+# This run may leave, or take, a reusable green check: the default command, nothing
+# assumed or excluded, and no startup hook (git may ignore it, so no record describes it;
+# the other findings are of the tree, or of variables dropped here: the same every time).
+reusable() {
+  [ "$RECORD" = 1 ] && [ -z "${HARNESS_CHECK_CMD+set}" ] && [ -z "$ASSUME" ] &&
+    [ -z "${HARNESS_EXPECT_RED:-}" ] && [ "$STARTUP" = 0 ]
+}
+
+before=""; before_env=""
+if [ "$RECORD" = 1 ]; then
+  # The fingerprint hashes the toolkit's bytecode too, and Python writes a missing .pyc
+  # on first import: one compiled during the check (a cold cache, the first run after a
+  # toolkit update) would void the record, or a later reader would no longer match it.
+  # Compile the toolkit up front so the cache is complete; best effort (read-only: then
+  # no import writes either). It covers this python3 at its default optimisation: the
+  # one the harness scripts run with; another interpreter or -O may still add a .pyc.
+  "${ENVCMD[@]}" python3 -E -s -m compileall -q -l "$HARNESS_DIR" >/dev/null 2>&1 || true
+  before="$(fingerprint)" || before=""
+  if reusable; then before_env="$(green_seal env)" || before_env=""; fi
+fi
+
+# ── reuse ────────────────────────────────────────────────────────────────────
+# The output of the green run of exactly this state, into file $1; exit 1 in any doubt.
+saved_green_run() {
+  [ "$REUSE" = 1 ] && [ -z "${HARNESS_FRESH_CHECK:-}" ] && reusable || return 1
+  [ -n "$before" ] && [ -n "$before_env" ] && [ -f "$GREEN_RECORD" ] || return 1
+  printf '%s' "$before" | cmp -s - "$GREEN_RECORD" && index_flags_clear || return 1
+  green_seal read "$before" "$before_env" >"$1"
+}
+if [ "$REUSE" = 1 ] && SAVED="$(mktemp "${TMPDIR:-/tmp}/run-check-reuse.XXXXXX")"; then
+  if saved_green_run "$SAVED"; then
+    _said="$(ok "reused the green record: make check already passed on this exact tree and" \
+      "environment, so it was not run again (HARNESS_FRESH_CHECK=1 forces a run)")"
+    # A log that cannot take the whole output is no evidence: then the check runs.
+    if [ -z "$LOG" ]; then
+      printf '%s\n' "$_said"; cat -- "$SAVED"; rm -f -- "$SAVED"; exit 0
+    elif printf '%s\n' "$_said" 2>/dev/null >>"$LOG" && cat -- "$SAVED" 2>/dev/null >>"$LOG"; then
+      printf '%s\n' "$_said"; rm -f -- "$SAVED"; exit 0
+    fi
+  fi
+  rm -f -- "$SAVED"
+fi
 
 # Oracle execution evidence (issue #65, I4b, WARN): pytest writes node-level results
 # (junit xunit1) and the C template a run log; _oracle.py checks every sealed oracle
@@ -241,20 +308,21 @@ oracle_evidence() {
   "${ENVCMD[@]}" python3 -E -s "$HARNESS_DIR/_oracle.py" evidence "${args[@]}" 2>&1
 }
 
-before=""
-# The fingerprint hashes the toolkit's bytecode too, and Python writes a missing .pyc
-# on first import: one compiled during the check (a cold cache, the first run after a
-# toolkit update) would void the record, or a later reader would no longer match it.
-# Compile the toolkit up front so the cache is complete; best effort (read-only: then
-# no import writes either). It covers this python3 at its default optimisation: the
-# one the harness scripts run with; another interpreter or -O may still add a .pyc.
-if [ "$RECORD" = 1 ]; then
-  "${ENVCMD[@]}" python3 -E -s -m compileall -q -l "$HARNESS_DIR" >/dev/null 2>&1 || true
+# Without --log, a copy of the output is kept for the saved run.
+CAPTURE=""
+if [ -n "$LOG" ]; then
+  run >>"$LOG" 2>&1; rc=$?
+elif [ -n "$before_env" ] && CAPTURE="$(mktemp "${TMPDIR:-/tmp}/run-check-out.XXXXXX")"; then
+  run 2>&1 | tee -- "$CAPTURE"; _rcs=("${PIPESTATUS[@]}")
+  rc=${_rcs[0]}
+  [ "${_rcs[1]}" -eq 0 ] || before_env=""  # an incomplete copy is not the output
+else
+  run; rc=$?
 fi
-[ "$RECORD" = 0 ] || before="$(fingerprint)" || before=""
-if [ -n "$LOG" ]; then run >>"$LOG" 2>&1; else run; fi
-rc=$?
-_ev="$(oracle_evidence)"
+_ev="$(oracle_evidence)" || before_env=""
+# An oracle that nobody can show ran: green, but no later step may take this run as its
+# own evidence.
+[[ "$_ev" != *"[WARN]"* ]] || before_env=""
 [ -z "$EVID" ] || rm -rf -- "$EVID"
 if [ -n "$_ev" ]; then
   if [ -n "$LOG" ]; then
@@ -262,19 +330,21 @@ if [ -n "$_ev" ]; then
     printf '%s\n' "$_ev" | grep '\[WARN\]' >&2
   else
     printf '%s\n' "$_ev" >&2
+    [ -z "$CAPTURE" ] || printf '%s\n' "$_ev" >>"$CAPTURE"
   fi
 fi
 unset _ev
 # Verification contract (issue #66, I5, WARN): the lint/type/build config graph vs the
 # sealed I5 baseline. Always runs, whatever HARNESS_CHECK_CMD says; the check's own
 # environment, so an inherited CC or EXTRA_CFLAGS is seen as make would see it.
-_ct="$("${ENVCMD[@]}" python3 -E -s "$HARNESS_DIR/_contract.py" check 2>&1)"
+_ct="$("${ENVCMD[@]}" python3 -E -s "$HARNESS_DIR/_contract.py" check 2>&1)" || before_env=""
 if [ -n "$_ct" ]; then
   if [ -n "$LOG" ]; then
     printf '%s\n' "$_ct" >>"$LOG"
     printf '%s\n' "$_ct" | grep '\[WARN\]' >&2
   else
     printf '%s\n' "$_ct" >&2
+    [ -z "$CAPTURE" ] || printf '%s\n' "$_ct" >>"$CAPTURE"
   fi
 fi
 unset _ct
@@ -285,8 +355,18 @@ if [ "$RECORD" = 1 ] && [ -n "$GREEN_RECORD" ]; then
       [ -n "$before" ] && [ "$before" = "$after" ] && index_flags_clear; then
     printf '%s' "$after" >"$GREEN_RECORD" ||
       warn "could not write the green record $GREEN_RECORD" >&2
+    # Its output too, if the environment held still; without it nothing is reused.
+    if [ -z "$before_env" ] || [ ! -f "${LOG:-$CAPTURE}" ] ||
+        [ "$(green_seal env)" != "$before_env" ] ||
+        ! green_seal write "$after" "$before_env" "${LOG:-$CAPTURE}"; then
+      rm -f -- "$GREEN_LOG"
+    fi
   else
-    rm -f "$GREEN_RECORD"
+    rm -f -- "$GREEN_RECORD" "$GREEN_LOG"
   fi
+elif [ "$rc" -ne 0 ] && [ -n "$GREEN_RECORD" ] && [ -z "${HARNESS_CHECK_CMD+set}" ] &&
+    [ -z "$ASSUME" ] && [ -z "${HARNESS_EXPECT_RED:-}" ]; then
+  rm -f -- "$GREEN_RECORD" "$GREEN_LOG"  # the check itself was red: no green stands
 fi
+[ -z "$CAPTURE" ] || rm -f -- "$CAPTURE"
 exit "$rc"

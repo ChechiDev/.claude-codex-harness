@@ -300,12 +300,12 @@ local alias of the same name would win.
 `_guard.py fingerprint` is the key of the green record: the Stop hook, the PR
 barrier, the gates' record reuse and the manual-commit check above compare it with
 `.git/harness-check.ok`. It hashes `HEAD`, `git status`, the diff against `HEAD`, the
-contents of untracked (not ignored) files, the toolkit behind the `harness` and
+contents, permissions and link target of untracked (not ignored) files, the toolkit behind the `harness` and
 `.claude/settings.json` links, and (issue #61, item 4) a fixed list of files that
 drive the check, by content, whether git tracks, ignores or never sees them:
 `Makefile`, `GNUmakefile`, `makefile`, `harness.toml`, `feature_list.json`, the whole
-`docs/plan/` tree, `pyproject.toml`, `setup.cfg`, `tox.ini`, `pytest.ini` and the root
-`conftest.py`. An ignored file outside that list does not count. Anything it cannot
+`docs/plan/` tree, `pyproject.toml`, `setup.cfg`, `tox.ini`, `pytest.ini`, the root
+`conftest.py`, `uv.lock` and `.python-version`. An ignored file outside that list does not count. Anything it cannot
 read (a dangling link, an untraversable directory, an unreadable file) gives no
 fingerprint, so nothing is green. Files under `.git/` are not part of it (the record
 itself, the attempt ledger, the force log, the close message the harness sets aside
@@ -313,8 +313,55 @@ as `.git/harness-close-<id>.msg`) unless a listed input is a link into `.git/`.
 Limits: every file under `docs/plan/` counts, ignored ones included, so a tool that
 writes there during the check (a cache, a coverage file) keeps the record from being
 written; inputs are read whole into memory.
-When the list was added every existing record stopped matching once; the next gate,
+When the list changes every existing record stops matching once; the next gate,
 close or `pr` (or `harness/run_check.sh --record`) writes a fresh one.
+
+### Reusing a green check
+
+`run_check.sh --record --reuse` does not run `make check` again on a state it was already
+green on. There is one mechanism, the green record, in two files that only
+`run_check.sh --record` writes and that are read together:
+
+- `.git/harness-check.ok`, the fingerprint above: the tree and the inputs of the check;
+- `.git/harness-check.log` (`_green_seal.py`), the fingerprint again, a digest of the raw
+  bytes and permissions of every file git lists (it reports them after its line-ending and
+  filter conversions), the files behind links included, and of the environment, and the whole output of that run with a hash of it all. The
+  environment is every
+  variable the check sees (values only as part of the digest), the resolved `make`, `uv`,
+  `python3`, `git` and compilers, the interpreter and installed packages of the project's
+  virtualenv, and the size and time of the root `.env*` files (never read). Variables that
+  only tell Claude's shell, its hooks and the gates apart (`CLAUDE_CODE_*`, `TERM`,
+  `SHLVL`…) are left out by a fixed list.
+
+| Step | Takes a saved green run |
+|------|-------------------------|
+| implementer's Stop hook, `code`, `doc`, `close`, `task-close`, `phase-close` | yes |
+| `pr` and the PR after a close | as before: `pr` runs the check only without a matching record |
+| `plan`, `stack`, `roadmap`, `releases`, `phase`, `task`, `issue`, `issue-draft` | never: they always run the check |
+| counterfactual and third runs, a `HARNESS_CHECK_CMD` override, a direct `make check` | never |
+
+The step says `reused the green record`, and the log it hands to Codex holds the real
+output of the run, with its time. One byte of difference (a new `HEAD` included), a
+missing or damaged file, hidden index flags, a startup hook in the tree, a repository inside
+the tree (a submodule, or an untracked one), a link to a directory outside
+the project, a package installed as editable from outside it, a run whose sealed oracles had
+no execution evidence, or anything that cannot be read: the check runs. A red run, also a
+direct `make check`, deletes both files. `HARNESS_FRESH_CHECK=1` forces
+the run.
+
+The implementer's hook used to run `make verify`. It runs the recorded `make check` only
+when `run_check.sh --covers-verify` finds that `check` is the one of `harness.mk`, which
+runs the project's whole `verify`, whatever it holds, and then the invariants. In any other
+project (its own `check`, no include) the hook still runs `make verify`, and records nothing.
+
+Limits. The saved run says what the check said then: a test that depends on the hour, the
+network, a database or another service, or that fails now and then, could give another
+result today on the same tree. Neither does it see an ignored file outside the list above
+(a makefile that git ignores, local test data), a red `make verify` or `pytest` run by
+hand, or a tool other than those named that is replaced in place. In those cases use
+`HARNESS_FRESH_CHECK=1`. CI always runs the suite. Every step that writes a tracked or
+untracked file moves the tree: the code verdict is such a file, so the first `doc` after an
+approval, and the close after the documenter, still run the check.
 
 The attempt ledger of `harness/resume` (`.git/harness-gate-runs/attempts_*.json`) is
 written only by the harness steps: `_resume.py begin|end` is a sealer for the Bash
