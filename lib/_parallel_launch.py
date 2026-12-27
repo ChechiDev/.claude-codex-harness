@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Start or join the second line of a pair (docs: parallel design, steps 11a and 11b).
+"""Start or join the second line of a pair (docs: parallel design, steps 11a, 11b and 13).
 
-Usage: make parallel-start T=N.M [FOR=<login>]
-       make parallel-join T=N.M
-       python3 _parallel_launch.py start <N.M> [--for <login>]
-       python3 _parallel_launch.py join <N.M>
+Usage: make parallel-start T=N.M|ISS-n [FOR=<login>]
+       make parallel-join T=N.M|ISS-n
+       python3 _parallel_launch.py start <N.M|ISS-n> [--for <login>]
+       python3 _parallel_launch.py join <N.M|ISS-n>
 
 From the worktree of the line in progress: check the pair, make the worktree of the new
 line next to the repository, install the harness in it, register the pair, create its
@@ -13,6 +13,9 @@ to run by hand). With FOR= someone else, the pair is only registered: they join 
 
 join does the same for a line that is already registered: on another machine, or on this
 one to do an abandoned line again.
+
+An issue is also claimed, in its new worktree and before it takes its place: `_issue.start`
+makes its branch and its header. What takes the worktree back gives the claim back first.
 
 The rules are those of `_parallel_pair` (register, join). A command that died half way is
 run again: it goes on from what there is. A step that fails takes back the worktree and
@@ -33,6 +36,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import _config
+import _harness
 import _issue
 import _parallel
 import _parallel_pair as pair
@@ -47,7 +51,10 @@ VARIABLES = ("T", "FOR")
 MAKE_ENV = ("MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES", "MAKELEVEL", *VARIABLES)
 OPENED = "harness-parallel-tab"  # in the git dir of the new worktree: do not open two
 HERDR_TIMEOUT = 30
-USAGE = "usage: make parallel-start T=N.M [FOR=<login>] | make parallel-join T=N.M"
+USAGE = (
+    "usage: make parallel-start T=N.M [FOR=<login>] | make parallel-join T=N.M "
+    "(or T=ISS-n, an issue)"
+)
 
 
 def _git(*args: str, where: Path | None = None) -> str:
@@ -92,9 +99,33 @@ def _require_startable(wanted: Pair) -> None:
     problems = _parallel.problems_of(wanted)
     if not problems:
         data = _parallel.published_data(wanted.running)
-        problems = _parallel.migrates_problems(data)
+        problems = _parallel.migrates_problems(data) or _turn_problems(wanted)
     if problems:
         raise Refused(*problems)
+    if _is_issue(wanted.new) and not wanted.owner:  # what its claim refuses in this clone
+        _issue.require_only({_git("branch", "--show-current")})
+
+
+def _is_issue(line: str) -> bool:
+    return bool(_harness.RE_ISSUE_ID.match(line))
+
+
+def _turn_problems(wanted: Pair) -> list[Refusal]:
+    """Only a pair of tasks skips others (D7): out of its turn, a task beside an issue could
+    never be kicked off."""
+    task = _harness._task(wanted.new)
+    if task is None or not _is_issue(wanted.running):
+        return []
+    waiting = _harness._open_before(wanted.new, str(task["phase"]))
+    if not waiting:
+        return []
+    return [
+        Refusal(
+            f"task {wanted.new} goes after task {waiting[0]}, which is not closed, and beside "
+            "an issue no task is skipped",
+            f"start {waiting[0]} instead",
+        )
+    ]
 
 
 # ── one run at a time ────────────────────────────────────────────────────────
@@ -142,6 +173,23 @@ def _has_own_commits(path: Path) -> bool:
     return res.returncode != 0
 
 
+def _own_claim(line: str, project: Path) -> _issue.Item | None:
+    """The claim that the worktree of <project> has of the issue <line>."""
+    if not _is_issue(line) or not project.is_dir():
+        return None
+    with contextlib.chdir(project):
+        return _issue._load_claim(_issue._number(line))
+
+
+def _changes(path: Path, line: str) -> list[str]:
+    """`git status` of that worktree, without the header that the claim of <line> writes."""
+    prefix = _git("rev-parse", "--show-prefix")
+    claim = _own_claim(line, path / prefix)
+    header = f"?? {prefix}{claim['header']}" if claim else ""
+    rows = _git("status", "--porcelain", "--untracked-files=all", where=path).splitlines()
+    return [row for row in rows if row != header]
+
+
 def _add_worktree(path: Path, line: str) -> bool:
     """A detached worktree at origin/main: the branch comes once the pair is registered,
     whose rules refuse a new task that already has one. False when it was there."""
@@ -154,7 +202,7 @@ def _add_worktree(path: Path, line: str) -> bool:
         raise _refuse(f"{path} is in the way: it is not the worktree of {line}", "move it away")
     if not branch and _has_own_commits(path):  # leaving them detached would lose them
         raise _refuse(f"{path} has commits of its own", "put them on a branch and move it away")
-    if _git("status", "--porcelain", where=path):  # install.sh writes over some files
+    if _changes(path, line):  # install.sh writes over some files
         raise _refuse(f"{path} has uncommitted changes", "commit them there or move them away")
     return False
 
@@ -198,9 +246,12 @@ def _install(path: Path, project: Path) -> None:
                 f"there is no {name} in {project} after install.sh",
                 "no session works there without it: fix the toolkit and run it again",
             )
-    changed = _git("status", "--porcelain", where=path)
+
+
+def _require_unchanged(path: Path, line: str) -> None:
+    changed = _changes(path, line)
     if changed:
-        files = ", ".join(row[3:] for row in changed.splitlines())
+        files = ", ".join(row[3:] for row in changed)
         raise _refuse(
             f"install.sh changed files of the new worktree ({files})",
             "bring them up to date on main by a PR, then run the same command again",
@@ -249,10 +300,29 @@ def _branch_names() -> set[str]:
     return set(_git("for-each-ref", "refs/heads", "--format=%(refname:strip=2)").splitlines())
 
 
+def _give_claim_back(line: str, project: Path) -> str:
+    """Why the claim of that worktree is still there, "" when it has none any more."""
+    if _own_claim(line, project) is None:
+        return ""
+    try:
+        with contextlib.chdir(project):
+            _issue.give_back(_issue._number(line))
+    except _issue.IssueError as exc:
+        return " ".join(str(exc).split())
+    return ""
+
+
 def _take_back(line: str, path: Path, project: Path, before: set[str]) -> None:
     """The worktree this run made, and its branch unless it was there <before>."""
     if _may_have_our_token(line, project):
         say("WARN", f"parallel: {path} is kept: origin may have its token; run it again")
+        return
+    claimed = _give_claim_back(line, project)
+    if claimed:
+        say(
+            "WARN",
+            f"parallel: {path} is kept: it has the claim of {line} ({claimed}); run it again",
+        )
         return
     branch = _worktrees().get(path.resolve(), "")
     removed = registry._git("worktree", "remove", "--force", str(path))
@@ -265,9 +335,21 @@ def _take_back(line: str, path: Path, project: Path, before: set[str]) -> None:
     say("WARN", f"parallel: {path} is removed: origin does not have its token")
 
 
+def _claim(line: str) -> None:
+    """The issue is of this worktree: its claim, its branch and its header."""
+    n = _issue._number(line)
+    claim = _issue._load_claim(n)
+    if claim and claim.get("releasing"):  # an earlier run could not finish giving it back
+        _issue.give_back(n)
+    _issue.start(n)
+
+
 def _join(line: str, branch: str, project: Path, resumes: bool = False) -> None:
     with contextlib.chdir(project):
-        _switch(branch, resumes)
+        if not _is_issue(line):
+            _switch(branch, resumes)
+        elif not resumes:  # whoever has the place claimed it before; its PR drops the claim
+            _claim(line)
         pair.join(line, resumes=resumes)
 
 
@@ -285,6 +367,7 @@ def _set_up(line: str, path: Path, project: Path, attach: Callable[[], None]) ->
     created = _add_worktree(path, line)
     try:
         _install(path, project)
+        _require_unchanged(path, line)
         attach()
     except Exception:
         if created:
@@ -295,10 +378,19 @@ def _set_up(line: str, path: Path, project: Path, attach: Callable[[], None]) ->
 # ── its session ──────────────────────────────────────────────────────────────
 
 
+def _unit(line: str) -> _session_launch.Unit:
+    """An issue is in the plan from its first `make plan` on: until then, what its claim says."""
+    if not _is_issue(line) or _harness._issue(line):
+        return _session_launch.unit(line)
+    claim = _issue._load_claim(_issue._number(line))
+    title = str(claim["issue"]["title"]) if claim else ""
+    return _session_launch.Unit(line, "issue", title, ())
+
+
 def _command_line(line: str, project: Path) -> str:
     """The launch command of `harness/session_launch.sh`, for the new worktree."""
     with contextlib.chdir(project):
-        target = _session_launch.unit(line)
+        target = _unit(line)
         choice = _session_launch.resolve(target, _config.load(Path.cwd()))
     words = _session_launch.argv(choice, _session_launch.default_prompt(target))
     return _session_launch.command_line(words, project)
@@ -404,6 +496,17 @@ def _reserved() -> registry.Registry:
     return before.registry
 
 
+def _claim_problems(found: registry.Registry, line: str, project: Path, me: str) -> list[Refusal]:
+    """What the claim of an issue would refuse, unless that worktree already has it."""
+    if not _is_issue(line) or _own_claim(line, project):
+        return []
+    origin = _parallel.Origin(_parallel._origin_refs(), ())
+    problems = _parallel._check_new_issue(_issue._number(line), origin, me)
+    if not problems:
+        _issue.require_only({entry.branch for entry in found.lines})
+    return problems
+
+
 def _join_line(line: str) -> int:
     pair._fetch()
     found = _reserved()
@@ -412,7 +515,9 @@ def _join_line(line: str) -> int:
     if _has_token(project, entry):
         _join(line, entry.branch, project, resumes=True)
     else:  # asked before there is a worktree to take back
-        problems = pair._join_problems(found, line, _issue._me(), pair._shared_host())
+        me = _issue._me()
+        problems = pair._join_problems(found, line, me, pair._shared_host())
+        problems = problems or _claim_problems(found, line, project, me)
         if problems:
             raise Refused(*problems)
         _set_up(line, path, project, lambda: _join(line, entry.branch, project))
@@ -435,8 +540,8 @@ def _command(argv: list[str]) -> Callable[[], int] | None:
         verb = "join" if argv == ["make-join"] else "start"
         argv = [verb, line, *(("--for", person) if person else ())]
     match argv:
-        case [_, line, *_] if not registry.RE_LINE.fullmatch(line) or line.startswith("ISS-"):
-            return None  # an issue in a pair comes with step 13
+        case [_, line, *_] if not registry.RE_LINE.fullmatch(line) or line.startswith("ISS-0"):
+            return None  # ISS-014 would be another line, with the claim of ISS-14
         case ["join", line]:
             return lambda: join(line)
         case ["start", line]:

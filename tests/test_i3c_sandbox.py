@@ -542,6 +542,8 @@ RUN_BY_CLAUDE: dict[str, tuple[str, ...]] = {
         "make parallel-start T=1.5",
         "make parallel-start T=1.5 FOR=bea",
         "make parallel-join T=1.5",
+        "make parallel-start T=ISS-14",
+        "make parallel-join T=ISS-14",
     ),
     "_parallel_ledger.py": ("make parallel-start T=1.5", "make parallel-join T=1.5"),
     "_parallel_update.py": (

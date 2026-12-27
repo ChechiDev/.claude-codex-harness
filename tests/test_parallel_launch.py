@@ -189,8 +189,10 @@ def test_it_runs_in_the_worktree_of_the_line_in_progress(start_world: World) -> 
     nothing_started(start_world)
 
 
-def test_an_issue_cannot_be_started_yet(start_world: World) -> None:
-    rc, _ = start(start_world, "ISS-14")
+@pytest.mark.parametrize("line", ["ISS-", "ISS-14.1", "iss-14", "1.5.1"])
+def test_a_malformed_line_is_refused(start_world: World, line: str) -> None:
+    """An issue itself does start: test_parallel_issue.py."""
+    rc, _ = start(start_world, line)
     assert rc == 2
     nothing_started(start_world)
 

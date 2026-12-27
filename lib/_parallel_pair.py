@@ -12,9 +12,9 @@ Usage: python3 _parallel_pair.py register <running> <new> [--for <login>]
             abandoned line again
   release   from anywhere: delete the registry once every line is closed in origin/main or
             abandoned. --abandon gives up one line, whose branch, worktree and PR a person
-            has already deleted, and deletes its claim. While another line is open the
-            pair stays registered: the higher task still waits for the lower one,
-            abandoned or not
+            has already deleted, and deletes its claim (an issue goes back to the queue).
+            While another line is open the pair stays registered: the higher task still
+            waits for the lower one, abandoned or not
   reserve   at every gate that can widen what a line touches, before Codex (task, issue,
             plan, doc, close and task-close; the PR does the same in `_parallel_publish`):
             the clash rules C4-C7 on its effective footprint, which goes to origin in that
@@ -507,6 +507,31 @@ def _open_lines(found: Registry) -> list[Line]:
     ]
 
 
+def _claimed_by(line: str) -> str:
+    """The login in the claim that issue <line> has in origin, "" when it has none."""
+    return _claim_seen(line).split(" ", 1)[0] if _kind(line) == "issue" else ""
+
+
+def _not_joined(line: str, holder: str) -> Refusal:
+    return Refusal(
+        f"{holder} has the claim of {line} and has not joined it",
+        f"{holder} finishes (make parallel-join T={line}), or gives it up: "
+        f"make parallel-release ABANDON={line}",
+    )
+
+
+def _being_redone(found: Registry) -> list[Refusal]:
+    """Abandoned issues that somebody has claimed again: with the pair gone, the claim of a
+    join that died could neither go on nor be given up."""
+    return [
+        _not_joined(line.id, holder)
+        for line in found.lines
+        if line.state == "abandoned"
+        and not _parallel.closed_in_main(line.id)
+        and (holder := _claimed_by(line.id))
+    ]
+
+
 def _update_or_gone(line: Line, step: str, change: registry.Change) -> Registry | None:
     """The update of the entry that was seen, None when there is no registry any more:
     whoever deleted it meanwhile did it by the same rules."""
@@ -536,7 +561,7 @@ def release() -> int:
                 f"merge it, or give it up: make parallel-release ABANDON={line.id}",
             )
             for line in _open_lines(current)
-        ]
+        ] or _being_redone(current)
         if waiting:
             raise Refused(*waiting)
 
@@ -548,17 +573,47 @@ def release() -> int:
 # ── release --abandon ────────────────────────────────────────────────────────
 
 
+def _git_common() -> Path:
+    return Path(_parallel._git_out("rev-parse", "--git-common-dir").rstrip("\n"))
+
+
+def _linked_with(name: str) -> list[tuple[Path, Path]]:
+    """Linked worktrees of this clone with the file <name> in their git dir, and that file.
+    Git also remembers worktrees that were deleted by hand: those do not count."""
+    found = []
+    for path in _git_common().glob(f"worktrees/*/{name}"):
+        dot_git = path.parent / (path.parent / "gitdir").read_text("utf-8").rstrip("\n")
+        if dot_git.exists():
+            found.append((dot_git.parent, path))
+    return found
+
+
 def _worktrees_of(entry: Line) -> list[str]:
     """Linked worktrees of this clone that have the token of <entry>. Their branch may be
-    gone, so the branch does not show them. Git also remembers worktrees that were deleted
-    by hand: those do not count."""
-    common = Path(_parallel._git_out("rev-parse", "--git-common-dir").rstrip("\n"))
-    found = []
-    for intent in common.glob(f"worktrees/*/harness-parallel-{entry.id}"):
-        dot_git = intent.parent / (intent.parent / "gitdir").read_text("utf-8").rstrip("\n")
-        if entry.token in intent.read_text("utf-8") and dot_git.exists():
-            found.append(str(dot_git.parent))
-    return found
+    gone, so the branch does not show them."""
+    return [
+        str(worktree)
+        for worktree, intent in _linked_with(f"harness-parallel-{entry.id}")
+        if entry.token in intent.read_text("utf-8")
+    ]
+
+
+def _can_go_on(entry: Line, claim: str) -> bool:
+    """The issue <entry> can go on, or be released, without the pair: the file of its <claim>
+    is in a worktree of this clone. Raises Refused when it is of another machine: with no
+    pair, a claim whose worktree is gone there could not be given back."""
+    if not claim:
+        return True
+    if entry.host != registry.host_id():
+        raise Refused(
+            Refusal(
+                f"{entry.id} has a claim of {entry.owner}, made on another machine",
+                f"{entry.owner} gives it up there: make parallel-release ABANDON={entry.id}",
+            )
+        )
+    name = f"harness-claim-{entry.id}"
+    files = [_git_common() / name, *(path for _, path in _linked_with(name))]
+    return any(path.is_file() and claim in path.read_text("utf-8") for path in files)
 
 
 def _left_behind(entry: Line) -> list[Refusal]:
@@ -599,16 +654,50 @@ def _abandoned(seen: Line) -> Callable[[Registry], Registry | None]:
         after = found.with_line(_emptied(entry, "abandoned"))
         if after.pr and after.pr.id == seen.id:
             after = replace(after, pr=None)
-        return after if _open_lines(after) else None
+        if _open_lines(after):
+            return after
+        redone = _being_redone(found)
+        if redone:
+            raise Refused(*redone)
+        return None
 
     return change
+
+
+def _claim_seen(line: str) -> str:
+    """The claim of <line> in origin, whoever made it: the id of its tag for a task, its
+    token for an issue. "" when there is none."""
+    if _kind(line) == "task":
+        return _parallel_task.claimed(line)
+    return _issue._remote_token(int(line.removeprefix("ISS-"))) or ""
+
+
+def _claim_holder(entry: Line, claim: str) -> str:
+    """Whose attempt left something out of the registry, "" when there is nothing to undo. The
+    claim of an issue comes before its place: a start or a join that failed there left it
+    while the line is still reserved or abandoned, and only whoever made it knows that nobody
+    works on it: anybody else is refused."""
+    if entry.state in TAKEN:
+        return entry.owner if claim or entry.kind == "issue" else ""
+    holder = claim.split(" ", 1)[0] if entry.kind == "issue" else ""
+    if holder and holder.casefold() != _issue._me().casefold():
+        raise Refused(_not_joined(entry.id, holder))
+    return holder
+
+
+def _give_claim_up(entry: Line, holder: str, claim: str) -> None:
+    """An issue also goes back to the queue, even if its PR took the claim away already."""
+    if entry.kind == "task":
+        _parallel_task.give_up(entry.id, claim)
+    else:
+        _issue.give_up(int(entry.id.removeprefix("ISS-")), holder, claim)
 
 
 def abandon(line: str) -> int:
     _require_project()
     _refresh_main()
     # Before the registry: a claim seen here is not of an attempt newer than its entry.
-    claim = _parallel_task.claimed(line) if _kind(line) == "task" else ""
+    claim = _claim_seen(line)
     before = registry.read()
     if before is None:
         say("OK", f"parallel: {NO_PAIR}, so there is nothing to abandon")
@@ -623,14 +712,16 @@ def abandon(line: str) -> int:
                 "leave it, or run it again to give up this one",
             )
         )
-    goes_on = _unconfirmed(found, line)  # only the pair ends: the line continues alone
+    # Only the pair ends, and the line continues alone: an issue, if there is where.
+    goes_on = _unconfirmed(found, line) and (entry.kind == "task" or _can_go_on(entry, claim))
     problems = [] if goes_on else _left_behind(entry)
     if problems:
         raise Refused(*problems)
-    if claim and entry.state in TAKEN and not goes_on:
+    holder = "" if goes_on else _claim_holder(entry, claim)
+    if holder:
         # First, while the pair still shows the line: a crash here leaves nothing behind.
         registry.intend(entry, "abandon")
-        _parallel_task.give_up(line, claim)
+        _give_claim_up(entry, holder, claim)
     after = _update_or_gone(entry, "abandon", _abandoned(entry))
     if after is None:
         say("OK", f"parallel: {line} is abandoned and the pair is released ({found})")
