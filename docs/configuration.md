@@ -727,6 +727,7 @@ a green record: no record check, one line (UTC time, `HEAD`, fingerprint) append
 Off unless the project's `Makefile` declares an empty `TEST_FILES` and passes it to pytest.
 Then the steps of a subtask run only the tests of its task, and the task-close, the PR and
 every other gate run them all, but the task gate that follows a red task-close ([which step runs what](architecture.md#partial-checks-tiered-suite)).
+The task-close also runs the tests that `TEST_SELECT` takes out of `make test` ([below](#integration-and-e2e-tests-in-the-task-close)).
 New Python projects have it. To turn it off, delete the `TEST_FILES :=` line **and** the
 `$(TEST_FILES)` of the pytest command: with only the line gone the harness takes the name for
 one of the project's own, and an inherited variable would shorten a full run. C projects do
@@ -772,6 +773,43 @@ python3 harness/_test_select.py select <N.M>      # the files, or why the full s
 
 A file that git ignores under `tests/`, or a test it ignores in the sources, always means the
 full suite.
+
+#### Integration and e2e tests in the task-close
+
+With the tiered suite on, the task-close runs `make check` and then `make test-integration` and
+`make test-e2e`: the ones whose marker the `TEST_SELECT` of the `Makefile` deselects. It adds
+nothing when there is no `TEST_SELECT` (`make test` runs every test already) or when `make
+verify` runs that target too, and it is green when there is no such test. No other step runs
+them. The coverage threshold is still the one of `make test` alone.
+
+An installed project needs the target of each of the two markers that `TEST_SELECT` deselects,
+green when it has no test (exit 5 of pytest); one that is missing or does nothing makes the
+task-close red. By hand, as above:
+
+```make
+TEST_SELECT := not integration and not e2e
+test-integration:
+	@rc=0; uv run pytest -m integration || rc=$$?; [ $$rc -eq 5 ] || exit $$rc
+test-e2e:
+	@rc=0; uv run pytest -m e2e || rc=$$?; [ $$rc -eq 5 ] || exit $$rc
+```
+
+A `test` target that deselects them with no `TEST_SELECT` variable (`-m "not e2e"` in the recipe,
+or in the `addopts` of `pyproject.toml`) hides them from the task-close: name the variable. Tests that `make test` leaves out by any
+other marker (`not slow`) are the project's own business: the task-close does not look for them.
+Leave pytest its summary in these targets too (no `-qq`), or a red one opens no repair. Check
+it with `python3 harness/_test_select.py left-out`, which prints the targets it will run.
+
+**A service that is not running** (a database, the network) makes the task-close red, and it does
+not approve until the human starts it and runs the gate again. Let the tests fail then: one that
+skips itself (`pytest.skip("no database")`) leaves the run green, and only the reviewer, who
+reads the reason in the log, can refuse. A project can start it from its own target instead:
+
+```make
+test-integration:
+	@docker compose up -d --wait db
+	@rc=0; uv run pytest -m integration || rc=$$?; [ $$rc -eq 5 ] || exit $$rc
+```
 
 ### Codex sandbox
 

@@ -73,8 +73,10 @@ test:
 	  $(COVERAGE) report --rcfile=pyproject.toml; \
 	fi
 
-# Integration (real services: the CI job provides them) and e2e (by hand). No
-# coverage threshold; exit 5 (none yet) is green.
+# Integration (real services: the CI job provides them) and e2e. No coverage threshold;
+# exit 5 (none yet) is green. In a tiered suite (TEST_FILES above) the task-close gate runs
+# both, and a service that is not running makes it red: start it here if you can (docker
+# compose up --wait), so that nobody has to remember.
 test-integration:
 	@$(CHECK_TEST_JOBS)
 	@rc=0; uv run pytest -n $(TEST_JOBS_N) -m integration || rc=$$?; \

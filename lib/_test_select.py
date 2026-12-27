@@ -36,6 +36,14 @@ an issue (it has no close gate that runs the rest), a C project, or a Makefile w
   red-close <N.M>
               exit 0 when the last task-close of the task had a red check that counts: on a
               commit of this branch (written by review_with_codex.sh)
+  left-out    the targets of the tests that `make test` leaves out (TEST_SELECT deselects the
+              integration or the e2e marker; another marker is the project's own), one per
+              line, for the task-close: none when the tiered suite is off, or `make verify`
+              runs them all. Exit 3, with the reason, when one of them has no target that
+              make can run
+  adds        exit 0 when the makefiles declare TEST_FILES, under a condition too, and 4 when
+              they do not: then the task-close asks for left-out, and an inherited
+              TEST_SELECT is dropped
   current     the one leaf in progress; exit 1 when there is none, or more than one
   unselected <a,b>
               the sealed oracles that are not in that list, comma separated: a partial run
@@ -44,6 +52,7 @@ an issue (it has no close gate that runs the rest), a C project, or a Makefile w
 
 from __future__ import annotations
 
+import ast
 import functools
 import hashlib
 import json
@@ -61,12 +70,23 @@ import _harness
 import _oracle
 
 VARIABLE = "TEST_FILES"
+SELECT = "TEST_SELECT"
+MARKERS = ("integration", "e2e")  # make test-<marker> runs its tests
 EXIT_FULL, EXIT_OFF, EXIT_FRESH = 3, 4, 5
 RE_TASK = re.compile(r"\d+\.\d+")
 RE_SUBTASK = re.compile(r"(\d+\.\d+)\.\d+")
 # An empty assignment in the text of a makefile, whatever condition or target it is under.
 RE_DECLARATION = re.compile(
     rf"^([^#=]*[^#=\w])?{VARIABLE}[ \t]*(:|::|:::|[?]|[+])?=[ \t)]*(#.*)?$", re.MULTILINE
+)
+RE_MADE = re.compile(r"^\S+:\d+: (?:update )?target '([^']+)' ", re.MULTILINE)  # make --trace
+# A step in another folder, or with another makefile.
+RE_ELSEWHERE = re.compile(
+    r"(?:^|[\s;&|(])(?:-C|--directory|cd\s)|make\b[^\n;&|]*\s(?:-[A-Za-z]*[fC]|--file|--makefile)",
+    re.MULTILINE,
+)
+RE_SELECT = re.compile(
+    rf"^(?:[^#=\n]*[^#=\w\n])?{SELECT}[ \t]*(?::{{1,3}}|[?+])?=([^#\n]*)", re.MULTILINE
 )
 DEFAULT_MAKEFILES = ("GNUmakefile", "makefile", "Makefile")
 RE_INCLUDE = re.compile(r"^\s*(?:-|s)?include\s+([^#\n]+)", re.MULTILINE)
@@ -97,7 +117,7 @@ SHARED_DIRS = frozenset({"fixtures", "support"})  # under tests/; a fixtures/ an
 NOTES = ("docs/", "progress/", "changelog.d/")
 SRC_DIRS = ("src", "include")
 MAKE_TIMEOUT = 60
-PROBES = ("current", "commit", "on", "active")
+PROBES = ("current", "commit", "on", "active", "left-out", "adds")
 RED_CLOSE = "harness-gate-runs/task-close-red_"  # git path, then the task
 
 
@@ -118,9 +138,10 @@ class NotDeclaredError(Exception):
 
 def _make(root: Path, *args: str, level: str = LEVELS[-1]) -> subprocess.CompletedProcess[str]:
     dropped = ("MAKE", "GNUMAKE", "PYTEST_")
-    env = {k: v for k, v in os.environ.items()
-           if not k.startswith(dropped) and k not in ("MFLAGS", "TESTS", VARIABLE)}  # fmt: skip
-    env |= {"HARNESS_RUN_CHECK": "1", "MAKELEVEL": level}  # as in the check itself
+    names = ("MFLAGS", "TESTS", VARIABLE, SELECT)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(dropped) and k not in names}
+    # As in the check itself, but in a language that can be read here.
+    env |= {"HARNESS_RUN_CHECK": "1", "MAKELEVEL": level, "LC_ALL": "C"}
     env.pop("HARNESS_CHECK_LOCK_HELD", None)
     if level != LEVELS[0]:
         env["HARNESS_CHECK_LOCK_HELD"] = "1"
@@ -160,7 +181,10 @@ def _includes(root: Path) -> tuple[dict[str, str], tuple[str, ...]]:
     can follow, any but plain names): the ones make names and every include of theirs, the
     condition it is under not looked at. An optional one that does not exist has no text."""
     lists = [_variable(root, "MAKEFILE_LIST", goal, level)[1] for goal, level in STEPS]
-    pending = sorted({name for names in lists for name in names.split()})
+    return _follow(root, sorted({name for names in lists for name in names.split()}))
+
+
+def _follow(root: Path, pending: list[str]) -> tuple[dict[str, str], tuple[str, ...]]:
     found: dict[str, str] = {}
     # Make read them: one that is not there is a name with spaces, split.
     unknown = [name for name in pending if not (root / name).is_file()]
@@ -494,6 +518,91 @@ def selection(root: Path, target: str, without: frozenset[str] = frozenset()) ->
     return files
 
 
+# ── the tests that `make test` leaves out ────────────────────────────────────
+
+
+def _holds(node: ast.expr, markers: tuple[str, ...]) -> bool:
+    """A marker expression (-m) for a test that has those markers and no other."""
+    match node:
+        case ast.Name(id=name):
+            return name in markers
+        case ast.UnaryOp(op=ast.Not(), operand=operand):
+            return not _holds(operand, markers)
+        case ast.BoolOp(op=op, values=values):
+            each = (_holds(value, markers) for value in values)
+            return all(each) if isinstance(op, ast.And) else any(each)
+    raise ValueError("not a plain marker expression")
+
+
+def _deselects(select: str, *markers: str) -> bool:
+    """True also for an expression that cannot be read here: a test may run twice, never
+    not at all."""
+    try:
+        return not _holds(ast.parse(select, mode="eval").body, markers)
+    except (ValueError, SyntaxError):
+        return True
+
+
+def _adds_left_out(root: Path) -> bool:
+    """A declaration under a condition counts: a subtask then runs every test of `make test`,
+    and these are still left out of it."""
+    try:
+        return _turned_on(root)
+    except FullSuiteError:
+        try:
+            texts = [*_includes(root)[0].values()]
+        except FullSuiteError:  # make does not answer: the makefiles as they are
+            names = [name for name in DEFAULT_MAKEFILES if (root / name).is_file()]
+            texts = [*_follow(root, names)[0].values()]
+        return any(map(RE_DECLARATION.search, texts))
+
+
+def _selections(root: Path) -> set[str]:
+    """What TEST_SELECT may be in the check: its value, and every one the makefiles assign,
+    whatever target or condition it is under."""
+    texts = _includes(root)[0].values()
+    assigned = {value.strip() for text in texts for value in RE_SELECT.findall(text)}
+    return {_variable(root, SELECT, "test")[1], *assigned} - {""}
+
+
+def _marked_targets(selections: set[str]) -> list[str]:
+    """The target of each marker that is left out; when only a test with both is, one has it."""
+    alone = [m for m in MARKERS if any(_deselects(select, m) for select in selections)]
+    if not alone and any(_deselects(select, *MARKERS) for select in selections):
+        alone = [MARKERS[-1]]
+    return [f"test-{marker}" for marker in alone]
+
+
+def _made_by_verify(root: Path) -> set[str]:
+    """The targets that `make verify` makes, whatever step does it. A recipe that looks the same
+    would be no proof. None when a step may read the targets of another folder or makefile."""
+    trace = _make(root, "-n", "--trace", "verify").stdout
+    return set() if RE_ELSEWHERE.search(trace) else set(RE_MADE.findall(trace))
+
+
+def left_out(root: Path) -> list[str]:
+    """The targets that run what `make verify` does not. FullSuiteError when one is missing."""
+    if not _adds_left_out(root):
+        return []
+    wanted = _marked_targets(_selections(root))
+    # Only now: a dry run still runs the recipe lines that have $(MAKE).
+    made = _made_by_verify(root) if wanted else set()
+    targets, broken = [], []
+    for target in wanted:
+        dry = _make(root, "-n", "-s", target)  # -s: no word about a target with nothing to do
+        if dry.returncode != 0 or not dry.stdout.strip():
+            broken.append(f"make {target}")
+        elif target not in made:
+            targets.append(target)
+    if broken:
+        raise FullSuiteError(
+            f"{SELECT} leaves tests out of make test, and the target that runs them is missing"
+            f" or does nothing: {', '.join(broken)}. Fix the Makefile (templates/Makefile has"
+            " those targets, green when there is no test)"
+        )
+    return targets
+
+
 # ── command line ─────────────────────────────────────────────────────────────
 
 
@@ -607,6 +716,17 @@ def _current() -> int:
     return 0
 
 
+def _left_out(root: Path) -> int:
+    try:
+        targets = left_out(root)
+    except FullSuiteError as reason:
+        print(reason)
+        return EXIT_FULL
+    if targets:
+        print("\n".join(targets))
+    return 0
+
+
 def _probe(root: Path, name: str) -> int:
     """The questions that take no argument; 2 for an unknown one."""
     if name == "current":
@@ -615,6 +735,10 @@ def _probe(root: Path, name: str) -> int:
         return _commit(root)
     if name == "on":
         return 0 if is_on(root) else 1
+    if name == "left-out":
+        return _left_out(root)
+    if name == "adds":
+        return 0 if _adds_left_out(root) else EXIT_OFF
     return _active(root) if name == "active" else 2
 
 
