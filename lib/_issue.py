@@ -22,8 +22,10 @@ Start rules: `next`/`backlog` need no open task (a task branch, local or on
 origin, whose every tip is not yet merged into origin/main, by merge, fast
 forward, squash, or a PR into main whose head is that tip). `now` must run from
 the open task branch it interrupts. Always: a clean tree and no in_progress leaf
-on any local branch. The claim is exclusive through a unique annotated tag
-`claim/ISS-<n>` pushed without force; its token is persisted first in
+on any local branch. An issue that is a line of a parallel pair interrupts nothing:
+the branches of the pair do not count, and any other open task stops it.
+The claim is exclusive through a unique annotated tag `claim/ISS-<n>` pushed without
+force; its token is persisted first in
 `git rev-parse --git-path harness-claim-ISS-<n>`, so every step can be retried.
 
 Environment: HARNESS_GH overrides the gh binary.
@@ -38,6 +40,7 @@ import re
 import subprocess
 import sys
 import uuid
+from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -45,6 +48,7 @@ from typing import Any
 import _config
 import _harness
 import _parallel_lock
+import _parallel_registry
 from _attribution import RE_ATTRIBUTION
 from _status import say
 
@@ -235,11 +239,13 @@ def open_task_branches() -> list[str]:
     return out
 
 
-def _in_progress_elsewhere() -> list[str]:
-    """Leaves left in_progress in a commit of any local branch."""
+def _in_progress_elsewhere(beside: Collection[str] = ()) -> list[str]:
+    """Leaves left in_progress in a commit of any local branch, but those <beside>."""
     found = []
     refs = git("for-each-ref", "refs/heads", "--format=%(refname:short)") or ""
     for branch in refs.split():
+        if branch in beside:
+            continue
         data = _plan_at(branch)
         for owner in [*data.get("features", []), *data.get("issues", [])]:
             for sub in owner.get("subtasks") or []:
@@ -254,12 +260,16 @@ def _fetch() -> None:
         raise IssueError(f"cannot reach origin: {res.stderr.strip()}")
 
 
-def _require_clean() -> None:
+def _require_clean(beside: Collection[str] = ()) -> None:
     """Before changing branch: no change at all (untracked files included, so nothing can
-    be overwritten) and no leaf left in_progress on any local branch."""
+    be overwritten) and no leaf left in_progress on any local branch, but those <beside>."""
     if (git("status", "--porcelain") or "").strip():
         raise IssueError("the working tree has uncommitted changes: finish or park them first")
-    busy = _in_progress_elsewhere()
+    _require_none_in_progress(beside)
+
+
+def _require_none_in_progress(beside: Collection[str]) -> None:
+    busy = _in_progress_elsewhere(beside)
     if busy:
         raise IssueError(f"a subtask is in_progress ({', '.join(busy)}): close it first")
 
@@ -268,11 +278,32 @@ def _current_branch() -> str:
     return (git("branch", "--show-current") or "").strip()
 
 
-def interrupted_branch(priority: str) -> str | None:
-    """The task branch a `now` start interrupts (None if no task is open). Raises."""
-    open_branches = open_task_branches()
+def _pair_branches(n: int) -> frozenset[str]:
+    """The branches of the live pair that has issue #n as a line, none when there is none.
+    Each line has its own worktree, so the leaf in progress of the other is not in its way."""
+    try:
+        return _parallel_lock.pair_branches(f"ISS-{n}")
+    except _parallel_registry.RegistryError as exc:
+        raise IssueError(str(exc)) from exc
+
+
+def require_only(beside: Collection[str]) -> None:
+    """An issue may start beside these branches, and no other work is open here. Raises."""
+    _require_none_in_progress(beside)
+    interrupted_branch("", beside)
+
+
+def interrupted_branch(priority: str, beside: Collection[str] = ()) -> str | None:
+    """The task branch a `now` start interrupts (None if no task is open). An issue of a pair
+    goes <beside> its branches and interrupts none. Raises."""
+    open_branches = [branch for branch in open_task_branches() if branch not in beside]
     if not open_branches:
         return None
+    if beside:
+        raise IssueError(
+            f"a task out of the pair is open ({', '.join(open_branches)}): merge it into main, "
+            "or delete its branch"
+        )
     if priority != "now":
         raise IssueError(
             f"a task is open ({', '.join(open_branches)}): a '{priority}' issue starts once "
@@ -318,7 +349,7 @@ def _remote_token(n: int) -> str | None:
         raise IssueError(f"cannot reach origin: {listed.stderr.strip()}")
     if not listed.stdout.strip():
         return None
-    _git_ok("fetch", "-q", "origin", f"+{tag}:refs/harness/claim/ISS-{n}")
+    _git_ok("fetch", "-q", "--no-tags", "origin", f"+{tag}:refs/harness/claim/ISS-{n}")
     body = git("cat-file", "-p", f"refs/harness/claim/ISS-{n}") or ""
     return body.strip().splitlines()[-1].strip() if body.strip() else ""
 
@@ -426,11 +457,12 @@ def _fresh_claim(n: int, issue: Item, me: str) -> Item:
     kind = issue_type(issue["labels"])
     branch, header = _names(issue, kind)
     priority = _check_startable(issue, me)
-    _require_no_third_line(n, priority)
-    _require_clean()
+    _require_no_third_line(n, priority, me)
+    beside = _pair_branches(n)
+    _require_clean(beside)
     if _branch_tip(branch):
         raise IssueError(f"a branch named {branch} already exists: rename or delete it first")
-    interrupts = interrupted_branch(priority)
+    interrupts = interrupted_branch(priority, beside)
     claim: Item = {
         "token": f"{me} {os.uname().nodename} {uuid.uuid4()}",
         "priority": priority,
@@ -442,6 +474,8 @@ def _fresh_claim(n: int, issue: Item, me: str) -> Item:
         "issue": {k: issue.get(k, "") for k in ("number", "title", "url", "body")} | {"kind": kind},
         "steps": [],
     }
+    if beside:
+        claim["in_pair"] = True  # its worktree starts detached at origin/main
     _save_claim(n, claim)
     return claim
 
@@ -468,9 +502,9 @@ def _abandon(n: int, claim: Item, reason: str) -> None:
     raise IssueError(f"{reason} (the claim was given back)")
 
 
-def _require_no_third_line(n: int, priority: str) -> None:
+def _require_no_third_line(n: int, priority: str, me: str) -> None:
     """A live parallel pair takes the two places of the repository (_parallel_lock.py)."""
-    problems = _parallel_lock.start_problems(f"ISS-{n}", priority, _current_branch())
+    problems = _parallel_lock.start_problems(f"ISS-{n}", priority, _current_branch(), me)
     if problems:
         raise IssueError("; ".join(problems))
 
@@ -479,7 +513,7 @@ def _look_again(n: int, claim: Item, priority: str) -> None:
     """The claim is in origin: a pair registered since the first look is seen now, as the
     pair sees this claim if it looks later. Whoever sees the other gives its place back."""
     try:
-        _require_no_third_line(n, priority)
+        _require_no_third_line(n, priority, claim["token"].split(" ", 1)[0])
     except IssueError as exc:
         _abandon(n, claim, str(exc))
 
@@ -499,7 +533,7 @@ def _confirm_startable(n: int, claim: Item, issue: Item) -> None:
         return
     _look_again(n, claim, str(priority))
     try:
-        claim["interrupts"] = interrupted_branch(str(priority))
+        claim["interrupts"] = interrupted_branch(str(priority), _pair_branches(n))
     except IssueError as exc:
         _abandon(n, claim, f"its priority changed to {priority}: {exc}")
     claim["priority"] = priority
@@ -611,7 +645,9 @@ def _release_branch(n: int, claim: Item, branch: str) -> None:
         _run("git", "rm", "-q", "--cached", "--ignore-unmatch", "--", claim["header"])
         Path(claim["header"]).unlink(missing_ok=True)
     if _current_branch() == branch:
-        _git_ok("switch", "-q", claim["start_branch"])
+        detached = claim.get("in_pair") and not claim["start_branch"]
+        back = ("--detach", claim["base"]) if detached else (claim["start_branch"],)
+        _git_ok("switch", "-q", *back)
     if _branch_tip(branch) and _owns_branch(branch, claim):  # never delete someone else's
         _git_ok("branch", "-q", "-D", branch)
     if (git("status", "--porcelain") or "").strip():
@@ -636,6 +672,14 @@ def _release_github(n: int, claim: Item) -> None:
 
 
 def release(n: int) -> int:
+    """Give the issue back, unless it is a line of a live pair: the pair gives it up."""
+    problems = _parallel_lock.release_problems(f"ISS-{n}")
+    if problems:
+        raise IssueError("; ".join(problems))
+    return give_back(n)
+
+
+def give_back(n: int) -> int:
     """Undo a claim in reverse order, each step recorded so a rerun resumes it; the
     remote tag (the claim itself) goes last, then the local tag and claim file."""
     claim = reconcile(n)
@@ -656,6 +700,42 @@ def release(n: int) -> int:
     _claim_file(n).unlink(missing_ok=True)
     say("OK", f"issue #{n} released and queued again with priority {claim['priority']}")
     return 0
+
+
+# ── give up (the line of a pair that had it was abandoned) ──────────────────
+
+
+def _requeue(n: int, owner: str) -> None:
+    """Issue #n of <owner> goes back to the queue, unless it is closed or of somebody else."""
+    now = _view(n)
+    others = [a for a in now["assignees"] if a.casefold() != owner.casefold()]
+    if now["state"] != "OPEN" or others:
+        why = f"of {', '.join(others)}" if others else str(now["state"]).lower()
+        say("WARN", f"issue #{n} is {why} on GitHub: it is left as it is")
+        return
+    if IN_PROGRESS not in now["labels"] and not now["assignees"]:
+        return  # an earlier edit landed
+    edits = [arg for who in now["assignees"] for arg in ("--remove-assignee", who)]
+    if IN_PROGRESS in now["labels"]:
+        edits += ["--remove-label", IN_PROGRESS]
+    if not _priorities(now["labels"]):  # the one it had went with its worktree
+        _ensure_labels("priority:next")
+        edits += ["--add-label", "priority:next"]
+    gh("issue", "edit", str(n), *edits)
+    say("OK", f"issue #{n} is in the queue again (another priority: make issue N={n} PRIORITY=…)")
+
+
+def give_up(n: int, owner: str, token: str) -> None:
+    """What the abandoned attempt of <owner> on issue #n left: GitHub first, and last the
+    claim that was seen with <token> ("" none: it went when its PR was opened)."""
+    holder = token.split(" ", 1)[0]
+    if token and holder.casefold() != owner.casefold():
+        say("WARN", f"issue #{n} has a claim of {holder}, not of {owner}: it is left as it is")
+        return
+    _requeue(n, owner)
+    if token:
+        _delete_own_claim(n, token)
+    _run("git", "tag", "-d", f"claim/ISS-{n}")
 
 
 # ── cleanup (after the issue PR is open) ────────────────────────────────────

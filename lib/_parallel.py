@@ -325,7 +325,22 @@ def _has_specs(tid: str) -> bool:
     )
 
 
-def _check_new_task(tid: str, origin: Origin, branches: Branches) -> list[Refusal]:
+def _check_new_branch(line: str, origin: Origin, branches: Branches) -> list[Refusal]:
+    """Somebody has work on <line>, in this clone or in origin."""
+    local = _git_out("for-each-ref", HEADS_PREFIX, "--format=%(refname:short)").split()
+    branch = branches.of_task(line, local + origin.branches())
+    if not branch:
+        return []
+    kind = "issue" if _harness.RE_ISSUE_ID.match(line) else "task"
+    return [
+        Refusal(
+            f"{kind} {line} already has a branch ({branch})",
+            f"delete it (local and origin) or pick another {kind}",
+        )
+    ]
+
+
+def _check_new_task(tid: str, origin: Origin) -> list[Refusal]:
     problems = []
     if tid in origin.claimed_lines():
         problems.append(
@@ -334,15 +349,6 @@ def _check_new_task(tid: str, origin: Origin, branches: Branches) -> list[Refusa
     if _has_specs(tid):
         problems.append(
             Refusal(f"task {tid} already has subtask specs", "it was started: pick another task")
-        )
-    local = _git_out("for-each-ref", HEADS_PREFIX, "--format=%(refname:short)").split()
-    branch = branches.of_task(tid, local + origin.branches())
-    if branch:
-        problems.append(
-            Refusal(
-                f"task {tid} already has a branch ({branch})",
-                "delete it (local and origin) or pick another task",
-            )
         )
     return problems
 
@@ -388,7 +394,9 @@ def check_shape(pair: Pair, origin: Origin, branches: Branches) -> list[Refusal]
     if len(tasks) == 2:
         problems += _check_phase(pair)
     if pair.new in tasks and _harness._task(pair.new) is not None:
-        problems += _check_new_task(pair.new, origin, branches)
+        problems += _check_new_task(pair.new, origin)
+    if pair.new in issues or _harness._task(pair.new) is not None:
+        problems += _check_new_branch(pair.new, origin, branches)
     owners = {branches.owner(head) for head in origin.pr_heads}
     problems += [
         Refusal(f"{line} already has an open PR", "merge or close it first")
@@ -411,7 +419,19 @@ def _claim_token(oid: str) -> str:
 def _check_running_issue(n: int, origin: Origin) -> list[Refusal]:
     claim = _issue._load_claim(n)
     if claim and claim.get("releasing"):
-        return [Refusal(f"issue ISS-{n} is being released", f"finish it: make issue-release N={n}")]
+        return [
+            Refusal(
+                f"issue ISS-{n} is being released", f"finish it: ./harness/issue.sh release {n}"
+            )
+        ]
+    paused = claim.get("interrupts") if claim else None
+    if paused:
+        return [
+            Refusal(
+                f"ISS-{n} interrupted {paused}, which would be a third line",
+                "finish the issue alone and go back to that task",
+            )
+        ]
     oid = origin.refs.get(f"{CLAIM_PREFIX}ISS-{n}")
     if claim and oid and claim.get("token") == _claim_token(oid):
         return []
@@ -427,7 +447,9 @@ def _check_new_issue(n: int, origin: Origin, owner: str) -> list[Refusal]:
     if f"ISS-{n}" in origin.claimed_lines():
         return [Refusal(f"issue ISS-{n} is already claimed", "pick another issue or release it")]
     try:
-        _issue._check_startable(_issue._view(n), owner or _issue._me())
+        issue = _issue._view(n)
+        _issue._check_startable(issue, owner or _issue._me())
+        _issue.issue_type(issue["labels"])
     except _issue.IssueError as exc:
         return [Refusal(str(exc), "fix it or pick another issue")]
     return []
@@ -891,7 +913,11 @@ def _problems_in(exc: Exception) -> tuple[Refusal, ...]:
     if isinstance(exc, _parallel_registry.RegistryError):
         return (Refusal(exc.reason, exc.action),)
     if isinstance(exc, ParallelError | _issue.IssueError | _config.ConfigError):
-        return (Refusal(" ".join(str(exc).split()), "fix it and retry"),)
+        text = " ".join(str(exc).split())
+        reason, _, action = text.removeprefix("parallel: ").rpartition(" → ")
+        if reason and text.startswith("parallel: "):  # a rule of the pair, seen by the lane
+            return (Refusal(reason, action),)
+        return (Refusal(text, "fix it and retry"),)
     return (Refusal(f"cannot read the project state: {exc!r}", "fix it and retry"),)
 
 

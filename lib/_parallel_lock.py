@@ -13,7 +13,10 @@ Usage: python3 _parallel_lock.py gate <gate>
                                    why not: C8, or not its branch or its token
   gate_problems(gate)              C8: the gates of the whole plan
   start_problems(...)              C8 and D5: an issue out of the pair starts only if it is
-  issue_problems(...)              `now`, from a task of the pair, and shares no file
+  issue_problems(...)              `now`, from a task of the pair, and shares no file. One of
+                                   the pair is started only by whoever has its place
+  pair_branches(iid)               the branches an issue of the pair goes beside
+  release_problems(iid)            an issue of the pair is given up by the pair
   pr_waits(tid)                    D2: the PR of a task of the pair is due at its close
 
 Nothing here writes in origin or in the project. What origin has decides (the copies of
@@ -309,13 +312,43 @@ def _pauses_a_task(found: Registry, branch: str) -> bool:
     )
 
 
-def start_problems(iid: str, priority: str, branch: str) -> list[str]:
-    """Why issue <iid> cannot be claimed from this worktree, which is on <branch>."""
+def _own_line_problems(found: Registry, entry: Line, branch: str, me: str) -> list[Refusal]:
+    """Why <me> cannot claim here the issue that is the line <entry> of the pair <found>."""
+    taken = entry.state not in registry.HOSTLESS
+    if taken and not registry.is_mine(entry):
+        return [
+            Refusal(
+                f"{entry.id} is the line of {entry.owner}, and this worktree has not its token",
+                f"run it in the worktree of {entry.id} ({entry.branch})",
+            )
+        ]
+    if entry.state == "reserved" and entry.owner.casefold() != me.casefold():
+        return [
+            Refusal(
+                f"{entry.id} is the line of {entry.owner}",
+                f"{entry.owner} starts it, or pick another issue",
+            )
+        ]
+    if any(line.branch == branch for line in found.lines if line.id != entry.id):
+        return [
+            Refusal(
+                f"this is the worktree of the other line of the pair ({branch})",
+                f"make parallel-join T={entry.id}, which gives {entry.id} its own",
+            )
+        ]
+    return []
+
+
+def start_problems(iid: str, priority: str, branch: str, me: str) -> list[str]:
+    """Why <me> cannot claim issue <iid> from this worktree, which is on <branch>."""
 
     def look() -> list[Refusal]:
         found = live_pair()
-        if found is None or found.line(iid):
+        if found is None:
             return []
+        entry = found.line(iid)
+        if entry:
+            return _own_line_problems(found, entry, branch, me)
         if priority != "now":
             return [_third_line(iid, found)]
         if _pauses_a_task(found, branch):
@@ -324,6 +357,32 @@ def start_problems(iid: str, priority: str, branch: str) -> list[str]:
             Refusal(
                 f"{iid} is `now`, and it has to pause a task of the open pair ({found})",
                 "start it from the worktree of one of them, between two subtasks",
+            )
+        ]
+
+    return _texts(look)
+
+
+def pair_branches(iid: str) -> frozenset[str]:
+    """The branches of the live pair that has issue <iid>, none when it is in no pair. Raises
+    RegistryError when origin cannot be read."""
+    found = live_pair()
+    return frozenset(e.branch for e in found.lines) if found and found.line(iid) else frozenset()
+
+
+def release_problems(iid: str) -> list[str]:
+    """Why the lane cannot give issue <iid> back: somebody works on it as a line of the pair,
+    which would go on without its claim."""
+
+    def look() -> list[Refusal]:
+        found = live_pair()
+        entry = found.line(iid) if found else None
+        if entry is None or entry.state in registry.HOSTLESS:
+            return []
+        return [
+            Refusal(
+                f"{iid} is a line of the open pair ({found})",
+                f"give it up with the pair: make parallel-release ABANDON={iid}",
             )
         ]
 

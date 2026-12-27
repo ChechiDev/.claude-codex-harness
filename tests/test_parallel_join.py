@@ -166,7 +166,7 @@ def test_without_a_pair_there_is_nothing_to_join(start_world: World) -> None:
     assert not tree(start_world).exists()
 
 
-@pytest.mark.parametrize("args", [("ISS-14",), ("1.5", "--for", "bea"), ("x",)])
+@pytest.mark.parametrize("args", [("ISS-14.1",), ("ISS-",), ("1.5", "--for", "bea"), ("x",)])
 def test_bad_arguments(join_world: World, args: tuple[str, ...]) -> None:
     rc, _ = join(join_world, *args)
     assert rc == 2
@@ -340,7 +340,7 @@ def make(world: World, *args: str) -> subprocess.CompletedProcess[str]:
 
 @pytest.mark.parametrize(
     "args",
-    [(), ("T=",), ("T=1.5; touch hacked",), ("T=ISS-3",), ("T=1.5", "FOR=bea")],
+    [(), ("T=",), ("T=1.5; touch hacked",), ("T=ISS-3.1",), ("T=ISS-",), ("T=1.5", "FOR=bea")],
 )
 def test_make_refuses_bad_variables(join_world: World, args: tuple[str, ...]) -> None:
     res = make(join_world, *args)

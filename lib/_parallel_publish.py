@@ -441,6 +441,17 @@ def _require_unfinished(line: str) -> None:
         )
 
 
+def _require_all_done(iid: str) -> None:
+    """An issue has no close gate: its PR is due once every subtask is done in what is pushed.
+    Opened before, it would take the only PR of the pair and drop the claim."""
+    plan = json.loads(_git("show", f"HEAD:./{_issue.FEATURES}"))
+    leaves = [leaf for leaf in _harness.leaves(plan) if leaf["issue"] == iid]
+    open_ones = [f"{leaf['id']} {leaf['status']}" for leaf in leaves if leaf["status"] != "done"]
+    if open_ones or not leaves:
+        why = f"has open subtasks ({', '.join(open_ones)})" if leaves else "has no subtasks"
+        raise Refused(Refusal(f"{iid} {why} in HEAD", "close every subtask first"))
+
+
 def _require_main_inside(line: str) -> None:
     main = f"refs/remotes/{_issue.BASE}"
     if registry._git("merge-base", "--is-ancestor", main, "HEAD").returncode != 0:
@@ -482,6 +493,8 @@ def ready(line: str, found: Registry) -> str:
     _require_unfinished(line)
     if entry.kind == "task":
         _require_committed(line)
+    else:
+        _require_all_done(line)
     _require_main_inside(line)
     head = _git("rev-parse", "HEAD").strip()
     if found.pr is None or (found.pr.id, found.pr.state) != (line, "pending"):

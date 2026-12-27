@@ -171,8 +171,8 @@ routing").
 
 ### A pair of parallel lines
 
-Two tasks or issues may run at the same time as a **pair**, only when the human asks for
-it. Origin keeps the pair (`refs/harness/parallel`): its two lines, with their owner,
+Two tasks, or a task and an issue, may run at the same time as a **pair**, only when the
+human asks for it. Origin keeps the pair (`refs/harness/parallel`): its two lines, with their owner,
 branch and worktree. Every command below refuses with one line, `[FAIL] parallel: <reason>
 → <what to do>`; without a pair, or without an `origin` remote, it changes nothing.
 
@@ -238,6 +238,26 @@ stops because the project `Makefile` is in conflict, the human runs it as
 `make parallel-release` deletes the pair from origin once **both** lines are closed in
 `origin/main`; `make parallel-update` does it too when it finds them closed, from any
 clone. `make parallel-release ABANDON=<line>` gives a line up: only the human decides it.
+
+**An issue in a pair.** `T=ISS-<n>` starts or joins a queued issue in the same way; two
+issues never pair. Each worktree has at most one `in_progress` leaf of its own.
+
+- **Claim:** the command itself claims the issue in its new worktree, before it takes its
+  place, and makes its branch and header (never run `make issue-start` for it). If the step
+  fails, the claim is given back before the worktree is removed; if it cannot be, the
+  worktree stays and the same command goes on.
+- **Start:** no other task may be open besides the pair. A `now` issue of the pair
+  interrupts nothing. Beside a running issue only the next task of the phase starts: no
+  task is skipped. An issue that interrupted a task cannot open a pair.
+- **PR:** the pair has one open PR at a time. The issue has no closing order: its PR is
+  opened at its last close, once every subtask is `done`. If the task has the PR, the issue
+  waits for its merge, then `make parallel-update` and
+  `./harness/review_with_codex.sh pr ISS-<n>`; and the same the other way round.
+- **Give it up:** `make parallel-release ABANDON=ISS-<n>`, not `./harness/issue.sh release`,
+  once the human has deleted its worktree and branch and closed its PR, as for a task. It
+  deletes the claim and puts the issue back in the queue as `next`; an issue that is closed
+  or assigned to somebody else on GitHub is left as it is. If the pair never got to start
+  and the issue is still in its worktree, only the pair ends: the issue goes on alone.
 
 ### One green check for the same tree
 
@@ -362,7 +382,8 @@ gates. Design: the toolkit's `docs/design/issues-lane.md`.
   answered, `harness/issue.sh unblock <n> [PRIORITY]`. A parked issue never starts.
 - **Start** (claims it: assigned, `status:in-progress`): `make issue-start N=<n>`
   → branch `<type>/ISS-<n>-<slug>` from `origin/main` + header in
-  `docs/plan/issues/ISS-<n>-<slug>.md`.
+  `docs/plan/issues/ISS-<n>-<slug>.md`. At the same time as a task, only as a pair:
+  `make parallel-start T=ISS-<n>` (see "A pair of parallel lines").
 - **Plan**: agree it with the user (one question at a time); claude-planner writes the specs, ids `ISS-<n>.<k>`
   in `docs/plan/issues/ISS-<n>-<slug>/` (same format and rules as `N.M.K`; a
   sealed oracle it must rewrite goes in `migrates:`) → `make plan` →

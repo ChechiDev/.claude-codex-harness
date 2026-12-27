@@ -131,6 +131,7 @@ project-init:
 # A pair of parallel lines (docs: WORKFLOW.md "A pair of parallel lines"):
 #   make parallel-start T=1.5 [FOR=<login>] start the second line: worktree, pair, session
 #   make parallel-join T=1.5                take your line of a pair: worktree, session
+#     (T=ISS-14 in both: an issue, which they also claim)
 #   make parallel-update                    merge origin/main into the branch of this line
 #   make parallel-update SHOW=1             show the resolution of its conflicts, and its print
 #   make parallel-update APPROVED=<print>   commit exactly that, if make check is green
