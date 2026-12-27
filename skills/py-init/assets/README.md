@@ -31,6 +31,7 @@ make verify            # lint + type + test (coverage >= 80%) + deps (deptry)
 make fix               # safe autofixes + formatting
 make test              # every test except integration/e2e markers, with coverage
                        # (in parallel, pytest-xdist; TEST_JOBS=0 runs serially)
+make test TEST_FILES="tests/unit/test_x.py"  # only those files
 make test-integration  # tests marked integration (needs the services)
 make test-e2e          # tests marked e2e (by hand: real network)
 make audit             # known vulnerabilities (pip-audit; needs network)

@@ -19,6 +19,11 @@ not prove it, or work missing from the diff is a `gap`. **Any gap means
 `CHANGES_REQUESTED`**; the harness rejects an approval without a matrix or with
 a `gap` row.
 
+A red check → `CHANGES_REQUESTED`. Its log, in the prompt, is part of your input: one `gap`
+row per failure (the failing test and what broke), and under `## Gaps` the subtask that would
+repair it. In a tiered suite (the steps of a subtask run only the tests of its task) this is
+where a failure in another zone shows first.
+
 Verdict in `progress/task_close_<N.M>.md` (`progress/phase_close_<NN>.md`):
 
 ```markdown

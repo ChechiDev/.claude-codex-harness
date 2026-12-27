@@ -55,6 +55,7 @@ import _releases
 import _resume
 import _session_launch
 import _stack
+import _test_select
 from _status import Kind, colored, paint
 
 Item = dict[str, Any]
@@ -752,6 +753,22 @@ def _pending_close(leaves: list[Item], active: str) -> str | None:
     return None
 
 
+RED_SUITE = ("check red after the close commit", "no green check for this exact state")
+
+
+def _red_suite_next(tid: str, pid: str, reason: str) -> str | None:
+    """Tiered suite: the full suite runs first for the PR of a finished task. Red there,
+    a retry would only be red again: its task-close says what broke, and lets the subtask
+    that repairs it through. None in any other case (the PR is retried)."""
+    if reason not in RED_SUITE or tid.startswith("ISS-") or _harness.task_closed(tid, pid):
+        return None
+    if not _test_select.is_on(Path.cwd()):
+        return None
+    if not _test_select.last_close(Path.cwd(), tid):  # its verdict is older than the red PR
+        return _capped("task-close", tid) or f"task-close gate: {GATE} task-close {tid}"
+    return _close_gate_next("task-close", tid, _harness.task_close(tid), "TASK_CLOSE_APPROVED")
+
+
 def _pending_pr(leaves: list[Item], active: str) -> str | None:
     for tid in _resume.failed_prs():
         owned = [leaf for leaf in leaves if str(leaf["id"]).rsplit(".", 1)[0] == tid]
@@ -760,6 +777,8 @@ def _pending_pr(leaves: list[Item], active: str) -> str | None:
         reason = _resume.last_failure_reason("pr", tid) or "unreadable ledger"
         if active:
             return f"needs human: the PR of {tid} did not go through ({reason}){active}"
+        if step := _red_suite_next(tid, str(owned[0]["phase"]), reason):
+            return step
         return _budget("pr", tid) or (
             f"retry the PR of {tid} (last attempt: {reason}): {GATE} pr {tid}"
         )
@@ -789,6 +808,12 @@ def _close_gate_next(gate: str, fid: str, path: Path, approved: str) -> str:
     if verdict != approved and (capped := _capped(gate, fid)):
         return capped
     what = "task" if gate == "task-close" else "phase"
+    # Tiered suite: no subtask can repair it until a run of this task-close counts.
+    if what == "task" and _test_select.last_close(Path.cwd(), fid) == "void":
+        return (
+            f"commit or remove any loose change, then task-close gate again (its last run does "
+            f"not count: no verdict, or a red check of no commit): {GATE} task-close {fid}"
+        )
     if verdict == "CHANGES_REQUESTED":
         return (
             f"fix the gaps of {what} {fid} ({path}): new subtask(s) for them, "

@@ -90,9 +90,13 @@ Not in the base, documented as opt-in:
   deselection (`-k` typo, wrong `-m`) is red. The root `conftest.py` keeps both rules
   under xdist: the workers collect and deselect, and hand what they found to the
   controller, which judges the run.
+- **Tiered suite**: `make test TEST_FILES="<files>"` runs only those files. The harness passes
+  the tests of the task in the steps of a subtask; empty (the default, and the CI) runs them
+  all ([configuration](configuration.md#tiered-suite)).
 - `HARNESS_NO_COV_THRESHOLD=1` drops the threshold only (coverage is still measured and
-  printed). The harness sets it in one place: the issue gate's third run, which re-runs
-  `make check` without the expected-red tests (`lib/review_with_codex.sh`). Every other
+  printed). The harness sets it when it leaves tests out by design: a gate's third run, which
+  re-runs `make check` without the expected-red tests (`lib/review_with_codex.sh`), and a
+  partial check of the tiered suite (`lib/run_check.sh --subset`). Every other
   check drops it from the environment (`lib/_clean_env.sh`) and the Bash guard blocks
   commands that spell it.
 
@@ -131,7 +135,7 @@ Steps, on a branch, each verified with `make verify`:
    the project has async tests, keep `pytest-asyncio` and `asyncio_mode = "auto"`.
    `uv sync`, then `make fix` and fix the rest by hand or with reasoned exceptions.
 2. `Makefile`: copy the project targets of `templates/Makefile` (`STATUS` fallback,
-   `TEST_SELECT`, `test`, `test-integration`, `test-e2e`, `deps`, `verify`, `fix`,
+   `TEST_SELECT`, `TEST_FILES`, `test`, `test-integration`, `test-e2e`, `deps`, `verify`, `fix`,
    `audit`, `hooks`); keep the harness block at the end and the project's own targets.
 3. `conftest.py`: copy `skills/py-pytest/assets/root_conftest.py` to the project root
    (merge it if one exists). Mark every test in `tests/integration/` and `tests/e2e/`.

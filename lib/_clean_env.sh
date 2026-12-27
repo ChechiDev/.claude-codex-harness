@@ -5,7 +5,8 @@
 # the check-lock bypass HARNESS_CHECK_LOCK_HELD (#52), all MAKE*/GNUMAKE* variables (MAKEFLAGS, MAKEOVERRIDES, MAKEFILES,
 # GNUMAKEFLAGS…), MFLAGS, all PYTEST_* variables, TESTS, the Bash startup controls
 # (BASH_ENV, ENV, SHELLOPTS, BASHOPTS, GLOBIGNORE, CDPATH) and every exported Bash
-# function (BASH_FUNC_*). Only the issue gate's third run sets any of the first ones.
+# function (BASH_FUNC_*). Only the harness sets any of the first ones: the gates' extra runs
+# (review_with_codex.sh) and, for the threshold, a partial check (run_check.sh --subset).
 # The sourcing script dropped every inherited function at its start (and failed
 # closed if any was left). Run a known external env (none: fail closed).
 for _e in /usr/bin/env /bin/env; do [ -x "$_e" ] && break; _e=""; done
