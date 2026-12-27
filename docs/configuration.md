@@ -722,6 +722,57 @@ one call: a separate `git add` changes the fingerprint after the check.
 a green record: no record check, one line (UTC time, `HEAD`, fingerprint) appended to
 `.git/harness-commit-force.log`. Any other value keeps commits blocked.
 
+### Tiered suite
+
+Off unless the project's `Makefile` declares an empty `TEST_FILES` and passes it to pytest.
+Then the steps of a subtask run only the tests of its task, and the task-close, the PR and
+every other gate run them all, but the task gate that follows a red task-close ([which step runs what](architecture.md#partial-checks-tiered-suite)).
+New Python projects have it. To turn it off, delete the `TEST_FILES :=` line **and** the
+`$(TEST_FILES)` of the pytest command: with only the line gone the harness takes the name for
+one of the project's own, and an inherited variable would shorten a full run. C projects do
+not support it.
+
+`install.sh --migrate` does not touch the `Makefile` targets of an installed project: edit
+them by hand, between two tasks, in a commit of your own. In the template's `Makefile` it is
+one line and one word:
+
+```make
+TEST_FILES :=
+test:
+	… uv run pytest … -m "$(TEST_SELECT)" $(TEST_FILES) || rc=$$?; …
+```
+
+A `test` target with two passes (some files alone, in serial) has to split the list, and to
+skip a pass the list has nothing for, because pytest without files runs everything:
+
+```make
+TIMING_TESTS := tests/acceptance/test_1.3.1.py
+TEST_FILES :=
+POOL_TESTS := $(filter-out $(TIMING_TESTS),$(TEST_FILES))
+ALONE_TESTS := $(if $(TEST_FILES),$(filter $(TIMING_TESTS),$(TEST_FILES)),$(TIMING_TESTS))
+RUN_POOL := $(if $(TEST_FILES),$(POOL_TESTS),all)
+test:
+	@status=0; \
+	if [ -n "$(RUN_POOL)" ]; then \
+	  uv run pytest -n auto $(addprefix --ignore=,$(TIMING_TESTS)) $(POOL_TESTS) || status=$$?; \
+	fi; \
+	if [ -n "$(ALONE_TESTS)" ]; then uv run pytest -n 0 $(ALONE_TESTS) || status=$$?; fi; \
+	exit $$status
+```
+
+Declare it plainly: not under a condition, nor with a value of its own, and with `:=`, so that
+an inherited variable cannot shorten a run. Leave pytest its final summary (no `-qq`): it is how the harness knows that a task-close was red because of a test. If the `test` target
+has a coverage threshold, drop it when `HARNESS_NO_COV_THRESHOLD=1` (a partial check sets it).
+Then check it, with the id of a task of the plan:
+
+```bash
+python3 harness/_test_select.py on; echo $?       # 0: on; 1: off, or in doubt
+python3 harness/_test_select.py select <N.M>      # the files, or why the full suite runs
+```
+
+A file that git ignores under `tests/`, or a test it ignores in the sources, always means the
+full suite.
+
 ### Codex sandbox
 
 Under `workspace-write`, Codex can write the project (plus the uv cache) but
@@ -797,7 +848,9 @@ writes nothing). `review_with_codex.sh pr`, and the PR the last close of a task
 opens, push only a committed tree (no uncommitted or untracked changes) whose
 green record matches its exact state; without one, `pr` runs that clean check
 itself and blocks if it is red. The code, doc and close steps reuse that record, with the
-output of its run, when the tree and the environment are exactly the same.
+output of its run, when the tree and the environment are exactly the same. With the
+[tiered suite](#tiered-suite) the steps of a subtask run a partial check, which never writes
+that record.
 
 Allowed without a prompt: `make *`, `uv run *`, `./harness/review_with_codex.sh *`,
 `./harness/check.sh`.

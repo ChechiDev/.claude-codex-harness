@@ -287,6 +287,29 @@ planning gates always run it. So launch the code gate right after the implemente
 (`HARNESS_FRESH_CHECK=1` before the command): suggest it when a test depends on the hour,
 the network or a database, or fails now and then.
 
+### Tiered suite
+
+A project whose `Makefile` declares an empty `TEST_FILES` and passes it to pytest runs only
+part of its tests in the steps of a task's subtask (plan gate, the implementer's Stop hook,
+code gate, doc, close). Without that line every step runs the full suite, as always.
+
+- **`PARTIAL CHECK of <id>`** opens the log of such a run, with the list: the tests of the
+  whole task (those its criteria name and those its closed subtasks touched) and the ones
+  changed since HEAD. Lint, types, dependencies and `check.sh` are whole; the coverage
+  threshold is off. In any doubt (configuration, `conftest.py`, fixtures, a deleted test, no
+  test chosen yet…) the full suite runs, and the log says why. Never report a partial check as
+  the full suite.
+- **Always the full suite:** task-close, phase-close, every other gate, the issues lane, the PR
+  and a manual commit. A partial green never stands for a full one.
+- **A regression in another zone shows after the last close**, in the check of the PR or in the
+  task-close. The way out: run the **task-close gate** (its check is red, its verdict names
+  what broke) → claude-planner writes the subtask that repairs it → **task gate** → user OK →
+  its usual cycle, whose close opens the PR → task-close again. Only while the last task-close
+  of that task had a red check does its task gate run the tests of the task alone; before that
+  it needs the full suite, so never skip the red task-close. Commit or remove loose changes
+  first: a red check over uncommitted files (`progress/` apart), one with no failed test, or a
+  run with no verdict does not count, and `make status` asks for the task-close again.
+
 ### Task flow and phases broken down whole
 
 A phase sealed with its specs (broken down whole, before the task flow) keeps

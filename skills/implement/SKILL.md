@@ -44,10 +44,11 @@ C projects follow the C conventions (C11, warning-clean compile, explicit error/
 2. **Write the unit test** in `tests/unit/` and run it: it must **fail**. If it already
    passes, the behavior exists → stop, report `blocked`.
 3. **Implement** in the declared `files:` only.
-4. **Verify**: `make verify` (lint + type + tests: acceptance and unit). Fix until green;
-   refactor while green.
+4. **Verify**: `make verify` (lint + type + tests: acceptance and unit), or `bash
+   harness/run_check.sh --subset <N.M.K>` where the `Makefile` declares `TEST_FILES` (only
+   the tests of the task and the touched ones). Fix until green; refactor while green.
 5. **Report**: write `progress/impl_<N.M.K>.md` with the files touched, the decisions
-   taken (non-obvious choices, discarded alternatives) and the real `make verify` output.
+   taken (non-obvious choices, discarded alternatives) and the real output of step 4.
 6. **Reply** to the leader with the Output Format and return control.
 
 ## Output Format

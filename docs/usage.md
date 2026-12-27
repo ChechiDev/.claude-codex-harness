@@ -883,6 +883,20 @@ Do so when a test depends on the hour, the network or a database, or fails now a
 ([what is compared](architecture.md#reusing-a-green-check)). After each Edit/Write/MultiEdit/NotebookEdit, `post_write.sh` runs only `make lint` (feedback,
 never blocks).
 
+## Tiered suite: when the task-close is red
+
+With [the tiered suite](configuration.md#tiered-suite) on, a subtask closes with the tests of
+its task. If it broke something in another zone, the full suite finds it after the last close:
+the PR is not opened and `make status` points to the task-close. Then:
+
+1. `./harness/review_with_codex.sh task-close <N.M>`: red, `CHANGES_REQUESTED`, with each
+   failure in its verdict.
+2. claude-planner adds a subtask that repairs it, then
+   `./harness/review_with_codex.sh task <N.M>`. This gate runs only the tests of the task, and
+   only because step 1 was red.
+3. The usual cycle of that subtask. Its close opens the PR once the full suite is green.
+4. The task-close again, whole.
+
 ## Recovery when a hook blocks Claude
 
 The two guards (`guard_write.sh`, `guard_bash.sh`) fail closed: if they cannot

@@ -34,8 +34,8 @@
 #             give the output of that run and do not run the check again. In any doubt it
 #             runs. HARNESS_FRESH_CHECK=1 (the human's way) always runs it.
 # --subset T  a partial check (tiered suite): only the tests of task T (N.M, or a subtask
-#             N.M.K of it) and the touched ones, which _test_select.py lists, handed to
-#             `make check` as TEST_FILES and without the coverage threshold; the rest of the
+#             N.M.K of it; `current`: the subtask in progress) and the touched ones, which
+#             _test_select.py lists, handed to `make check` as TEST_FILES and without the coverage threshold; the rest of the
 #             check is whole. Only in a project whose Makefile declares TEST_FILES (without
 #             it the flag changes nothing), and in any doubt the full suite runs and it is a
 #             full check. A partial green never writes the green record: it has its own,
@@ -239,6 +239,10 @@ say_both() {  # on the terminal, and in the log the reviewer reads
 }
 select_tests() {
   local list rc
+  if [ "$SUBSET" = current ]; then
+    SUBSET="$("${ENVCMD[@]}" python3 -E -s "$HARNESS_DIR/_test_select.py" current 2>/dev/null)" ||
+      SUBSET="the subtask in progress"
+  fi
   list="$("${ENVCMD[@]}" python3 -E -s "$HARNESS_DIR/_test_select.py" select "$SUBSET" \
     2>/dev/null)"; rc=$?
   [ "$rc" -ne 4 ] || return 0  # the project does not declare TEST_FILES

@@ -34,13 +34,19 @@ CHECK_TEST_JOBS := $(if $(TEST_JOBS_N),:,$(STATUS) fail "TEST_JOBS must be auto,
 # except the integration and e2e markers, which run in their own jobs below. The
 # markers are the only criterion (conftest.py enforces them).
 TEST_SELECT := not integration and not e2e
+# Tiered suite: empty = every test above. The steps of a subtask pass the test files of its
+# task here (harness/run_check.sh --subset); the task-close, the PR and the CI run them all.
+# `:=`, so that only the command line can shorten a run, never an inherited variable. To turn
+# it off (every step runs the full suite) delete this line and the TEST_FILES of the
+# pytest command below, both: that variable would count again.
+TEST_FILES :=
 # Coverage of that selection (pytest-cov: it follows the xdist workers, which
 # `coverage run` would miss); the threshold is [tool.coverage.report] fail_under,
 # applied by `coverage report` below (pytest-cov's own copy of it is set to 0).
 # - exit 5 (nothing collected, or only integration/e2e tests) is green; conftest.py
 #   turns a run emptied by any other deselection red.
 # - HARNESS_NO_COV_THRESHOLD=1 keeps the measure and drops only the threshold: the
-#   harness issue gate sets it when it re-runs the check without some tests.
+#   harness sets it when it runs the check without some tests (TEST_FILES, a re-gate).
 # - COVERAGE_XML=<file> also writes the XML report (the CI's coverage comment).
 # - --rcfile/--cov-config: the configuration is pyproject.toml, never an inherited
 #   COVERAGE_RCFILE.
@@ -55,7 +61,7 @@ COVERAGE_ERASE := uv run python -c 'import coverage; c = coverage.Coverage(confi
 test:
 	@$(CHECK_TEST_JOBS)
 	@rc=0; erased=1; $(COVERAGE_ERASE) || erased=0; \
-	REQUIRE_SELECTED_TESTS=1 uv run pytest -n $(TEST_JOBS_N) --cov --cov-config=pyproject.toml --cov-report= --cov-fail-under=0 -m "$(TEST_SELECT)" || rc=$$?; \
+	REQUIRE_SELECTED_TESTS=1 uv run pytest -n $(TEST_JOBS_N) --cov --cov-config=pyproject.toml --cov-report= --cov-fail-under=0 -m "$(TEST_SELECT)" $(TEST_FILES) || rc=$$?; \
 	[ $$erased = 1 ] || { $(STATUS) fail "coverage erase failed: the report could show a previous run's data"; exit 1; }; \
 	if [ $$rc -eq 5 ]; then $(STATUS) ok "no tests selected (none yet, or only integration/e2e)"; exit 0; fi; \
 	[ $$rc -eq 0 ] || exit $$rc; \

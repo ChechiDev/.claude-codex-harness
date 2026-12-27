@@ -8,7 +8,7 @@ hooks:
   Stop:
     - hooks:
         - type: command
-          command: 'cd "${CLAUDE_PROJECT_DIR:-.}" && [ -f Makefile ] || exit 0; python3 -c "import json,sys; sys.exit(1 if json.load(sys.stdin).get(\"stop_hook_active\") else 0)" || exit 0; if bash harness/run_check.sh --covers-verify >/dev/null 2>&1; then what="make check"; n=150; out=$(bash harness/run_check.sh --record --reuse 2>&1); else what="make verify"; n=40; out=$(make verify 2>&1); fi && exit 0; printf "%s is red; fix it before stopping (one nudge only, the code gate still decides):\n%s\n" "$what" "$(printf "%s" "$out" | tail -n "$n")" >&2; exit 2'
+          command: 'cd "${CLAUDE_PROJECT_DIR:-.}" && [ -f Makefile ] || exit 0; python3 -c "import json,sys; sys.exit(1 if json.load(sys.stdin).get(\"stop_hook_active\") else 0)" || exit 0; if bash harness/run_check.sh --covers-verify >/dev/null 2>&1; then what="make check"; n=150; out=$(bash harness/run_check.sh --record --reuse --subset current 2>&1); else what="make verify"; n=40; out=$(make verify 2>&1); fi && exit 0; printf "%s is red; fix it before stopping (one nudge only, the code gate still decides):\n%s\n" "$what" "$(printf "%s" "$out" | tail -n "$n")" >&2; exit 2'
 ---
 
 # Implementer agent (Claude — code and unit tests)
@@ -55,15 +55,18 @@ unit tests), even when the project's `docs/conventions.md` does not list them:
 3. **Inner TDD**: red unit test → implement in `src/` → green → refactor. Stay
    within the subtask's scope; if it needs files outside scope, **stop** and report a blocker.
 4. Run `make verify` (lint + type + tests). Repeat step 3 until acceptance
-   + unit + lint + type are all green.
+   + unit + lint + type are all green. In a project whose `Makefile` declares `TEST_FILES`
+   (tiered suite) run `bash harness/run_check.sh --subset <N.M.K>` instead: lint, types and
+   the invariants whole, and only the tests of the task and the ones you touched.
 5. Write `progress/impl_<N.M.K>.md`: a `## Summary` of 3-5 bullets (what
    changed and why, any deviation from the spec), then files touched + the
-   real output of `make verify`. After a `CHANGES_REQUESTED`, add
+   real output of step 4. After a `CHANGES_REQUESTED`, add
    `## Finding → fix`: one line per finding of the verdict with the fix applied.
    The report is your last write. When you stop, a hook checks that exact tree again: in a
    project whose `check` is the harness's, the full `make check` (`make verify` + the
-   invariants), whose green run the code gate reuses instead of repeating it (any later
-   change, one byte, makes it run again); in any other, `make verify`.
+   invariants; the `--subset` run of step 4 in a tiered suite), whose green run the code gate
+   reuses instead of repeating it (any later change, one byte, makes it run again); in any
+   other, `make verify`.
 6. **Do NOT set `done`. Do NOT commit.** Return control to the leader for the Codex gate.
 
 ## Communication with the leader

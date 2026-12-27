@@ -1,4 +1,4 @@
-"""Partial checks with a real `make check` (tiered suite, delivery 1).
+"""Partial checks with a real `make check` (tiered suite).
 
 run_check.sh --subset runs the tests of a task and keeps the rest of the check whole; its
 green is its own record. Two shapes of `test` target: one pytest run, and the two passes
@@ -31,7 +31,7 @@ TIMING = "tests/acceptance/test_1.3.1.py"
 PASS = "def test_ac1() -> None:\n    assert True\n"
 FAIL = "def test_ac1() -> None:\n    assert 1 == 2\n"
 
-# What delivery 2 would ship: an empty TEST_FILES, passed on; empty means everything.
+# An empty TEST_FILES, passed on; empty means everything.
 ONE_PASS = "TEST_FILES ?=\ntest:\n\t@$(PYTEST) $(TEST_FILES)\n"
 # fly-in's `test`: a pass in parallel without the timing tests, then these in serial. Each
 # pass is skipped when the list has nothing for it (with no arguments pytest runs it all).
@@ -375,19 +375,73 @@ def test_the_third_run_with_nothing_else_to_run_runs_the_rest(
     assert tiered.ran() == sorted(["cov=1", "lint", *(set(ALL) - {OWN, UNIT})])
 
 
+# ── the steps of a subtask ───────────────────────────────────────────────────
+
+# The implementer's hook, the gates in manual mode: what each one asks of the check.
+SUBTASK_STEPS = ("stop", "plan", "code")
+
+
+def _stop_command() -> str:
+    for line in (TOOLKIT / "agents/implementer.md").read_text().splitlines():
+        if line.strip().startswith("command: '"):
+            return line.strip()[len("command: '") : -1].replace("''", "'")
+    raise AssertionError("no Stop hook command")
+
+
+def _step(tiered: Tiered, step: str) -> subprocess.CompletedProcess[str]:
+    tiered.log.unlink(missing_ok=True)
+    if step != "stop":
+        return tiered.project.run("review_with_codex.sh", None, step, "1.1.1")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("HARNESS_")}
+    return subprocess.run(
+        ["sh", "-c", _stop_command()], input='{"stop_hook_active": false}', text=True,
+        cwd=tiered.project.root, env={**env, "CLAUDE_PROJECT_DIR": str(tiered.project.root)},
+        capture_output=True, check=False,
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize("step", SUBTASK_STEPS)
+def test_a_step_of_a_subtask_runs_the_tests_of_its_task(tiered: Tiered, step: str) -> None:
+    res = _step(tiered, step)
+    assert res.returncode == 0, _text(res)
+    assert tiered.ran() == sorted(["cov=1", "lint", OWN, UNIT])
+    assert tiered.has(PARTIAL) and not tiered.has(FULL_RECORD)
+
+
+@pytest.mark.parametrize("step", SUBTASK_STEPS)
+def test_without_the_declaration_a_step_runs_everything(
+    project: Project, tmp_path: Path, step: str
+) -> None:
+    tiered = _tiered(project, tmp_path, "test:\n\t@$(PYTEST)\n")
+    res = _step(tiered, step)
+    assert res.returncode == 0, _text(res)
+    assert tiered.ran() == sorted(["cov=", "lint", *ALL])
+    assert tiered.has(FULL_RECORD) and not tiered.has(PARTIAL)
+    for word in ("PARTIAL CHECK", "TEST_FILES", "full suite"):
+        assert word not in _text(res)
+
+
+def test_the_code_gate_takes_the_partial_check_of_the_stop(tiered: Tiered) -> None:
+    assert _step(tiered, "stop").returncode == 0
+    res = _step(tiered, "code")
+    assert res.returncode == 0 and tiered.ran() == [], _text(res)
+    assert REUSED in res.stdout
+
+
+def test_the_prompt_says_what_a_partial_check_is(tiered: Tiered) -> None:
+    partial = _step(tiered, "code").stdout
+    assert "PARTIAL CHECK" in partial and "task-close" in partial
+    tiered.project.write("tests/conftest.py", "# a doubt: everything runs\n")
+    assert "PARTIAL CHECK" not in _step(tiered, "plan").stdout
+
+
 # ── a real installed project ─────────────────────────────────────────────────
 
 
 def test_an_installed_project_with_the_template_target(tmp_path: Path) -> None:
-    """The change delivery 2 would make to templates/Makefile, on the real toolchain: the
-    coverage threshold is off in the partial check and on in the full one."""
+    """templates/Makefile on the real toolchain: the coverage threshold is off in the
+    partial check and on in the full one."""
     project = install_project(tmp_path, "python")
-    makefile = project.root / "Makefile"
-    text = makefile.read_text()
-    old = '-m "$(TEST_SELECT)" ||'
-    assert text.count(old) == 1
-    text = text.replace(old, '-m "$(TEST_SELECT)" $(TEST_FILES) ||')
-    makefile.write_text(text.replace("TEST_SELECT :=", "TEST_FILES ?=\nTEST_SELECT :=", 1))
     pyproject = project.root / "pyproject.toml"
     pyproject.write_text(pyproject.read_text().replace("fail_under = 0", "fail_under = 80"))
     (project.root / "src/demo/greet.py").write_text(

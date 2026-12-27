@@ -349,6 +349,36 @@ no execution evidence, or anything that cannot be read: the check runs. A red ru
 direct `make check`, deletes both files. `HARNESS_FRESH_CHECK=1` forces
 the run.
 
+### Partial checks (tiered suite)
+
+`run_check.sh --subset <N.M | N.M.K | current>` runs the check with only some test files, in
+a project whose Makefile declares `TEST_FILES` ([how to turn it on](configuration.md#tiered-suite)).
+`_test_select.py` makes the list; any doubt means the full suite.
+
+| Step | Tests |
+|------|-------|
+| `plan`, implementer's Stop hook, `code`, `doc`, `close` of a task's subtask, with their counterfactual and third runs | those of the task and the touched ones |
+| `task`, only while the last `task-close` of that task had a red check | the same |
+| any other `task` gate, `task-close`, `phase-close`, the issues lane, the other gates, `pr`, `HARNESS_ALLOW_COMMIT=1` | all |
+
+A partial green is its own record, `.git/harness-check-partial.log`, bound to the list, the
+tree and the environment. Only a partial check of the same list takes it (or a full green);
+nothing that needs the full check reads it.
+
+`.git/harness-gate-runs/task-close-red_<N.M>` holds the commit on which the full check of the
+task-close was red. `review_with_codex.sh` writes it, never with a `HARNESS_CHECK_CMD`
+override; after a green one it says `green`, and a red PR of the task removes it. A red check
+says nothing of the commit, and the file only `no commit`, when its log shows no failed test
+nor coverage under the threshold (a lock timeout, a `test` target that refuses to start), when
+an invariant is red, or there were changes not committed, ignored or hidden (the notes of
+`progress/` apart), or when the reviewer gave no verdict (in manual mode, until the verdict
+file is a new one): the task gate stays whole and `make status` asks for the task-close again.
+The task gate also ignores a commit that is not in the branch. Claude's tools and Codex's
+sandbox cannot write there. Without it a red task-close would have no way out: the subtask that
+repairs the regression needs a task gate, and the full suite keeps that red.
+
+### The check of the implementer's hook
+
 The implementer's hook used to run `make verify`. It runs the recorded `make check` only
 when `run_check.sh --covers-verify` finds that `check` is the one of `harness.mk`, which
 runs the project's whole `verify`, whatever it holds, and then the invariants. In any other

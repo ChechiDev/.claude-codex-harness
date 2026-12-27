@@ -258,7 +258,8 @@ When a task becomes current (`make status` says `kickoff task N.M`):
   traceability matrix (each goal point and acceptance criterion → test → `met` /
   `gap`). Any gap is `CHANGES_REQUESTED`: call claude-planner with the verdict to
   plan new subtask(s) for it (task gate again), then repeat. The next task's
-  kickoff requires `TASK_CLOSE_APPROVED`.
+  kickoff requires `TASK_CLOSE_APPROVED`. In a tiered suite (WORKFLOW.md) run it also when
+  the PR of the last close stopped on a red check: a retry of the PR would be red again.
 - When the last task of a phase is closed, run the **phase-close gate**:
   `./harness/review_with_codex.sh phase-close <NN>` → `progress/phase_close_<NN>.md`,
   the same check against the phase goal in `PLAN.md`. The next phase's breakdown

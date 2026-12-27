@@ -8,7 +8,8 @@ hard rules). No other mode's file applies.
 Input: the files changed by the implementer (see `progress/impl_<N.M.K>.md`).
 
 1. Read the harness check (exit code and log in the prompt; `reused the green record` in the
-   log means the output below it is of the green run of this exact tree). If it is not 0 →
+   log means the output below it is of the green run of this exact tree; `PARTIAL CHECK`, that
+   only the tests it lists ran: the prompt says what to make of it). If it is not 0 →
    `CHANGES_REQUESTED` citing the failure, no further analysis.
 2. Review each file against the common criteria. Are the unit tests real or trivial?
    Check **DRY/SOLID** actively (duplicated or misplaced logic → `CHANGES_REQUESTED`

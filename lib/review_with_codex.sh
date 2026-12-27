@@ -127,9 +127,10 @@ index_flags_clear() {
 }
 # Tiered suite (off unless the project's Makefile declares TEST_FILES, see run_check.sh
 # --subset): the helpers below take an optional last argument, a subtask or its task, and
-# then run only its tests. No step passes it yet. The PR barrier, task-close, phase-close,
-# the issue gate and any other step that needs the full check never pass it: a partial
-# green is another record, which green_record_current does not read.
+# then run only its tests. The steps of a task's subtask pass it (plan, code, doc, close),
+# and the task gate only after a red task-close (see close_red_note). The PR barrier,
+# task-close, phase-close, the issues lane and every other gate never do: a partial green
+# is another record, which green_record_current does not read.
 # $1 = log file, $2 = task (optional). Returns the check's exit code.
 run_check_recorded() {
   bash "$RUN_CHECK" --decision --record ${2:+--subset "$2"} --log "$1"
@@ -148,6 +149,79 @@ green_record_current() {
   fp="$(fingerprint)" || return 1
   [ -n "$fp" ] && [ -n "$GREEN_RECORD" ] && [ -f "$GREEN_RECORD" ] &&
     [ "$(cat "$GREEN_RECORD")" = "$fp" ]
+}
+# $1 = subtask. What its steps hand to those helpers: nothing in the issues lane, which has
+# no close gate that runs the rest.
+subset_of() { case "$1" in ISS-*) ;; *) printf '%s' "$1" ;; esac; }
+test_select() { "${CLEAN_ENV[@]}" python3 -E -s "$HARNESS_DIR/_test_select.py" "$@" 2>/dev/null; }
+# The way out of a red task-close (tiered suite). A regression in another zone shows there,
+# once every subtask is done, and the subtask that repairs it needs the task gate, which a
+# full suite would keep red. So that gate runs only the tests of its task when, and only
+# when, the last task-close of that same task had a red check: its commit is kept in the
+# git dir, where neither Claude's tools nor Codex's sandbox can write. The file says "green"
+# after a green one, and "no commit" after a run that does not count: a red check that says
+# nothing of a commit, or a reviewer that gave no verdict (the one there is older). Then
+# `make status` asks for the task-close again (_test_select.py last_close).
+close_note_file() { git rev-parse --git-path "harness-gate-runs/task-close-red_$1" 2>/dev/null; }
+# $1 = log. Exit 0 when the check is red because of the tests: only those can hide until the
+# full suite (the subtasks' own checks run the rest whole), and a check red for anything else
+# (a lock timeout, a test target that refuses to start, an invariant) is no reason to leave
+# tests out. So the last section of check.sh, which `make check` reaches even with a red
+# verify, has to be green, and pytest's summary (not a FAILED line, which a test may print)
+# or coverage has to say it.
+tests_red() {
+  awk '/^── 9\. Summary /{last = 1; ok = 0} last && /Harness invariants OK\./{ok = 1}
+    END{exit !ok}' "$1" &&
+    grep -qE '[0-9]+ (failed|errors?)\b.* in [0-9.]+s|^Coverage failure: ' "$1"
+}
+# After the check of a task-close: $1 = task, $2 = exit code, $3 = log, $4 = the commit it ran
+# on (`_test_select.py commit` before it: empty when the tree is not exactly that commit,
+# progress/ apart). What it says is in CLOSE_NOTE until close_note_keep.
+CLOSE_NOTE=""
+close_red_note() {
+  local file why=""
+  [ -z "${HARNESS_CHECK_CMD+set}" ] && file="$(close_note_file "$1")" || return 0
+  if ! test_select on; then rm -f -- "$file"; return 0; fi
+  CLOSE_NOTE="$4"
+  if [ "$2" -eq 0 ]; then
+    CLOSE_NOTE="green"
+  elif ! tests_red "$3"; then
+    why="its log shows no failed test, or an invariant is red too"
+  elif [ -z "$4" ] || [ "$(test_select commit)" != "$4" ]; then
+    why="there are changes that are not committed, or that git ignores or hides"
+  fi
+  if [ -n "$why" ]; then
+    warn "the red check of the task-close of $1 does not count for a repair: $why. Solve that" \
+      "and run the task-close again before planning a new subtask, whose task gate would" \
+      "need the full suite green" >&2
+    CLOSE_NOTE="no commit"
+  fi
+  # A file that cannot be written must not keep an older red: the gate would be partial.
+  echo "no commit" >"$file" || rm -f -- "$file"
+}
+# $1 = task, once its reviewer gave a verdict. In manual mode the human runs the reviewer
+# later: $2 = the verdict file, and the note counts when that file is no longer this one.
+close_note_keep() {
+  local file after=""
+  [ -n "$CLOSE_NOTE" ] && file="$(close_note_file "$1")" || return 0
+  if [ -n "${2:-}" ]; then
+    after="after none"
+    [ ! -f "$2" ] || after="after $(sha256sum <"$2" | cut -d' ' -f1)"
+  fi
+  printf '%s\n' "$CLOSE_NOTE" ${after:+"$after"} >"$file" ||
+    warn "could not write $file: the task gate of $1 will need the full suite green" >&2
+}
+# $1 = task or issue whose PR found the full suite red. How to go on in a tiered suite, where
+# only a subtask can repair it; exit 1 in any other case. An older task-close says nothing of
+# this red one: its note goes, and the next step is a new task-close.
+red_pr_next() {
+  local file
+  case "$1" in ISS-*) return 1 ;; esac
+  test_select on || return 1
+  file="$(close_note_file "$1")" && rm -f -- "$file"
+  printf '%s' "The steps of its subtasks ran only the tests of the task. Run" \
+    " ./harness/review_with_codex.sh task-close $1: it says what broke, and lets a new subtask" \
+    " repair it, whose close opens the PR"
 }
 # $1 = log file, $2 = target (roadmap | phase:NN | issue:ISS-n), $3 = task (optional).
 run_check_assuming() { bash "$RUN_CHECK" --assume "$2" ${3:+--subset "$3"} --log "$1"; }
@@ -623,7 +697,7 @@ close_commit() {
   # With what the documenter wrote, before the long check.
   close_reserve "$id" || return 1
   log="$(new_log close)"
-  if ! run_check_reusing "$log"; then
+  if ! run_check_reusing "$log" "$(subset_of "$id")"; then
     CLOSE_WHY="check red after the close"
     fail "$CHECK_CMD is red after the close of $id: nothing committed (log: $log)" >&2
     tail -n 30 "$log" >&2
@@ -804,8 +878,10 @@ open_pr() {
     log="$(new_log pr)"
     if ! run_check_recorded "$log" || ! green_record_current; then
       PR_WHY="no green check for this exact state"
+      local hint
+      hint="$(red_pr_next "$tid")" || hint="Fix the tree until \`make check\` is green; $retry"
       fail "no green make check for this exact state (log: $log): the PR for task $tid" \
-        "was not pushed or opened. Fix the tree until \`make check\` is green; $retry" >&2
+        "was not pushed or opened. $hint" >&2
       tail -n 30 "$log" >&2
       return 1
     fi
@@ -939,9 +1015,11 @@ open_pr_if_due() {
   log="$(new_log pr)"
   if ! run_check_recorded "$log"; then
     attempt_end pr "$tid" fail "check red after the close commit"
+    local hint
+    hint="$(red_pr_next "$tid")" || hint="Fix it until \`make check\` is green, then:\
+ ./harness/review_with_codex.sh pr $tid"
     warn "$CHECK_CMD is red after the close commit: the PR for task $tid was not opened" \
-      "(log: $log). Fix it until \`make check\` is green, then:" \
-      "./harness/review_with_codex.sh pr $tid" >&2
+      "(log: $log). $hint" >&2
     return 0
   fi
   open_pr_attempt "$tid" || true
@@ -1219,16 +1297,25 @@ if [ "$MODE_EXEC" = "auto" ]; then
   attempt_begin "$STEP" "$ID" || exit 1
 fi
 CHECK_LOG="$(new_log "$PHASE")"
+# Tiered suite: the task whose tests this gate runs, empty = the full suite.
+SUBSET=""
+case "$PHASE" in
+  plan|code|doc) SUBSET="$(subset_of "$ID")" ;;
+  task) ! test_select red-close "$ID" || SUBSET="$ID" ;;
+esac
 if [ -n "$REPAIR" ]; then
   # A repair reads what failed; the full check runs again at the close.
   repair_fails >"$CHECK_LOG"
   CHECK_RC=1
 else
+  CLOSE_HEAD=""
+  [ "$PHASE" != "task-close" ] || CLOSE_HEAD="$(test_select commit)"
   case "$PHASE" in
-    code|doc|task-close|phase-close) run_check_reusing "$CHECK_LOG" ;;
-    *) run_check_recorded "$CHECK_LOG" ;;
+    code|doc|task-close|phase-close) run_check_reusing "$CHECK_LOG" "$SUBSET" ;;
+    *) run_check_recorded "$CHECK_LOG" "$SUBSET" ;;
   esac
   CHECK_RC=$?
+  [ "$PHASE" != "task-close" ] || close_red_note "$ID" "$CHECK_RC" "$CHECK_LOG" "$CLOSE_HEAD"
 fi
 [ "$PHASE" != "code" ] || code_gate_record "$ID" "$CHECK_RC" "$CHECK_LOG"
 # Red evidence (issue #65, I4b, WARN): the code gate needs the plan gate's record of the
@@ -1274,7 +1361,7 @@ rewrites it)"
   fi
   [ "$rc" -eq 0 ] && [ -n "$files" ] || return 0
   log="$(new_log "$PHASE-expect-red")"
-  run_check_tolerating "$log" "$target" "$files"; rc=$?
+  run_check_tolerating "$log" "$target" "$files" "$SUBSET"; rc=$?
   if [ "$rc" -eq 99 ]; then
     rm -f "$log"
     printf '\n%s' "No third run: this project's tests cannot be filtered by file."
@@ -1299,6 +1386,22 @@ rewrites it)"
     "list T, the first run's FAIL lines and that per-file accounting." \
     "Each test of T may fail only as $why; anything else blocks."
 }
+# What a partial check is, for the reader of its log (tiered suite).
+PARTIAL_STEP=""
+if [ -n "$SUBSET" ] && grep -q '^PARTIAL CHECK of ' "$CHECK_LOG"; then
+  PARTIAL_STEP="
+
+This check is partial by design (tiered suite; the log starts with PARTIAL CHECK and the list):
+of the tests, only those of the task and the ones changed since HEAD ran, without the coverage
+threshold; lint, types, dependencies and check.sh are whole. Its exit code is this gate's check
+result, and the tests it leaves out are not a finding: the task-close and the PR run the full
+suite. Never write that the full suite passed. If you see that the change breaks something
+outside the list, that is a finding like any other."
+  [ "$PHASE" != "task" ] || PARTIAL_STEP="$PARTIAL_STEP
+This gate has it only because the task-close of $ID was red on the full suite and a new subtask
+has to repair that: check that the new specs cover every failure in progress/task_close_$ID.md
+(a gap there with no subtask is CHANGES_REQUESTED)."
+fi
 ASSUME_STEP=""
 if [ "$CHECK_RC" -ne 0 ] && [ -z "${HARNESS_CHECK_CMD+set}" ]; then
   ASSUME=""
@@ -1328,7 +1431,7 @@ Those stay pending: each one still needs its own gate and approval)"
       ASSUME="$ASSUME,$CASCADE"
     fi
     ASSUME_LOG="$(new_log "$PHASE-assumed")"
-    run_check_assuming "$ASSUME_LOG" "$ASSUME"
+    run_check_assuming "$ASSUME_LOG" "$ASSUME" "$SUBSET"
     ASSUME_RC=$?
     ASSUME_STEP="
 Counterfactual run (re-gate): \`$CHECK_CMD\` again with HARNESS_ASSUME_APPROVED=$ASSUME
@@ -1375,7 +1478,7 @@ No third run: the oracle files of $ID cannot be excluded exactly."
     return 0
   fi
   log="$(new_log "$PHASE-expect-red")"
-  run_check_tolerating "$log" "$REPLAN_TARGET" "$files"; rc=$?
+  run_check_tolerating "$log" "$REPLAN_TARGET" "$files" "$SUBSET"; rc=$?
   if [ "$rc" -eq 99 ]; then
     rm -f "$log"
     ASSUME_STEP="$ASSUME_STEP
@@ -1423,7 +1526,7 @@ if [ -n "$REPLAN_TARGET" ]; then
   REPLAN_FP="$(oracles_digest)" || REPLAN_FP=""
   if [ "$CHECK_RC" -ne 0 ] && [ -z "${HARNESS_CHECK_CMD+set}" ] && [ -n "$REPLAN_FP" ]; then
     REPLAN_LOG="$(new_log "$PHASE-assumed")"
-    run_check_assuming "$REPLAN_LOG" "$REPLAN_TARGET"
+    run_check_assuming "$REPLAN_LOG" "$REPLAN_TARGET" "$SUBSET"
     REPLAN_RC=$?
     [ "$REPLAN_RC" -ne 0 ] || REPLAN_GREEN=1
     ASSUME_STEP="
@@ -1566,7 +1669,7 @@ Test suite: this sandbox cannot run it (local sockets are blocked).
 Do NOT run \`make check\`, \`make verify\`, the tests or anything that runs them.
 The harness ran \`$CHECK_CMD\` outside the sandbox just before this session:
 exit code $CHECK_RC, full output in $CHECK_LOG.
-That result is the one AGENTS.md step 1 asks for.$ASSUME_STEP$CLOSE_STEP$POLICY_STEP$REPLAN_STEP$SKIPPED_STEP
+That result is the one AGENTS.md step 1 asks for.$PARTIAL_STEP$ASSUME_STEP$CLOSE_STEP$POLICY_STEP$REPLAN_STEP$SKIPPED_STEP
 
 Respect your role's output contract (write the verdict/result to the indicated
 progress/ file and return a single reference line).
@@ -1595,6 +1698,7 @@ if [ "$SANDBOX" = "workspace-write" ]; then
 fi
 
 if [ "$MODE_EXEC" = "manual" ]; then
+  [ "$PHASE" != "task-close" ] || close_note_keep "$ID" "$VERDICT_FILE"
   echo "── MANUAL MODE: launch it yourself with Codex ──────────"
   printf 'codex exec'; printf ' %q' "${CODEX_ARGS[@]}"; echo
   echo "--- prompt ---"
@@ -1735,6 +1839,7 @@ if ! TOKEN="$(python3 "$VERDICT_PY" commit --owner $$ "$PHASE" "$VERDICT_FILE")"
 fi
 trap - EXIT TERM INT
 [ "$PHASE" != "code" ] || code_gate_bind "$ID" "$TOKEN"
+[ "$PHASE" != "task-close" ] || close_note_keep "$ID"
 
 # From here the verdict is final and never undone; re-running the gate repairs a
 # failed record or seal.
