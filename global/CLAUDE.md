@@ -6,7 +6,7 @@ Respóndeme en **español**. Código, nombres y comentarios en inglés.
 
 ## Perfil
 
-Dev **backend**: Python (FastAPI / Django), **arquitectura hexagonal**, PostgreSQL,
+Dev **backend**: Python (FastAPI / Django), **arquitectura hexagonal** (por defecto), PostgreSQL,
 Docker, web scraping. Me importa la seguridad con enfoque **defensivo** por defecto.
 
 ## Reglas innegociables
@@ -32,7 +32,9 @@ Aplican SIEMPRE. Si una tarea impide cumplir alguna, avísame antes de continuar
 2. Un solo `try` por función o método: sin `try` anidados; el interior se extrae a su
    propia función o método.
 
-## Arquitectura hexagonal
+## Arquitectura hexagonal (por defecto)
+
+Aplica salvo que el `docs/stack.md` del proyecto decida otra arquitectura o ninguna.
 
 Dependencias apuntando **hacia el dominio**:
 
