@@ -19,7 +19,7 @@
 
 ## Architecture overview
 
-‹hexagonal layers, stack (FastAPI | Django), persistence, integrations, key risks›
+‹architecture (docs/stack.md), stack (FastAPI | Django), persistence, integrations, key risks›
 
 ## How this folder works
 
@@ -95,7 +95,7 @@ Immutable value object that validates and normalizes an email address…
 ```
 
 - `status` ∈ `pending | in_progress | done | blocked | baseline` (`baseline`: already built before the harness; only the phase gate reviews it).
-- `layer` ∈ `domain | application | infrastructure | interfaces`.
+- `layer`: for a hexagonal project (or no stack decision) `domain | application | infrastructure | interfaces`; otherwise the layer names of `docs/architecture.md`, or `none`.
 - `depends`: `none` or subtask ids (`1.1.1, 1.2.3`) that must be `done` first.
 - `files:` the **1-3 production files under `src/`** it creates/modifies (the
   harness blocks writes outside them), or an empty `files:` only for a spec declaring

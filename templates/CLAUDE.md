@@ -10,7 +10,7 @@
 
 ## Inheritance of global preferences
 
-My preferences from `~/.claude/CLAUDE.md` apply (backend: Python, hexagonal, uv,
+My preferences from `~/.claude/CLAUDE.md` apply (backend: Python, uv,
 TDD, types+lint, structured logging, boundary validation, defensive security, no
 agent attribution). Claude Code already loads them automatically; this file only
 **extends** them, it does not rewrite them.

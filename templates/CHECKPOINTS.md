@@ -19,7 +19,10 @@
 - [ ] Every `done` leaf has `review_<N.M.K>.md` = `APPROVED`.
 - [ ] `progress/current.md` describes the active session (no leftover junk).
 
-## C3 — The hexagonal architecture is respected
+## C3 — The chosen architecture is respected
+> Read `docs/stack.md` `## Architecture`. `hexagonal` or no answer: the four boxes
+> apply. Another architecture: check the rules of `docs/architecture.md` instead.
+> `none`: nothing to check here; mark all four `[x]` as not applicable.
 - [ ] `src/.../domain/` does not import FastAPI/Django/SQLAlchemy/infra-Pydantic/external clients.
 - [ ] Ports in `application/` (`Protocol`/ABC); adapters in `infrastructure/`.
 - [ ] DI through the constructor; no global singletons.

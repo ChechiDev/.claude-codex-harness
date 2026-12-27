@@ -44,7 +44,7 @@ every subtask, documents, and closes (single commit). The unit of work is the
 | `progress/roadmap_review.md`, `progress/phase_review_<NN>.md` | Codex plan verdicts | Gate status |
 | `progress/current.md`        | Current session + gate status                      | Always, at start |
 | `progress/history.md`        | Append-only log                                    | Historical context |
-| `docs/architecture.md`       | What "good work" means: hexagonal layers           | Before planning/implementing |
+| `docs/architecture.md`       | What "good work" means: the chosen architecture    | Before planning/implementing |
 | `docs/conventions.md`        | Style, naming, errors, DI                          | Before writing code |
 | `docs/verification.md`       | How to prove it works                              | Before declaring `done` |
 | `docs/reference/<id>-<name>.md` | Per-subtask output docs (Codex authors)         | Reference |
@@ -53,7 +53,7 @@ every subtask, documents, and closes (single commit). The unit of work is the
 | `.claude/codex/`             | Codex roles (reviewer, documenter & close)         | If you review/close |
 | `harness/`                   | Harness scripts (check, gate, sync_plan, review_with_codex) | Operation |
 | `include/<name>/`            | Public headers (the API surface)                   | To implement |
-| `src/`                       | Code (core / adapters / interfaces)                | To implement |
+| `src/`                       | Code (layout per docs/architecture.md)            | To implement |
 | `tests/unit/`                | Unit tests (Claude, inner TDD, `test_*.c`)         | To implement |
 | `tests/acceptance/`          | Acceptance tests (Codex, `test_<id>.c`, **read-only for Claude**) | Target to satisfy |
 

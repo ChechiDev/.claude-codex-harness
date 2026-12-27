@@ -1,6 +1,19 @@
 # Architecture — what "good work" means
 
-**Hexagonal** architecture. Dependencies point **toward the domain**.
+> The architecture is the project's choice, recorded in `docs/stack.md`
+> `## Architecture` (`decision:` starts with `hexagonal`, `layered`, `none` or
+> another name). Read that decision first:
+>
+> - **hexagonal**, or **no answer** (no `docs/stack.md`, or a project started
+>   before the stack step): everything below applies as written.
+> - **layered / another**: the hexagonal sections below do **not** apply. Replace
+>   them with the project's own layers and dependency rules (write them under
+>   *Project-specific decisions*); the review checks those.
+> - **none**: no layering or dependency rules are enforced. Delete the hexagonal
+>   sections; the other criteria (`docs/conventions.md`, security, tests) stay.
+
+**Hexagonal** architecture (when the stack decision is hexagonal, or there is no
+answer). Dependencies point **toward the domain**.
 
 ## Layers
 

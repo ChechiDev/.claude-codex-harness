@@ -124,7 +124,10 @@ database or an ORM.
    **project type** (API, CLI, library, scraper, firmware, front end…) and the
    **language**: that answer decides which categories follow and how you phrase
    them: architecture (hexagonal, layered, none…), persistence, framework,
-   toolchain (tests, lint, types, build), deploy and key dependencies. A category
+   toolchain (tests, lint, types, build), deploy and key dependencies. Architecture is asked as its own
+   question and recorded with its value (`hexagonal`, `layered`, `none` or another
+   name) as the first word of the decision: `docs/architecture.md` and CHECKPOINTS C3
+   follow it, and `none` means no layering rules. A category
    that does not apply is recorded as `not applicable` with its reason, never
    invented or filled with a default.
 3. Delegate the writing of `docs/stack.md` to claude-planner with the answers
