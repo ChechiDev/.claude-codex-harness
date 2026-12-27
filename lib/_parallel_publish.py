@@ -61,7 +61,7 @@ import _parallel_task
 import _pr
 import _verdict
 from _parallel import Refusal, Refused
-from _parallel_lock import close_lock_problems
+from _parallel_lock import close_lock_problems, leaving_problems, paused_problems
 from _parallel_registry import Line, PullRequest, Registry, RegistryError
 from _status import say
 
@@ -106,7 +106,12 @@ def _registry_now() -> Registry | None:
 
 
 def _require_mine(found: Registry, line: str) -> Line:
-    entry = pair._entry(found, line)
+    entry = pair._member(found, line)
+    if registry.is_mine(entry) and entry.interrupt:
+        raise Refused(*paused_problems(entry))
+    leaving = leaving_problems(found, line)
+    if leaving:
+        raise Refused(*leaving)
     if not registry.is_mine(entry) or entry.state != "active":
         raise Refused(
             Refusal(
@@ -391,26 +396,37 @@ def _is_over(pr: PullRequest) -> bool:
     return pr.state == "open" or _parallel.closed_in_main(pr.id)
 
 
-def _other_open(found: Registry, line: str) -> int:
-    """The number of the open PR of the other line, 0 when none is seen."""
-    other = pair._other(found, line)
-    pr = found.pr if found.pr and found.pr.id == other.id else None
-    return _open_number(pr.branch if pr else other.branch, pr)
+def _others(found: Registry, line: str) -> list[tuple[Line, PullRequest | None]]:
+    """Whoever else may have the PR of the pair, with the one that the registry says."""
+    return [
+        (other, found.pr if found.pr and found.pr.id == other.id else None)
+        for other in found.members
+        if other.id != line
+    ]
 
 
-def _other_pr(found: Registry, line: str, number: int) -> list[Refusal]:
-    """Why the only PR of the pair is not free for <line>. <number> is _other_open, asked
+def _other_open(found: Registry, line: str) -> Line | None:
+    """Which of the others has an open PR, None when none is seen."""
+    return next(
+        (
+            other
+            for other, pr in _others(found, line)
+            if _open_number(pr.branch if pr else other.branch, pr)
+        ),
+        None,
+    )
+
+
+def _other_pr(found: Registry, line: str, has_it: Line | None) -> list[Refusal]:
+    """Why the only PR of the pair is not free for <line>. <has_it> is _other_open, asked
     before origin/main was refreshed."""
-    other = pair._other(found, line)
-    pr = found.pr if found.pr and found.pr.id == other.id else None
-    if number:
+    if has_it:
         return [
             Refusal(
-                f"{other.id} ({other.owner}) has the open PR of the pair", "merge or close it first"
+                f"{has_it.id} ({has_it.owner}) has the open PR of the pair",
+                "merge or close it first",
             )
         ]
-    if pr is None or _is_over(pr):
-        return []
     return [
         Refusal(
             f"{other.id} ({other.owner}) is publishing the PR of the pair, and GitHub does "
@@ -418,17 +434,19 @@ def _other_pr(found: Registry, line: str, number: int) -> list[Refusal]:
             f"{other.owner} runs {GATES} pr {other.id} again, or gives it up: "
             f"_parallel_publish.py drop {other.id}",
         )
+        for other, pr in _others(found, line)
+        if pr and not _is_over(pr)
     ]
 
 
-def _mark_open(line: str, seen: PullRequest, number: int) -> None:
+def _mark_open(found: Registry, line: str, seen: PullRequest, number: int) -> None:
     """The PR of the reservation of <line> that was <seen> is open."""
 
-    def change(found: Registry) -> Registry:
+    def change(current: Registry) -> Registry:
         now = replace(seen, state="open", number=number)
-        return replace(found, pr=now) if found.pr == seen else found
+        return replace(current, pr=now) if current.pr == seen else current
 
-    registry.update(line, "opened", change)
+    registry.update(found.place_of(line), "opened", change)
 
 
 # ── ready ────────────────────────────────────────────────────────────────────
@@ -499,7 +517,7 @@ def ready(line: str, found: Registry) -> str:
     head = _git("rev-parse", "HEAD").strip()
     if found.pr is None or (found.pr.id, found.pr.state) != (line, "pending"):
         _note(line).unlink(missing_ok=True)  # of a reservation that ended
-    made = registry.update(line, "publish", _reservation(line, head))
+    made = registry.update(found.place_of(line), "publish", _reservation(line, head))
     if made is None or made.registry.pr is None:
         raise RegistryError("the reservation is not in origin", "run it again")
     say("OK", f"parallel: the PR of the pair is for {line} ({head[:10]})")
@@ -532,7 +550,7 @@ def opened(line: str, found: Registry) -> str:
         raise Refused(
             Refusal(f"GitHub shows no open PR of {line} yet", f"run {GATES} pr {line} again")
         )
-    _mark_open(line, pr, number)
+    _mark_open(found, line, pr, number)
     return ""
 
 
@@ -544,7 +562,7 @@ def seen(line: str, found: Registry, number: int) -> str:
         raise Refused(
             Refusal(f"#{number} is not an open PR of {pr.branch}", "look at it in GitHub")
         )
-    _mark_open(line, pr, number)
+    _mark_open(found, line, pr, number)
     return ""
 
 
@@ -556,7 +574,7 @@ def drop(line: str, found: Registry, none: bool = False) -> str:
     pr = _own_pr(found, line)
     number = _own_open(line, pr)
     if number:
-        _mark_open(line, pr, number)
+        _mark_open(found, line, pr, number)
         raise Refused(Refusal(f"the PR of {line} is open", "merge or close it"))
     if pr.state == "pending" and _note(line).exists() and not none:
         raise Refused(
@@ -574,7 +592,7 @@ def drop(line: str, found: Registry, none: bool = False) -> str:
             raise RegistryError("the PR of the pair changed meanwhile", "run it again")
         return replace(current, pr=None)
 
-    registry.update(line, "drop", change)
+    registry.update(found.place_of(line), "drop", change)
     say("OK", f"parallel: the PR of the pair is free ({line} made none)")
     return ""
 
@@ -594,7 +612,7 @@ COMMANDS: dict[str, Callable[[str, Registry], str]] = {
 def _require_not_theirs(found: Registry, line: str) -> None:
     """A line outside the pair does not take the branch of one of its lines with it."""
     branch = _git("branch", "--show-current").strip()
-    for entry in found.lines:
+    for entry in found.members:
         if entry.branch == branch:
             raise Refused(
                 Refusal(f"{branch} is the branch of {entry.id}, not of {line}", "name that line")
@@ -613,8 +631,9 @@ def _answer(name: str, line: str, more: str) -> str:
             return ""
         if name == "ready":
             _require_on(more)
-        if found.line(line) is None:
+        if found.member(line) is None:
             _require_not_theirs(found, line)
+            pair.require_not_given_up(found, line)
             return ""
         if name == "seen":
             return seen(line, found, int(more))

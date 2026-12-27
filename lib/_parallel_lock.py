@@ -15,6 +15,9 @@ Usage: python3 _parallel_lock.py gate <gate>
   start_problems(...)              C8 and D5: an issue out of the pair starts only if it is
   issue_problems(...)              `now`, from a task of the pair, and shares no file. One of
                                    the pair is started only by whoever has its place
+  task_here()                      the task of the pair that is in this worktree
+  start_place(iid, branch)         the one that a `now` issue started here pauses
+  pause_problems(...)              what does not let that issue take the place of the task
   pair_branches(iid)               the branches an issue of the pair goes beside
   release_problems(iid)            an issue of the pair is given up by the pair
   pr_waits(tid)                    D2: the PR of a task of the pair is due at its close
@@ -37,6 +40,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from pathlib import Path
 
 import _parallel_registry as registry
 from _parallel_registry import Line, Registry, RegistryError
@@ -46,6 +50,9 @@ MAIN = "refs/remotes/origin/main"
 RE_FIRST_VERDICT = re.compile(rb"^\*\*Verdict:\*\*[ \t]*([A-Z_]+)[ \t]*$", re.MULTILINE)
 PAIR = "python3 harness/_parallel_pair.py"
 RELEASE = f"{PAIR} release"
+# Any close may edit these: a real conflict is solved in `parallel-update`, not refused.
+SHARED_DOCS = frozenset({"docs/architecture.md", "docs/conventions.md"})
+CLAIMS = "refs/tags/claim/"
 
 
 @dataclass(frozen=True)
@@ -140,10 +147,14 @@ def receipt_of(tid: str) -> str:
     return f"progress/verdict_task_close_{tid}.md.sha256"
 
 
+def _says_closed(verdict: bytes) -> bool:
+    found = RE_FIRST_VERDICT.search(verdict)
+    return found is not None and found.group(1) == b"TASK_CLOSE_APPROVED"
+
+
 def approved_close(tid: str, verdict: bytes, receipt: bytes) -> bool:
     """TASK_CLOSE_APPROVED, and the receipt the gate wrote for exactly these bytes."""
-    found = RE_FIRST_VERDICT.search(verdict)
-    if found is None or found.group(1) != b"TASK_CLOSE_APPROVED":
+    if not _says_closed(verdict):
         return False
     line = f"{hashlib.sha256(verdict).hexdigest()}  {_close_of(tid)}  task-close\n"
     return receipt == line.encode()
@@ -235,6 +246,21 @@ def _current_branch() -> str:
     return res.stdout.strip()
 
 
+def paused_problems(entry: Line) -> list[Refusal]:
+    """A task goes through no gate while a `now` issue works in its place."""
+    if entry.interrupt is None:
+        return []
+    iid = entry.interrupt.id
+    return [
+        Refusal(
+            f"{entry.id} is paused by {iid} ({entry.owner})",
+            f"merge {iid}, then ./harness/issue.sh resume; or give it back "
+            f"(./harness/issue.sh release {iid.removeprefix('ISS-')}, or with work done "
+            f"make parallel-release ABANDON={iid})",
+        )
+    ]
+
+
 def member_problems(entry: Line) -> list[Refusal]:
     """Why this worktree is not the one that works on <entry> of the live pair."""
     tid, owner = entry.id, entry.owner
@@ -255,14 +281,14 @@ def member_problems(entry: Line) -> list[Refusal]:
         action = f"run the same register again, or {join}"
         return [Refusal(f"{tid} has not finished taking its place ({entry.state})", action)]
     current = _current_branch()
-    if current != entry.branch:
+    if current != entry.branch and not entry.interrupt:
         return [
             Refusal(
                 f"{tid} is registered on branch {entry.branch}, not {current or 'a detached HEAD'}",
                 f"git switch {entry.branch}",
             )
         ]
-    return []
+    return paused_problems(entry)
 
 
 def kickoff(tid: str) -> Kickoff:
@@ -301,15 +327,127 @@ def gate_problems(gate: str) -> list[str]:
 # ── C8 and D5: issues ────────────────────────────────────────────────────────
 
 
-def _pauses_a_task(found: Registry, branch: str) -> bool:
-    """This worktree has a task of the pair (its token), and it is on its branch."""
-    return any(
-        entry.kind == "task"
-        and entry.state == "active"
-        and entry.branch == branch
-        and registry.is_mine(entry)
-        for entry in found.lines
-    )
+def _task_of_worktree(found: Registry) -> Line | None:
+    """The active task of the pair whose token this worktree has."""
+    mine = (e for e in found.lines if e.kind == "task" and e.state == "active")
+    return next((entry for entry in mine if registry.is_mine(entry)), None)
+
+
+def _pauses(found: Registry, branch: str) -> Line | None:
+    """The task that a `now` issue started from this worktree, on <branch>, pauses."""
+    entry = _task_of_worktree(found)
+    return entry if entry and entry.branch == branch else None
+
+
+def task_here() -> tuple[Line, str] | None:
+    """The task of the live pair in this worktree and the branch of the other line, None when
+    there is none. Raises RegistryError."""
+    found = live_pair() if has_line_here() else None
+    entry = _task_of_worktree(found) if found else None
+    return (entry, _branch_beside(found, entry)) if found and entry else None
+
+
+def _branch_beside(found: Registry, entry: Line) -> str:
+    return next(line.branch for line in found.lines if line.id != entry.id)
+
+
+def start_place(iid: str, branch: str) -> tuple[Line | None, frozenset[str]]:
+    """Of one reading of origin: the task that issue <iid>, started here on <branch>, pauses,
+    and the branches whose leaf in progress is not in its way. Raises RegistryError."""
+    found = live_pair()
+    if found is None:
+        return None, frozenset()
+    if found.line(iid):  # a line of the pair pauses nothing
+        return None, frozenset(entry.branch for entry in found.lines)
+    paused = _pauses(found, branch)
+    return paused, frozenset({_branch_beside(found, paused)} if paused else ())
+
+
+def pair_is_open() -> bool:
+    """Origin says now that there is a pair. When it cannot be asked, nobody knows, and what
+    this clone kept of an earlier one says nothing."""
+    try:
+        return live_pair() is not None
+    except RegistryError:
+        return False
+
+
+def has_place(iid: str, token: str) -> bool:
+    """The attempt <token> of the issue <iid> still has the place of a task."""
+    found = live_pair()
+    paused = found.paused_by(iid) if found else None
+    entry = paused.interrupt if paused else None
+    return bool(entry and entry.token == token and not entry.leaving)
+
+
+def leaving_problems(found: Registry, name: str) -> list[Refusal]:
+    """Nothing of the issue <name> is published while somebody gives it up."""
+    paused = found.paused_by(name)
+    if paused is None or paused.interrupt is None or not paused.interrupt.leaving:
+        return []
+    return [
+        Refusal(
+            f"{name} is being given up",
+            f"make parallel-release ABANDON={name} ends it, or leaves it as it was if its "
+            "branch or its PR is still there",
+        )
+    ]
+
+
+def has_line_here() -> bool:
+    """This worktree has the token of a task, of this pair or of an earlier one. No network."""
+    folder = registry._git("rev-parse", "--git-path", "harness-parallel-0.0").stdout.strip()
+    names = (path.name for path in Path(folder).parent.glob("harness-parallel-*.*"))
+    return any(registry.RE_LINE.fullmatch(n.removeprefix("harness-parallel-")) for n in names)
+
+
+def _claimed_lines() -> set[str]:
+    """The lines with a claim in origin."""
+    res = registry._git("ls-remote", "origin", f"{CLAIMS}*")
+    if res.returncode != 0:
+        raise RegistryError(
+            f"cannot reach origin: {res.stderr}", "check the connection and run it again"
+        )
+    names = (row.partition("\t")[2].removeprefix(CLAIMS) for row in res.stdout.splitlines())
+    lines = {name.removeprefix("task-") for name in names if not name.endswith("^{}")}
+    return {line for line in lines if registry.RE_LINE.fullmatch(line)}
+
+
+def pause_problems(found: Registry, entry: Line, iid: str) -> list[Refusal]:
+    """Why issue <iid> cannot take the place of the task <entry>. With "", the ones of the
+    registry alone, for an issue that has no place yet."""
+    paused = [
+        problem
+        for line in found.lines
+        if not (line.interrupt and line.interrupt.id == iid)
+        for problem in paused_problems(line)
+    ]
+    if paused:
+        return paused
+    if found.pr and found.pr.id == entry.id:
+        return [
+            Refusal(
+                f"{entry.id} has the PR of the pair, so there is no work to pause",
+                "merge or close it first",
+            )
+        ]
+    if not iid:
+        return []
+    main = _commit(MAIN)  # the lane has just fetched it
+    if _says_closed(_file_in(main, _close_of(entry.id))):
+        return [
+            Refusal(
+                f"{entry.id} is closed in origin/main, so there is no task to pause",
+                f"wait until the pair is released ({RELEASE})",
+            )
+        ]
+    known = {iid, *(member.id for member in found.members)}
+    return [
+        Refusal(
+            f"{line} is claimed too, and there are two lines at most", "merge or release it first"
+        )
+        for line in sorted(_claimed_lines() - known)
+    ]
 
 
 def _own_line_problems(found: Registry, entry: Line, branch: str, me: str) -> list[Refusal]:
@@ -351,8 +489,16 @@ def start_problems(iid: str, priority: str, branch: str, me: str) -> list[str]:
             return _own_line_problems(found, entry, branch, me)
         if priority != "now":
             return [_third_line(iid, found)]
-        if _pauses_a_task(found, branch):
-            return []
+        paused = _pauses(found, branch)
+        if paused and paused.owner.casefold() != me.casefold():
+            return [
+                Refusal(
+                    f"{paused.id} is of {paused.owner}, not of {me}",
+                    f"log in gh as {paused.owner}: whoever has the task has the issue",
+                )
+            ]
+        if paused:
+            return pause_problems(found, paused, iid)
         return [
             Refusal(
                 f"{iid} is `now`, and it has to pause a task of the open pair ({found})",
@@ -442,7 +588,8 @@ def issue_problems(iid: str, priority: str, files: Iterable[str]) -> list[str]:
             return []
         if priority != "now":
             return [_third_line(iid, found)]
-        declared = sorted(with_link_targets(files, every_link=True))
+        own = (path for path in files if plain_path(path) not in SHARED_DOCS)
+        declared = sorted(with_link_targets(own, every_link=True))
         shared = {
             entry.id: [path for path in declared if any(overlap(path, o) for o in entry.files)]
             for entry in found.lines

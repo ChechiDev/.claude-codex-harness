@@ -501,7 +501,11 @@ def _up_to_date(main: str) -> int:
 
 
 def _mine(found: Registry) -> Line:
+    """What this worktree works on: its line, or the issue that pauses it once its branch
+    is the one that is here."""
     mine = next((line for line in found.lines if registry.is_mine(line)), None)
+    if mine and mine.interrupt and _git("branch", "--show-current").strip() != mine.branch:
+        return pair._member(found, mine.interrupt.id)
     if mine is None:
         raise _refuse(
             f"this worktree has no line of the pair ({found})", "run it in the worktree of one"
@@ -528,6 +532,12 @@ def _update() -> int:
     if not pair._open_lines(found):
         return pair.release()
     mine = _mine(found)
+    waits = found.paused_by(mine.id)
+    if waits and _parallel.closed_in_main(mine.id):
+        raise _refuse(
+            f"{mine.id} is closed in {_issue.BASE}, and {waits.id} still waits for it",
+            f"./harness/issue.sh resume, and then {UPDATE}",
+        )
     if _parallel.closed_in_main(mine.id):
         other = pair._other(found, mine.id)
         say(

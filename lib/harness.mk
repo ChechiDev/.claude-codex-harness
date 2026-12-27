@@ -136,6 +136,7 @@ project-init:
 #   make parallel-update SHOW=1             show the resolution of its conflicts, and its print
 #   make parallel-update APPROVED=<print>   commit exactly that, if make check is green
 #   make parallel-release [ABANDON=1.5]     release a pair that is over, or give up a line
+#     (ABANDON=ISS-14 also gives up a `now` issue that pauses a task of the pair)
 # The program reads the variables from the environment (make exports the ones of its
 # command line) and checks them: no value goes through the shell of a recipe, and a
 # SHELL= or a PYTHONPATH= on the command line does not run them.
