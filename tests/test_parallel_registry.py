@@ -1321,6 +1321,7 @@ def test_nothing_is_connected_to_it_yet() -> None:
     names = (
         "",
         "_guard",
+        "_interrupt",
         "_launch",
         "_ledger",
         "_lock",

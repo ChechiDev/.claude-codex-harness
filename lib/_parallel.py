@@ -43,6 +43,7 @@ import _parallel_lock
 import _parallel_registry
 import _plan_lint
 import sync_plan
+from _parallel_lock import SHARED_DOCS
 from _parallel_lock import Refusal as Refusal
 from _parallel_lock import overlap as _overlap
 from _parallel_lock import plain_path as _path
@@ -66,8 +67,6 @@ GLOBAL_PATHS = (
     "docs/releases.md",
     "progress/parallel.json",
 )
-# Any close may edit these: a real conflict is solved in `parallel-update`, not refused here.
-SHARED_DOCS = frozenset({"docs/architecture.md", "docs/conventions.md"})
 GLOBAL_NAMES = frozenset(
     {
         "pyproject.toml",
@@ -248,14 +247,16 @@ class Branches:
 
 def live_lines(origin: Origin, branches: Branches) -> dict[str, list[str]]:
     """Every line open in origin, with what shows it. By identity: the claim and the PR of
-    a line of the pair are that line. Whoever takes a place (a pair, a join, a claim)
-    writes its own ref first and then looks here: if there are more than two, it takes its
-    ref back. Of two that write at once, at least one sees the other."""
+    a line of the pair are that line, and those of the issue that pauses a task are the
+    task. Whoever takes a place (a pair, a join, a claim) writes its own ref first and then
+    looks here: if there are more than two, it takes its ref back. Of two that write at once,
+    at least one sees the other."""
     found = [(line.id, "pair") for line in origin.pair.lines] if origin.pair else []
     found += [(line, "claim") for line in origin.claimed_lines()]
     found += [(owner, "open PR") for head in origin.pr_heads if (owner := branches.owner(head))]
     lines: dict[str, list[str]] = {}
-    for line, proof in found:
+    for name, proof in found:
+        line = origin.pair.place_of(name) if origin.pair else name
         if proof not in lines.setdefault(line, []):
             lines[line].append(proof)
     return lines

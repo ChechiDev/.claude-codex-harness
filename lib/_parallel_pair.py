@@ -13,12 +13,15 @@ Usage: python3 _parallel_pair.py register <running> <new> [--for <login>]
   release   from anywhere: delete the registry once every line is closed in origin/main or
             abandoned. --abandon gives up one line, whose branch, worktree and PR a person
             has already deleted, and deletes its claim (an issue goes back to the queue).
+            A `now` issue that pauses a task is given up in the same way, from any clone and
+            with the worktree of the task in its place: then the task goes on
             While another line is open the pair stays registered: the higher task still
             waits for the lower one, abandoned or not
   reserve   at every gate that can widen what a line touches, before Codex (task, issue,
             plan, doc, close and task-close; the PR does the same in `_parallel_publish`):
             the clash rules C4-C7 on its effective footprint, which goes to origin in that
-            same write. A clash writes nothing. The other line reads it only from there
+            same write. A clash writes nothing. The other line reads it only from there.
+            An issue that pauses a task is crossed with both lines, as they published theirs
   skipped   what the task gate asks Codex of the tasks the pair jumps over: they have no
             specs yet, so no rule can see that <N.M> needs one. Only that text on stdout
 
@@ -102,6 +105,11 @@ def _entry(found: Registry, line: str) -> Line:
     return entry
 
 
+def _member(found: Registry, name: str) -> Line:
+    """The entry of a line, or the one of the issue that pauses one."""
+    return found.member(name) or _entry(found, name)
+
+
 def _as_pair(found: Registry) -> Pair:
     first, second = found.lines
     return Pair(first.id, second.id)
@@ -139,7 +147,9 @@ def _given_back(line: str, state: str) -> registry.Change:
 
 
 def _emptied(entry: Line, state: str) -> Line:
-    return replace(entry, state=state, host=None, files=(), context=(), depends=())
+    nothing: tuple[str, ...] = ()
+    empty = replace(entry, files=nothing, context=nothing, depends=nothing, interrupt=None)
+    return replace(empty, state=state, host=None)
 
 
 def _with_data(entry: Line, data: _parallel.LineData) -> Line:
@@ -416,13 +426,17 @@ def _holds(entry: Line) -> LineData:
 
 
 def clashes(data: LineData, found: Registry) -> list[Refusal]:
-    """C4-C7 of <data>, the line of this worktree, with the other line of <found>. The caller
+    """C4-C7 of <data>, the line of this worktree, with whoever else holds files in <found>:
+    the other line and, if a `now` issue pauses a task, that issue and that task. The caller
     has just refreshed origin/main."""
-    other = _other(found, data.line)
-    theirs = _holds(other)
-    sealed = _parallel.sealed_among(data.footprint | theirs.footprint)
-    facts = _parallel.plan_facts(data.line, other.id, sealed)
-    return _parallel.clash_problems(data, theirs, facts)
+    problems: list[Refusal] = []
+    for other in found.members:
+        if other.id != data.line:
+            theirs = _holds(other)
+            sealed = _parallel.sealed_among(data.footprint | theirs.footprint)
+            facts = _parallel.plan_facts(data.line, other.id, sealed)
+            problems += _parallel.clash_problems(data, theirs, facts)
+    return list(dict.fromkeys(problems))  # what <data> does wrong alone is said once
 
 
 def _never_in_a_pair(line: str) -> bool:
@@ -436,16 +450,32 @@ def _never_in_a_pair(line: str) -> bool:
 
 
 def _pair_with(line: str) -> Registry | None:
-    """The live pair that has <line>, None when there is none."""
+    """The live pair where <line> works, None when there is none."""
     if not _parallel_lock._has_origin() or _never_in_a_pair(line):
         return None
     found = registry.read()
-    return found.registry if found and found.registry.line(line) else None
+    if found is None:
+        return None
+    require_not_given_up(found.registry, line)
+    return found.registry if found.registry.member(line) else None
+
+
+def require_not_given_up(found: Registry, line: str) -> None:
+    """An issue that had a place in the pair, and has it no more, is a third line."""
+    if _kind(line) == "issue" and not found.member(line) and registry._load(line).token:
+        raise Refused(
+            Refusal(
+                f"{line} was given up and has no place in the pair ({found})",
+                f"start it again (make issue-start N={line.removeprefix('ISS-')}) from the "
+                "branch of the task, once its old branch is gone",
+            )
+        )
 
 
 def _require_member(found: Registry, line: str) -> Line:
-    entry = _entry(found, line)
+    entry = _member(found, line)
     problems = _parallel_lock.member_problems(entry)
+    problems = problems or _parallel_lock.leaving_problems(found, line)
     if problems:
         raise Refused(*problems)
     return entry
@@ -472,8 +502,8 @@ def reserve(line: str) -> int:
     if found is None:
         return 0
     _require_member(found, line)
-    made = registry.update(line, "reserve", _reserved(line))
-    held = len(_entry(made.registry, line).files) if made else 0
+    made = registry.update(found.place_of(line), "reserve", _reserved(line))
+    held = len(_member(made.registry, line).files) if made else 0
     say("OK", f"parallel: {line} clashes with nothing, and origin has its {held} paths")
     return 0
 
@@ -532,6 +562,10 @@ def _being_redone(found: Registry) -> list[Refusal]:
     ]
 
 
+def _paused(found: Registry) -> list[Refusal]:
+    return [problem for line in found.lines for problem in _parallel_lock.paused_problems(line)]
+
+
 def _update_or_gone(line: Line, step: str, change: registry.Change) -> Registry | None:
     """The update of the entry that was seen, None when there is no registry any more:
     whoever deleted it meanwhile did it by the same rules."""
@@ -562,6 +596,7 @@ def release() -> int:
             )
             for line in _open_lines(current)
         ] or _being_redone(current)
+        waiting = _paused(current) or waiting
         if waiting:
             raise Refused(*waiting)
 
@@ -616,8 +651,9 @@ def _can_go_on(entry: Line, claim: str) -> bool:
     return any(path.is_file() and claim in path.read_text("utf-8") for path in files)
 
 
-def _left_behind(entry: Line) -> list[Refusal]:
-    """What a person has to delete before the line can be given up."""
+def _left_behind(entry: Line, pausing: bool = False) -> list[Refusal]:
+    """What a person has to delete before the line can be given up. An issue that is
+    <pausing> a task has no worktree of its own."""
     origin, branches = _parallel.read_origin(), _branches()
     local = _parallel._git_out("for-each-ref", "refs/heads", "--format=%(refname:short)").split()
 
@@ -626,7 +662,7 @@ def _left_behind(entry: Line) -> list[Refusal]:
 
     problems = [
         Refusal(f"worktree {path} is still here", f"git worktree remove {path}")
-        for path in _worktrees_of(entry)
+        for path in ([] if pausing else _worktrees_of(entry))
     ]
     problems += [
         Refusal(f"branch {name} is still here", f"git branch -D {name}") for name in of_line(local)
@@ -649,6 +685,8 @@ def _abandoned(seen: Line) -> Callable[[Registry], Registry | None]:
         entry = _entry(found, seen.id)
         if entry.state not in (seen.state, "abandoned"):
             raise RegistryError(f"{seen.id} is {entry.state} now", "look at the pair again")
+        if entry.interrupt:
+            raise Refused(*_parallel_lock.paused_problems(entry))
         if _unconfirmed(found, seen.id):
             return None
         after = found.with_line(_emptied(entry, "abandoned"))
@@ -693,6 +731,77 @@ def _give_claim_up(entry: Line, holder: str, claim: str) -> None:
         _issue.give_up(int(entry.id.removeprefix("ISS-")), holder, claim)
 
 
+def _forget_attempt(entry: Line) -> None:
+    """What this worktree keeps of the issue <entry>, if it is this very attempt."""
+    if registry.is_mine(entry):
+        registry.forget(entry.id)
+    n = int(entry.id.removeprefix("ISS-"))
+    claim = _issue._load_claim(n)
+    if claim and str(claim.get("token", "")).endswith(entry.token):
+        _issue._claim_file(n).unlink(missing_ok=True)
+
+
+def _leaving(entry: Line, leaving: bool) -> registry.Change:
+    """Mark that the attempt <entry> of an issue is being given up, or take the mark away."""
+
+    def change(found: Registry) -> Registry:
+        paused = found.paused_by(entry.id)
+        if paused is None or paused.interrupt is None:
+            return found  # its own clone gave it back
+        if paused.interrupt.token != entry.token:
+            raise RegistryError(f"{entry.id} was started again", "look at the pair again")
+        return found.with_line(
+            replace(paused, interrupt=replace(paused.interrupt, leaving=leaving))
+        )
+
+    return change
+
+
+def _without(entry: Line) -> registry.Change:
+    """The task has its place again. Only if the mark is there: without it the issue goes on."""
+
+    def change(found: Registry) -> Registry:
+        paused = found.paused_by(entry.id)
+        if paused is None or paused.interrupt is None:
+            return found
+        if paused.interrupt.token != entry.token or not paused.interrupt.leaving:
+            raise RegistryError(f"{entry.id} goes on", "look at the pair again")
+        after = found.with_line(replace(paused, interrupt=None))
+        return replace(after, pr=None) if after.pr and after.pr.id == entry.id else after
+
+    return change
+
+
+def _give_up_interrupt(found: Registry, paused: Line) -> int:
+    """The `now` issue that pauses <paused> is over, or nobody goes on with it. It works in
+    the worktree of the task, which stays: only its branches and its PR have to be gone.
+
+    The mark goes first. Its own clone looks at the registry after each thing it writes and
+    before its PR: what it wrote before the mark is seen here, and after it, it stops."""
+    assert paused.interrupt
+    entry = _member(found, paused.interrupt.id)
+    registry.update(paused.id, "leave", _leaving(entry, True), seen=paused.token)
+    merged = _parallel.closed_in_main(entry.id)
+    problems = [] if merged else _left_behind(entry, pausing=True)
+    if problems:
+        registry.update(paused.id, "stay", _leaving(entry, False), seen=paused.token)
+        raise Refused(*problems)
+    claim = _claim_seen(entry.id)
+    own = claim if claim.endswith(entry.token) else ""  # only the claim of this attempt
+    if not merged:
+        _give_claim_up(entry, entry.owner, own)
+    elif own:
+        _issue._delete_own_claim(int(entry.id.removeprefix("ISS-")), own)
+    registry.update(paused.id, "give up", _without(entry), seen=paused.token)
+    _forget_attempt(entry)
+    say(
+        "OK",
+        f"parallel: {entry.id} is given up, and {paused.id} ({paused.owner}) goes on in "
+        f"{paused.branch}: git switch it, and make parallel-update",
+    )
+    return 0
+
+
 def abandon(line: str) -> int:
     _require_project()
     _refresh_main()
@@ -703,7 +812,20 @@ def abandon(line: str) -> int:
         say("OK", f"parallel: {NO_PAIR}, so there is nothing to abandon")
         return 0
     found = before.registry
+    waiting = found.paused_by(line)
+    if waiting:
+        return _give_up_interrupt(found, waiting)
+    if _kind(line) == "issue" and not claim and found.line(line) is None:
+        say("OK", f"parallel: {line} has no claim and no place in the pair ({found})")
+        return 0
     entry = _entry(found, line)
+    if entry.interrupt:
+        raise Refused(
+            Refusal(
+                f"{line} is paused by {entry.interrupt.id}",
+                f"give that up first: make parallel-release ABANDON={entry.interrupt.id}",
+            )
+        )
     if registry.forget_old(entry, "abandon", "abandoned"):
         raise Refused(
             Refusal(

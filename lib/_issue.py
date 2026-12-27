@@ -23,7 +23,10 @@ origin, whose every tip is not yet merged into origin/main, by merge, fast
 forward, squash, or a PR into main whose head is that tip). `now` must run from
 the open task branch it interrupts. Always: a clean tree and no in_progress leaf
 on any local branch. An issue that is a line of a parallel pair interrupts nothing:
-the branches of the pair do not count, and any other open task stops it.
+the branches of the pair do not count, and any other open task stops it. With a pair open,
+a `now` issue out of it starts only from the worktree of one of its tasks, whose place it
+takes (_parallel_interrupt.py): that place is reserved before the claim, and the task waits
+until `resume` sees the issue closed in origin/main, or `release` its claim gone.
 The claim is exclusive through a unique annotated tag `claim/ISS-<n>` pushed without
 force; its token is persisted first in
 `git rev-parse --git-path harness-claim-ISS-<n>`, so every step can be retried.
@@ -33,6 +36,7 @@ Environment: HARNESS_GH overrides the gh binary.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -40,13 +44,14 @@ import re
 import subprocess
 import sys
 import uuid
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import _config
 import _harness
+import _parallel_interrupt
 import _parallel_lock
 import _parallel_registry
 from _attribution import RE_ATTRIBUTION
@@ -274,6 +279,23 @@ def _require_none_in_progress(beside: Collection[str]) -> None:
         raise IssueError(f"a subtask is in_progress ({', '.join(busy)}): close it first")
 
 
+@contextlib.contextmanager
+def _asking_the_pair() -> Iterator[None]:
+    """What the pair refuses, or cannot read, is a refusal of the lane."""
+    try:
+        yield
+    except _parallel_registry.RegistryError as exc:
+        raise IssueError(str(exc)) from exc
+
+
+def _task_here() -> tuple[_parallel_registry.Line, frozenset[str]] | None:
+    """The task of the live pair in this worktree, with the branch of the other line: it may
+    be in this clone too, and its leaf in progress is not in the way."""
+    with _asking_the_pair():
+        found = _parallel_lock.task_here()
+    return (found[0], frozenset({found[1]})) if found else None
+
+
 def _current_branch() -> str:
     return (git("branch", "--show-current") or "").strip()
 
@@ -360,10 +382,19 @@ def reconcile(n: int) -> Item | None:
     A local claim that is being released is kept even when the remote tag is gone (the
     tag is the release's last remote step): `release` then finishes from its steps."""
     local = _load_claim(n)
+    if local and local.get("giving_back"):
+        _undo(n, local)
+        local = None
     remote = _remote_token(n)
+    # Before its claim is in origin, a place reserved for it is of nobody. Afterwards the
+    # claim also goes when its PR is opened, and the task still waits for the merge.
+    unclaimed = local is not None and "pauses" in local and _step(local, "tag")
     if remote is None:
         if local and local.get("releasing"):
             return local
+        if local and unclaimed:
+            _undo(n, local)
+            return None
         # A claim that never landed: drop what is left of it locally.
         _run("git", "tag", "-d", f"claim/ISS-{n}")
         if local:
@@ -371,7 +402,9 @@ def reconcile(n: int) -> Item | None:
         return None
     if local and local.get("token") == remote:
         return local
-    if local:
+    if local and unclaimed:
+        _undo(n, local)
+    elif local:
         _claim_file(n).unlink(missing_ok=True)
     owner = remote.split(" ", 1)[0] if remote else "someone else"
     raise IssueError(f"issue #{n} is already claimed by {owner}")
@@ -385,8 +418,68 @@ def _push_claim(n: int, claim: Item) -> None:
         _run("git", "tag", "-d", tag)
         if _remote_token(n) == claim["token"]:
             return  # an earlier interrupted push of ours landed
+        if "pauses" in claim:
+            _undo(n, claim)
         _claim_file(n).unlink(missing_ok=True)
         raise IssueError(f"issue #{n} was claimed by someone else first")
+
+
+# ── the task of the pair that waits for it ──────────────────────────────────
+
+
+def _attempt_of(claim: Item) -> str:
+    return str(claim["token"]).rsplit(" ", 1)[-1]
+
+
+def _pause_task(n: int, claim: Item) -> None:
+    """Reserve the place of the task before the claim, and then look at what is in origin."""
+    if "pauses" not in claim or not _step(claim, "pause"):
+        return
+    with _asking_the_pair():
+        _parallel_interrupt.pause(f"ISS-{n}", claim["branch"], claim["pauses"], _attempt_of(claim))
+    _look_again(n, claim, claim["priority"])
+    _done(n, claim, "pause")
+
+
+def _require_its_login(n: int, claim: Item) -> None:
+    """GitHub assigns the issue to whoever runs this, and it is of the owner of the task."""
+    if "pauses" not in claim:
+        return
+    owner, me = str(claim["token"]).split(" ", 1)[0], _me()
+    if owner.casefold() != me.casefold():
+        raise IssueError(
+            f"parallel: ISS-{n} is of {owner}, not of {me} → log in gh as {owner} and run it again"
+        )
+
+
+def _keeps_its_place(n: int, claim: Item) -> bool:
+    """Another clone may give the issue up at any moment (`_parallel_pair.py abandon`): it
+    takes the place away and then looks for a claim, and this looks after each write."""
+    if "pauses" not in claim:
+        return True
+    with _asking_the_pair():
+        return _parallel_lock.has_place(f"ISS-{n}", _attempt_of(claim))
+
+
+def _lost_place(n: int) -> str:
+    return (
+        f"parallel: ISS-{n} was given up from another clone and has no place in the pair → "
+        "start it again from the branch of the task"
+    )
+
+
+def _restore_task(n: int, attempt: str) -> None:
+    with _asking_the_pair():
+        _parallel_interrupt.restore(f"ISS-{n}", attempt)
+
+
+def _undo(n: int, claim: Item) -> None:
+    """A claim that pauses a task, taken back before any work: its file goes last, so that
+    the same command finishes it after a crash."""
+    _delete_own_claim(n, claim["token"])
+    _restore_task(n, _attempt_of(claim))
+    _run("git", "tag", "-d", f"claim/ISS-{n}")
+    _claim_file(n).unlink(missing_ok=True)
 
 
 def _step(claim: Item, name: str) -> bool:
@@ -458,11 +551,12 @@ def _fresh_claim(n: int, issue: Item, me: str) -> Item:
     branch, header = _names(issue, kind)
     priority = _check_startable(issue, me)
     _require_no_third_line(n, priority, me)
-    beside = _pair_branches(n)
+    with _asking_the_pair():
+        task, beside = _parallel_lock.start_place(f"ISS-{n}", _current_branch())
     _require_clean(beside)
     if _branch_tip(branch):
         raise IssueError(f"a branch named {branch} already exists: rename or delete it first")
-    interrupts = interrupted_branch(priority, beside)
+    interrupts = task.branch if task else interrupted_branch(priority, beside)
     claim: Item = {
         "token": f"{me} {os.uname().nodename} {uuid.uuid4()}",
         "priority": priority,
@@ -474,7 +568,9 @@ def _fresh_claim(n: int, issue: Item, me: str) -> Item:
         "issue": {k: issue.get(k, "") for k in ("number", "title", "url", "body")} | {"kind": kind},
         "steps": [],
     }
-    if beside:
+    if task:
+        claim["pauses"] = task.id
+    elif beside:
         claim["in_pair"] = True  # its worktree starts detached at origin/main
     _save_claim(n, claim)
     return claim
@@ -496,9 +592,14 @@ def _delete_own_claim(n: int, token: str) -> None:
 
 def _abandon(n: int, claim: Item, reason: str) -> None:
     """Give a just-won claim back before GitHub or the branch were touched. Raises."""
-    _delete_own_claim(n, claim["token"])
-    _run("git", "tag", "-d", f"claim/ISS-{n}")
-    _claim_file(n).unlink(missing_ok=True)
+    if "pauses" in claim:
+        claim["giving_back"] = True
+        _save_claim(n, claim)
+        _undo(n, claim)
+    else:
+        _delete_own_claim(n, claim["token"])
+        _run("git", "tag", "-d", f"claim/ISS-{n}")
+        _claim_file(n).unlink(missing_ok=True)
     raise IssueError(f"{reason} (the claim was given back)")
 
 
@@ -599,13 +700,29 @@ def _create_header(n: int, claim: Item) -> None:
     _done(n, claim, "header")
 
 
+def _undo_start(n: int, claim: Item) -> None:
+    """The issue lost its place after its claim was won: all of its start is undone, unless
+    there is work in it already. On GitHub, only what still says that it is ours. Raises."""
+    _check_releasable(claim, str(claim["branch"]))
+    claim["releasing"] = True  # its claim may be gone from origin already
+    if claim["token"].split(" ", 1)[0] not in _view(n)["assignees"]:
+        claim["steps"].append("rel_github")
+    _save_claim(n, claim)
+    give_back(n)
+    raise IssueError(_lost_place(n))
+
+
 def start(n: int) -> int:
     _fetch()
     claim = reconcile(n) or _fresh_claim(n, _view(n), _me())
     if claim.get("releasing"):
         raise IssueError(f"a release of issue #{n} is in progress: finish `release` first")
+    _require_its_login(n, claim)
+    _pause_task(n, claim)
     if _step(claim, "tag"):
         _push_claim(n, claim)
+        if not _keeps_its_place(n, claim):
+            _abandon(n, claim, _lost_place(n))
         _look_again(n, claim, claim["priority"])
         _done(n, claim, "tag")
     if _step(claim, "github"):
@@ -613,6 +730,8 @@ def start(n: int) -> int:
         _done(n, claim, "github")
     _create_branch(n, claim, claim["branch"])
     _create_header(n, claim)
+    if not _keeps_its_place(n, claim):
+        _undo_start(n, claim)
     say("OK", f"issue #{n} claimed: branch {claim['branch']}, header {claim['header']}")
     return 0
 
@@ -679,12 +798,25 @@ def release(n: int) -> int:
     return give_back(n)
 
 
+def _why_no_claim(n: int) -> str:
+    try:
+        task = _task_here()
+    except IssueError:
+        task = None  # it only makes the answer better
+    if task and task[0].interrupt and task[0].interrupt.id == f"ISS-{n}":
+        return (
+            f"parallel: ISS-{n} has no claim any more: its PR was opened → merge it and run "
+            f"./harness/issue.sh resume, or close it and make parallel-release ABANDON=ISS-{n}"
+        )
+    return f"issue #{n} is not claimed from this working copy"
+
+
 def give_back(n: int) -> int:
     """Undo a claim in reverse order, each step recorded so a rerun resumes it; the
     remote tag (the claim itself) goes last, then the local tag and claim file."""
     claim = reconcile(n)
     if claim is None:
-        raise IssueError(f"issue #{n} is not claimed from this working copy")
+        raise IssueError(_why_no_claim(n))
     branch = str(claim["branch"])  # the claimed name, whatever the issue says now
     if not claim.get("releasing"):
         _check_releasable(claim, branch)  # refuse before marking anything
@@ -696,6 +828,8 @@ def give_back(n: int) -> int:
         if _remote_token(n) is not None:
             _git_ok("push", "-q", "origin", f":refs/tags/claim/ISS-{n}")
         _done(n, claim, "rel_tag")
+    if "pauses" in claim:  # its claim is gone from origin: the task goes on
+        _restore_task(n, _attempt_of(claim))
     _run("git", "tag", "-d", f"claim/ISS-{n}")
     _claim_file(n).unlink(missing_ok=True)
     say("OK", f"issue #{n} released and queued again with priority {claim['priority']}")
@@ -741,14 +875,19 @@ def give_up(n: int, owner: str, token: str) -> None:
 # ── cleanup (after the issue PR is open) ────────────────────────────────────
 
 
-def cleanup(n: int) -> int:
-    """Drop the claim once its PR is open: remote tag, local tag, claim file. Only our
-    own claim (token check in reconcile); a missing claim is already clean."""
+def _drop_claim(n: int) -> None:
     claim = reconcile(n)
     if claim is not None and _remote_token(n) is not None:
         _git_ok("push", "-q", "origin", f":refs/tags/claim/ISS-{n}")
     _run("git", "tag", "-d", f"claim/ISS-{n}")
     _claim_file(n).unlink(missing_ok=True)
+
+
+def cleanup(n: int) -> int:
+    """Drop the claim once its PR is open: remote tag, local tag, claim file. Only our
+    own claim (token check in reconcile); a missing claim is already clean. The task of a
+    pair that it paused still waits for the merge."""
+    _drop_claim(n)
     say("OK", f"issue #{n}: claim cleaned up (its PR is open)")
     return 0
 
@@ -756,10 +895,64 @@ def cleanup(n: int) -> int:
 # ── resume ───────────────────────────────────────────────────────────────────
 
 
-def resume(n: int | None = None) -> int:
+def _closed_in_main(iid: str) -> bool:
+    """Every subtask of <iid> is done in the origin/main that was just fetched."""
+    plan = _plan_at(BASE)
+    leaves = _harness.leaves(plan) if plan else []
+    states = [leaf["status"] for leaf in leaves if leaf["issue"] == iid]
+    return bool(states) and all(state == "done" for state in states)
+
+
+def _switch_to_task(branch: str) -> None:
+    if _current_branch() != branch:
+        _git_ok("switch", "-q", branch)
+
+
+def _say_it_goes_on(task: _parallel_registry.Line) -> int:
+    say("OK", f"parallel: {task.id} goes on in {task.branch}; now make parallel-update")
+    return 0
+
+
+def _resume_paused(n: int | None, task: _parallel_registry.Line, beside: Collection[str]) -> int:
+    """The task of the pair has its place again: last, so that until then a rerun goes on."""
+    paused = task.interrupt
+    assert paused
+    if n is not None and paused.id != f"ISS-{n}":
+        raise IssueError(f"{task.id} waits for {paused.id}, not for ISS-{n}")
+    if not _closed_in_main(paused.id):
+        raise IssueError(
+            f"parallel: {paused.id} is not closed in {BASE}, so {task.id} stays paused → "
+            f"resume after the merge, or give it up (make parallel-release ABANDON={paused.id})"
+        )
+    _require_clean(beside)
+    number = int(paused.id.removeprefix("ISS-"))
+    if _load_claim(number):  # its PR could not drop it, and nobody else will
+        _drop_claim(number)
+    _switch_to_task(task.branch)
+    _restore_task(number, paused.token)
+    return _say_it_goes_on(task)
+
+
+def _fetch_with_task() -> tuple[_parallel_registry.Line, frozenset[str]] | None:
+    """The fetch is the last thing that needs origin: with no pair, what follows is local.
+    A pair that cannot be read is asked for again after it, when origin answers."""
+    try:
+        found, known = _task_here(), True
+    except IssueError:
+        found, known = None, False
     _fetch()
-    _require_clean()
+    return found if known else _task_here()
+
+
+def resume(n: int | None = None) -> int:
+    found = _fetch_with_task()
+    task, beside = found if found else (None, frozenset[str]())
+    if task and task.interrupt:
+        return _resume_paused(n, task, beside)
+    _require_clean(beside)
     merged_issues = [i for i in _plan_at(BASE).get("issues", []) if i.get("interrupts")]
+    if task:  # what paused the other line is of another worktree
+        merged_issues = [i for i in merged_issues if i["interrupts"] == task.branch]
     local = [i for i in _plan_at(None).get("issues", []) if i.get("interrupts")]
     if n is not None:
         merged_issues = [i for i in merged_issues if i["number"] == n]
@@ -776,6 +969,11 @@ def resume(n: int | None = None) -> int:
             )
         raise IssueError("no interrupted task to resume")
     branch = str(pending[0]["interrupts"])
+    if task:
+        _switch_to_task(branch)
+        with _asking_the_pair():  # a crash may have left its token
+            _parallel_registry.forget(str(pending[0]["id"]))
+        return _say_it_goes_on(task)
     _git_ok("switch", "-q", branch)
     res = _run("git", "merge", "--no-edit", BASE)
     if res.returncode != 0:
@@ -1150,6 +1348,17 @@ def _dispatch(cmd: str, args: list[str]) -> int:
     return 2
 
 
+def _worded(cmd: str, text: str) -> str:
+    """While a pair is open, every refusal of the lane reads as the ones of the pair:
+    `parallel: <reason> → <action>`."""
+    plain = text.startswith("parallel: ") and " → " in text
+    if plain or cmd not in ("start", "release", "cleanup", "resume"):
+        return text
+    if not _parallel_lock.pair_is_open():
+        return text
+    return f"parallel: {_one_line(text)} → fix it and run it again"
+
+
 def main(argv: list[str]) -> int:
     if not argv:
         print(__doc__)
@@ -1157,7 +1366,7 @@ def main(argv: list[str]) -> int:
     try:
         return _dispatch(argv[0], argv[1:])
     except IssueError as exc:
-        say("FAIL", str(exc), sys.stderr)
+        say("FAIL", _worded(argv[0], str(exc)), sys.stderr)
         return 1
 
 

@@ -259,6 +259,24 @@ issues never pair. Each worktree has at most one `in_progress` leaf of its own.
   or assigned to somebody else on GitHub is left as it is. If the pair never got to start
   and the issue is still in its worktree, only the pair ends: the issue goes on alone.
 
+**A `now` issue while a pair is open.** It takes the place of one of the two tasks, which
+waits: there are still two lines. `next` and `backlog` wait for the end of the pair.
+
+- **Start:** `make issue-start N=<n>` in the worktree of a task of the pair, between two of
+  its subtasks. It reserves the place in origin, claims the issue and makes its branch there.
+  From any other clone or by another login, with the other task already paused, or when
+  that task is closed or has the PR of the pair, it is refused.
+- **Meanwhile** no gate of the paused task passes. The gates of the issue publish its files
+  and refuse what it shares with **either** task; the other line goes on, and cannot take
+  them either. `make parallel-update` there updates the branch of the issue. Its PR is the
+  only one of the pair while it is open.
+- **End:** once its PR is merged, `./harness/issue.sh resume` checks that in `origin/main`
+  and goes back to the branch of the task; then `make parallel-update`. Before any work,
+  `./harness/issue.sh release <n>` gives the issue back and the task goes on. With work done,
+  or its PR closed without a merge, the human deletes its branch (here and in origin) and
+  runs `make parallel-release ABANDON=ISS-<n>`, from any clone. Each of these commands can be
+  run again if it dies half way.
+
 ### One green check for the same tree
 
 When the implementer stops, a hook runs the full check on its final tree (`make verify` in a
@@ -392,7 +410,8 @@ gates. Design: the toolkit's `docs/design/issues-lane.md`.
 - **Per subtask**: the usual cycle (plan gate, implementer, code gate, close).
   The last close opens one PR with `Closes #<n>`.
 - **After a `now` issue**: once its PR is merged, `harness/issue.sh resume`
-  returns to the interrupted task and updates it from `main`.
+  returns to the interrupted task and updates it from `main`. With a pair open, see
+  "A pair of parallel lines".
 - **New issue**: `make issue-new` → draft `progress/issue_draft.md` →
   `./harness/review_with_codex.sh issue-draft` → `DRAFT_APPROVED` → the user's OK
   → `harness/issue.sh publish`.
