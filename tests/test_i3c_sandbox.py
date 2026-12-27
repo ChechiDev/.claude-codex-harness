@@ -70,6 +70,7 @@ OTHER_PROTECTED = (
     ".harness/templates.json",
     # RE_CODEX_OWNED's .git/harness-* (verdict slots, attempt ledger, supersede tickets).
     ".git/harness-check.ok",
+    ".git/harness-check.log",
     ".git/harness-verdict/review_1.1.1.md",
 )
 # What Claude writes itself with Edit/Write: a deny rule here breaks the workflow.
@@ -594,7 +595,8 @@ NOT_IN_CLAUDES_SANDBOX: dict[str, str] = {
     "project_init.py": "human-run make project-init (asks; gh needs network)",
     "_verdict.py": "run by review_with_codex.sh (excluded); a sealer for Claude",
     "check.sh": "reads only",
-    "run_check.sh": "writes $TMPDIR and .git/harness-check.ok, never progress/",
+    "run_check.sh": "writes $TMPDIR and .git/harness-check.{ok,log}, never progress/",
+    "_green_seal.py": "run by run_check.sh; writes .git/harness-check.log, never progress/",
 }
 # A coarse net, not a proof: it over-includes (then classify the script as not a
 # writer) rather than miss one. Python: any open/write/rename/dump; shell: any

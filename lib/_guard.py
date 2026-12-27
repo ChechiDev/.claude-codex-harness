@@ -124,13 +124,16 @@ RE_CODEX_OWNED = re.compile(
 HARNESS_ENTRIES = (*_upgrade.LINKS, _upgrade.ANCHOR, ".claude/settings.local.json")
 HARNESS_GLOBAL = ("skills", "CLAUDE.md")  # machine-level links under $CLAUDE_HOME
 TOOLKIT = _upgrade.TOOLKIT  # the checkout that supplies the running guard
-# Codex-owned git-path dirs, outside the root in a linked worktree: the verdict slots,
+# Codex-owned git-path entries, outside the root in a linked worktree: the verdict slots,
 # the supersede tickets and the re-plan snapshots (issue #130).
 VERDICT_SLOTS = (
     "harness-verdict-slot",
     "harness-verdict-partial",
     "harness-supersede-ticket",
     "harness-replan",
+    # The green record and the output of its run (run_check.sh --record).
+    "harness-check.ok",
+    "harness-check.log",
 )
 
 MSG_HARNESS = (
@@ -285,6 +288,20 @@ RE_EXPORT_FUNCTION = re.compile(
 RE_STARTUP = re.compile(r"\bBASH_ENV\b")
 # The trusted launcher's counterfactual option: only a gate passes it (best effort).
 RE_RUN_CHECK_ASSUME = re.compile(r"run_check(?:\.sh)?\b.*--assume\b", re.S)
+# A green record that later steps reuse, made with tools the command itself puts first on
+# PATH (best effort: the environment saved with it does not match a gate's either).
+RE_RUN_CHECK_RECORD = re.compile(r"run_check(?:\.sh)?\b.*--record\b", re.S)
+# Its path as git gives it (outside the root in a linked worktree), unresolved for the guard.
+RE_RECORD_GIT_PATH = re.compile(r"--git-path\b[^;|&\n]*harness-check\.", re.S)
+MSG_RECORD_WRITE = (
+    "BLOCKED: .git/harness-check.* is the green record: only harness/run_check.sh writes it. "
+    "The Stop hook says whether it matches this tree."
+)
+RE_PATH_ASSIGN = re.compile(r"\bPATH\+?=")
+MSG_RECORD_PATH = (
+    "BLOCKED: run_check.sh --record with a PATH of its own: the green record vouches for "
+    "the project's real tools. Run `bash harness/run_check.sh --record` as it is."
+)
 MSG_STARTUP = (
     "BLOCKED: BASH_ENV is not allowed: the startup file it names runs inside the "
     "harness scripts before their first line."
@@ -839,7 +856,7 @@ UV_RUN_FLAGS = frozenset(
 OPAQUE_FLAGS = frozenset({"-S", "--split-string"})  # env: the value is the command line
 SEALER_NAMES = (
     r"(_legacy|_guard|_verdict|_oracle|_contract|_gate_run|legacy_inventory|review_with_codex"
-    r"|_resume|_changelog|_releases|install\.sh)\b"
+    r"|_resume|_changelog|_releases|_green_seal|install\.sh)\b"
 )
 RE_SEALER_NAME = re.compile(r"(^|[\s/'\"=])" + SEALER_NAMES)
 RE_SEALER_ANYWHERE = re.compile(SEALER_NAMES)
@@ -1229,6 +1246,8 @@ SEALERS: dict[str, frozenset[str]] = {
     "_contract.py": frozenset(
         {"baseline-create", "baseline-seal", "contract-review", "contract-approve"}
     ),
+    # The output of the green check that later steps reuse: only run_check.sh saves it.
+    "_green_seal.py": frozenset({"write"}),
     # Attempt ledger (issue #46): an attempt is begun/ended only by the harness step, so
     # Claude cannot reset the budget. `budget` and the read-only next action stay open.
     "_resume.py": frozenset({"begin", "end"}),
@@ -3588,6 +3607,10 @@ def _precheck(command: str) -> None:
         raise Blocked(MSG_ASSUME)
     if RE_RUN_CHECK_ASSUME.search(command):  # best effort: the launcher sets it
         raise Blocked(MSG_ASSUME)
+    if RE_RECORD_GIT_PATH.search(command):
+        raise Blocked(MSG_RECORD_WRITE)
+    if RE_RUN_CHECK_RECORD.search(command) and RE_PATH_ASSIGN.search(command):
+        raise Blocked(MSG_RECORD_PATH)
     if "HARNESS_EXPECT_RED" in command:  # best effort (issue #31)
         raise Blocked(MSG_EXPECT_RED)
     if "HARNESS_NO_COV_THRESHOLD" in command:  # best effort (Python profile v4)
@@ -4426,6 +4449,8 @@ CHECK_INPUTS = (
     "tox.ini",
     "pytest.ini",
     "conftest.py",
+    "uv.lock",
+    ".python-version",
 )
 
 
@@ -4433,6 +4458,11 @@ def _fs_bytes(text: str) -> bytes:
     """A path-bearing string as bytes: names git and the OS allow may hold bytes that
     are not UTF-8 (decoded with surrogateescape), and must hash, not raise."""
     return text.encode("utf-8", "surrogateescape")
+
+
+def _mode(path: Path) -> str:
+    """The permission bits: a script that can no longer run is another check."""
+    return f"{path.stat().st_mode & 0o7777:o}"
 
 
 def _hash_tree(digest: Any, name: str, path: Path, seen: frozenset[str]) -> None:
@@ -4444,7 +4474,7 @@ def _hash_tree(digest: Any, name: str, path: Path, seen: frozenset[str]) -> None
     if path.is_symlink() and not path.exists():
         raise OSError(f"dangling link: {path}")
     if path.is_file():
-        digest.update(_fs_bytes(f"f\0{name}\0{_sha256(path)}\0"))
+        digest.update(_fs_bytes(f"f\0{name}\0{_mode(path)}\0{_sha256(path)}\0"))
     elif path.is_dir():
         if real in seen:
             digest.update(_fs_bytes(f"loop\0{name}\0{os.readlink(path)}\0"))
@@ -4484,27 +4514,54 @@ def _absent(path: Path) -> bool:
     return False
 
 
+def _untracked_part(digest: Any, rel: str) -> None:
+    """An untracked file: git status gives only its name, so its content, whether it can be
+    executed and, of a link, its target. Raises OSError when it cannot be read."""
+    path = ROOT / rel
+    if path.is_symlink():
+        digest.update(_fs_bytes(f"link\0{rel}\0{os.readlink(path)}\0"))
+    if path.is_file():
+        digest.update(_fs_bytes(f"{rel}\0{_mode(path)}\0") + _sha256(path).encode())
+
+
+def _unborn_head() -> str | None:
+    """ "no-head" on a branch without a first commit; None when git cannot say what HEAD is."""
+    branch = (_git_out("symbolic-ref", "-q", "HEAD") or "").strip()
+    unborn = bool(branch) and _git_out("for-each-ref", branch) == ""
+    return "no-head" if unborn else None
+
+
+def _git_parts() -> tuple[list[str], list[str]] | None:
+    """([HEAD, status, diff...], untracked names) as git tells them; None outside a git
+    repo, or when any of its commands fails: a part of the tree is unknown then."""
+    status = _git_out("status", "--porcelain=v1", "-z", "-uall")
+    head = _git_out("rev-parse", "-q", "--verify", "HEAD")
+    # The bytes themselves: no external diff or textconv filter of the user's git.
+    raw = ("diff", "--binary", "--no-ext-diff", "--no-textconv")
+    if head is not None:
+        parts = [head, status, _git_out(*raw, "HEAD")]
+    else:
+        parts = [_unborn_head(), status, _git_out(*raw, "--cached"), _git_out(*raw)]
+    untracked = _git_out("ls-files", "-o", "--exclude-standard", "-z")
+    known = [part for part in parts if part is not None]
+    if untracked is None or len(known) != len(parts):
+        return None
+    return known, [rel for rel in untracked.split("\0") if rel]
+
+
 def working_tree_fingerprint() -> str | None:
     """Hash HEAD + status + diff + untracked contents + the check inputs + the toolkit
     behind the links; None outside a git repo or when a part cannot be read."""
-    status = _git_out("status", "--porcelain=v1", "-z", "-uall")
-    if status is None:
+    known = _git_parts()
+    if known is None:
         return None
+    parts, untracked = known
     digest = hashlib.sha256()
-    head = _git_out("rev-parse", "-q", "--verify", "HEAD") or "no-head"
-    diff = (
-        _git_out("diff", "HEAD", "--binary")
-        if head != "no-head"
-        else (_git_out("diff", "--cached", "--binary") or "") + (_git_out("diff", "--binary") or "")
-    )
-    for part in (head, status, diff or ""):
+    for part in parts:
         digest.update(part.encode("utf-8", "surrogateescape"))
-    untracked = (_git_out("ls-files", "-o", "--exclude-standard", "-z") or "").split("\0")
     try:
-        for rel in filter(None, untracked):
-            path = ROOT / rel
-            if path.is_file():
-                digest.update(_fs_bytes(rel) + _sha256(path).encode())
+        for rel in untracked:
+            _untracked_part(digest, rel)
     except OSError:  # an unreadable untracked file: no fingerprint, never a stale green
         return None
     if not _paths_part(digest, "check-inputs", CHECK_INPUTS):

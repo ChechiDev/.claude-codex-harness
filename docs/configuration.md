@@ -701,6 +701,7 @@ the index again (mode and content of each staged map file) before it commits.
 |----------|--------|---------|---------|
 | `HARNESS_CHECK_CMD` | a shell command | `make check` | `review_with_codex.sh`: the check it runs outside the sandbox before each gate and before the close commit (test fixtures only: a decision run warns) |
 | `HARNESS_ALLOW_COMMIT` | `1` \| `force` | unset | `guard_bash.sh`: lets Claude run `git commit` for a conscious manual commit. With `1` the tree being committed should have a green record (`.git/harness-check.ok`, see below); with `force` that check is skipped and the use is logged |
+| `HARNESS_FRESH_CHECK` | any value | unset | `run_check.sh`: run the check even when the green record is of this exact tree and environment ([reuse](architecture.md#reusing-a-green-check)). Works inline, before a gate's command |
 | `HARNESS_GH` | a path | `gh` | `_issue.py`, `plan_status.py` and `issue.sh` outside the gates; the gates use `[pr] gh` |
 
 Set them for the whole Claude Code session, not inline on one command. The
@@ -795,7 +796,8 @@ fingerprint did not change during the run (a plain `make check` you run by hand
 writes nothing). `review_with_codex.sh pr`, and the PR the last close of a task
 opens, push only a committed tree (no uncommitted or untracked changes) whose
 green record matches its exact state; without one, `pr` runs that clean check
-itself and blocks if it is red.
+itself and blocks if it is red. The code, doc and close steps reuse that record, with the
+output of its run, when the tree and the environment are exactly the same.
 
 Allowed without a prompt: `make *`, `uv run *`, `./harness/review_with_codex.sh *`,
 `./harness/check.sh`.

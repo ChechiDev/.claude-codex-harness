@@ -239,6 +239,16 @@ stops because the project `Makefile` is in conflict, the human runs it as
 `origin/main`; `make parallel-update` does it too when it finds them closed, from any
 clone. `make parallel-release ABANDON=<line>` gives a line up: only the human decides it.
 
+### One green check for the same tree
+
+When the implementer stops, a hook runs the full check on its final tree (`make verify` in a
+project with its own `check`). The code gate, the close and the task-close and phase-close
+gates reuse the last green run of exactly the same tree (`reused the green record`); the
+planning gates always run it. So launch the code gate right after the implementer: a note in
+`progress/current.md` in between is a change, and the suite runs again. Only the human decides to force a run
+(`HARNESS_FRESH_CHECK=1` before the command): suggest it when a test depends on the hour,
+the network or a database, or fails now and then.
+
 ### Task flow and phases broken down whole
 
 A phase sealed with its specs (broken down whole, before the task flow) keeps
