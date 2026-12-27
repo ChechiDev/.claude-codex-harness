@@ -129,6 +129,7 @@ class Lab:
     project: Installed
     tmp: Path
     env: dict[str, str]
+    second_at: Path | None = None  # the worktree of 1.3 when it is not next to <main>
 
     @property
     def main(self) -> Path:
@@ -136,7 +137,7 @@ class Lab:
 
     @property
     def second(self) -> Path:
-        return self.main.with_name(f"{self.main.name}-{SECOND.tid}")
+        return self.second_at or self.main.with_name(f"{self.main.name}-{SECOND.tid}")
 
     @property
     def origin(self) -> Path:
@@ -237,6 +238,10 @@ class Lab:
 
 @pytest.fixture
 def lab(tmp_path: Path) -> Lab:
+    return make_lab(tmp_path)
+
+
+def make_lab(tmp_path: Path, tests: str = "isolated") -> Lab:
     """The installed project with its plan (stack, roadmap and phase gates) in origin/main."""
     project = install_project(tmp_path, "python", changelog=True)
     fake, bin_dir = tmp_path / "fake", tmp_path / "fakebin"
@@ -262,7 +267,7 @@ def lab(tmp_path: Path) -> Lab:
     lab.git(tmp_path, "init", "-q", "--bare", "-b", "main", str(origin))
     lab.git(root, "remote", "add", "origin", str(origin))
     lab.git(root, "switch", "-q", "main")
-    lab.write(root, "harness.toml", '[parallel]\ntests = "isolated"\n')
+    lab.write(root, "harness.toml", f'[parallel]\ntests = "{tests}"\n')
     stack_step(project, {**env, "CLAUDE_PROJECT_DIR": str(root)})
     lab.write(root, "docs/plan/PLAN.md", PLAN_MD)
     lab.write(root, "docs/plan/phase-01-greetings.md", PHASE_MD)

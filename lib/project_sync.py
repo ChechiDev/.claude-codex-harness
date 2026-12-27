@@ -325,6 +325,9 @@ class FieldSpec:
     options: tuple[str, ...] = ()
 
 
+CHECK_PREFIX = len("- [x] ")
+
+
 @dataclass(frozen=True)
 class Unit:
     """One phase or task as its item should be. A field missing from `values` is
@@ -343,6 +346,8 @@ class Unit:
     merged: bool = False  # a task Closed with a positive proof of its merge (any run's)
     parent: str = ""  # a subtask's task (its plan id): its card anchors the subtask's pairing
     parent_card: str = ""  # pairing only: that task's card (NO_CARD: a task with none yet)
+    # a phase's checklist: (line, done subtasks, subtasks) of each task in this checkout
+    checks: tuple[tuple[str, int, int], ...] = ()
 
 
 def field_specs(
@@ -872,7 +877,11 @@ class PlanReader:
         lines = [_check(_task_complete(t, pid), t["id"], t.get("title", "")) for t in tasks]
         body = _body(f"Phase {pid}.", lines, PHASE, pid)
         shown = item_title(PHASE, pid, title)
-        return Unit(PHASE, pid, title, shown, body, values=values, own=self.solo)
+        checks = tuple(
+            (line[CHECK_PREFIX:], sum(_harness.complete(_leaf(s, pid)) for s in own), len(own))
+            for line, own in zip(lines, (t.get("subtasks") or [] for t in tasks), strict=True)
+        )
+        return Unit(PHASE, pid, title, shown, body, values=values, own=self.solo, checks=checks)
 
 
 def _leaf(sub: dict[str, Any], pid: str) -> dict[str, Any]:
@@ -905,6 +914,38 @@ def _check(done: bool, ident: object, title: object) -> str:
 def _task_complete(task: dict[str, Any], pid: str) -> bool:
     subs = [_leaf(s, pid) for s in task.get("subtasks") or []]
     return bool(subs) and all(_harness.complete(s) for s in subs)
+
+
+def keep_advance(unit: Unit, card: Card, item: Item | None) -> tuple[Unit, bool]:
+    """A phase with what other checkouts put on its card: a task ticked there of which
+    this one sees nothing done stays ticked and counted, the count never goes down and
+    the earlier start stays. Also whether this checkout ticks a task the card lacks, or
+    counts more than it: if the card is further on in status, only its checklist and count
+    are its to change."""
+    if item is None:
+        return unit, False
+    ticked = {row[CHECK_PREFIX:] for row in item.body.splitlines() if row.startswith("- [x] ")}
+    added = any(t and done == t and line not in ticked for line, done, t in unit.checks)
+    total = sum(t for _, _, t in unit.checks)
+    kept = [(line, t) for line, done, t in unit.checks if not done and line in ticked]
+    body = unit.body
+    for line, _ in kept:
+        body = body.replace(f"- [ ] {line}\n", f"- [x] {line}\n")
+    values = dict(unit.values)
+    if total:
+        count = sum(done for _, done, _ in unit.checks) + sum(t for _, t in kept)
+        # a count the card is behind: a run that ticked but could not write it
+        added = added or 0 <= card.done < count
+        count = max(count, card.done)
+        values["Subtasks"] = f"{count}/{max(total, count)}"
+    started = [d for d in (values.get("Started"), item.values.get("started")) if d]
+    if started:
+        values["Started"] = min(str(d) for d in started)
+    mine = values.get("Status")
+    mine = mine if isinstance(mine, str) else None
+    if added and _progress_index(mine) < _progress_index(card.status):
+        values = {k: v for k, v in values.items() if k == "Subtasks"}
+    return replace(unit, body=body, values=values), added
 
 
 def item_title(level: str, plan_id: str, title: str) -> str:
@@ -2046,12 +2087,15 @@ def _progress_index(status: str | None) -> int:
     return next((i for i, s in enumerate(PROGRESS) if s.casefold() == folded), -1)
 
 
-def may_rewrite(unit: Unit, card: Card, carries: Callable[[str], bool]) -> bool:
+def may_rewrite(
+    unit: Unit, card: Card, carries: Callable[[str], bool], added: bool = False
+) -> bool:
     """The run rewrites the card: its own unit (solo, or its branch's task, when the
     card has no other branch or this checkout carries that branch's work), a task
     Closed in its checkout with its close record in the base (the card still that
     task: same plan id and branch), or a phase it sees
-    further along (status, then done subtasks; Closed included). Anything else: only
+    further along (status, then done subtasks; Closed included) or with a task the card
+    does not tick (<added>: `keep_advance` left nothing that goes back). Anything else: only
     the empty fields. A Superseded card: only its owner's plan revives it."""
     own = unit.own and (not card.branch or card.branch == unit.branch or carries(card.branch))
     if card.superseded:
@@ -2060,10 +2104,13 @@ def may_rewrite(unit: Unit, card: Card, carries: Callable[[str], bool]) -> bool:
     if own or (unit.merged and same):  # a merge never takes back a card moved elsewhere
         return True
     status = unit.values.get("Status")
+    if added:  # only a phase (keep_advance), with or without a status to write
+        return True
     if unit.level != PHASE or not isinstance(status, str):
         return False
     mine = (_progress_index(status), _done(unit.values.get("Subtasks")))
-    return mine > (_progress_index(card.status), card.done)
+    theirs = (_progress_index(card.status), card.done)
+    return mine > theirs
 
 
 @dataclass
@@ -2312,7 +2359,10 @@ class Sync:
             self._values(item, unit.plan_id, unit.values)
             self._assignee(unit, item, new=True)
             return item
-        full = may_rewrite(unit, card, self.scope.carries)
+        added = False
+        if unit.level == PHASE and not self.scope.solo:
+            unit, added = keep_advance(unit, card, self.state.items.get(card.item))
+        full = may_rewrite(unit, card, self.scope.carries, added)
         if not full and card.superseded:  # someone's Superseded stays so
             self._remember(unit, card, entry)
             return None
