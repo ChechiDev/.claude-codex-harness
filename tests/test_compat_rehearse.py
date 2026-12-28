@@ -21,6 +21,7 @@ import os
 import stat
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -38,6 +39,7 @@ LINKS = {
     ".claude/settings.json": "settings.json",
     "harness": "lib",
 }
+RULES = ".harness/WORKFLOW.md"  # the workflow copy (issue #137)
 STEPS = [
     "snapshot",
     "check-before",
@@ -156,9 +158,11 @@ def test_the_copy_is_back_after_the_rehearsal(tmp_path: Path) -> None:
     assert {p: (root / p).read_text() for p in before} == before
     assert not (root / "docs/plan/issues/README.md").exists()
     assert not (root / ".harness/templates.json").exists()
-    # declared exceptions: the backup and the exclude entry stay
+    assert not (root / RULES).exists()
+    # declared exceptions: the backup and the two exclude entries stay
     assert list((root / ".harness/migrations").iterdir())
-    assert "/.harness/migrations/" in (root / ".git/info/exclude").read_text().splitlines()
+    exclude = (root / ".git/info/exclude").read_text().splitlines()
+    assert {"/.harness/migrations/", f"/{RULES}"} <= set(exclude)
 
 
 def test_a_migration_refusal_fails_the_rehearsal(tmp_path: Path) -> None:
@@ -214,6 +218,124 @@ def test_compare_honours_only_the_declared_exceptions() -> None:
     assert mod.compare(s0, s4) != []
     s5 = {"files": {"a": "1", ".harness/templates.json": "9"}, "links": {}}
     assert mod.compare(s0, s5, allow=mod.ROLLBACK_EXCEPTIONS) != []
+
+
+# ── the workflow copy (issue #137): out of git, so the files snapshot misses it ──
+
+
+def _rehearsal(tmp_path: Path, root: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """A rehearsal of `root` in this process, its initial snapshot taken."""
+    for name, value in _env(tmp_path).items():
+        monkeypatch.setenv(name, value)
+    rehearsal = _driver_module().Rehearsal(root, "true")
+    assert rehearsal.take_snapshot()
+    return rehearsal
+
+
+def _after(rehearsal: Any, monkeypatch: pytest.MonkeyPatch, tamper: Callable[[], object]) -> None:
+    """From now on each migration command of the rehearsal is followed by `tamper`."""
+    real = rehearsal._upgrade
+
+    def upgrade(*args: str) -> tuple[int, str]:
+        result: tuple[int, str] = real(*args)
+        tamper()
+        return result
+
+    monkeypatch.setattr(rehearsal, "_upgrade", upgrade)
+
+
+def _write_rules(root: Path, text: str = "old rules\n") -> None:
+    (root / RULES).parent.mkdir(exist_ok=True)
+    (root / RULES).write_text(text)
+
+
+def test_a_dry_run_that_makes_the_workflow_copy_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _project(tmp_path)
+    (root / ".git/info/exclude").write_text(f"/{RULES}\n")
+    rehearsal = _rehearsal(tmp_path, root, monkeypatch)
+    _after(rehearsal, monkeypatch, lambda: _write_rules(root))
+    assert not rehearsal.dry_run()
+    assert RULES in rehearsal.steps[-1]["output"]
+
+
+@pytest.mark.parametrize("stale", [False, True], ids=["missing", "stale"])
+def test_an_apply_without_the_toolkits_rules_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale: bool
+) -> None:
+    root = _project(tmp_path)
+    rehearsal = _rehearsal(tmp_path, root, monkeypatch)
+    _after(rehearsal, monkeypatch, lambda: _write_rules(root) if stale else (root / RULES).unlink())
+    assert not rehearsal.apply()
+    assert f"[FAIL] {RULES}" in rehearsal.steps[-1]["output"]
+
+
+def test_a_rollback_that_leaves_the_workflow_copy_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _project(tmp_path)
+    rehearsal = _rehearsal(tmp_path, root, monkeypatch)
+    assert rehearsal.apply(), rehearsal.steps[-1]
+    _after(rehearsal, monkeypatch, lambda: _write_rules(root))
+    assert not rehearsal.rollback()
+    assert RULES in rehearsal.steps[-1]["output"]
+
+
+def test_a_rollback_may_leave_only_the_declared_exclude_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _project(tmp_path)
+    rehearsal = _rehearsal(tmp_path, root, monkeypatch)
+    assert rehearsal.apply(), rehearsal.steps[-1]
+    exclude = root / ".git/info/exclude"
+    _after(rehearsal, monkeypatch, lambda: exclude.write_text(exclude.read_text() + "/src/\n"))
+    assert not rehearsal.rollback()
+    output = rehearsal.steps[-1]["output"]
+    assert "info/exclude: added '/src/'" in output
+    assert "info/exclude: added '/.harness" not in output
+
+
+@pytest.mark.parametrize("ignored", [True, False], ids=["ignored", "visible"])
+def test_a_project_that_imported_the_copy_before_keeps_it_updated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ignored: bool
+) -> None:
+    """The rollback leaves the import, so the copy stays, equal to the toolkit's."""
+    root = _project(tmp_path)
+    (root / "CLAUDE.md").write_text(f"# Project instructions for Claude\n\n@{RULES}\n")
+    (root / ".git/info/exclude").write_text(f"/{RULES}\n" if ignored else "")
+    _write_rules(root)
+    rehearsal = _rehearsal(tmp_path, root, monkeypatch)
+    assert rehearsal.run() == "pass", rehearsal.steps[-1]
+    assert (root / RULES).read_bytes() == (TOOLKIT / "lib/WORKFLOW.md").read_bytes()
+
+
+def test_an_apply_that_leaves_the_workflow_copy_visible_to_git_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _project(tmp_path)
+    rehearsal = _rehearsal(tmp_path, root, monkeypatch)
+    exclude = root / ".git/info/exclude"
+    _after(rehearsal, monkeypatch, lambda: exclude.write_text("/.harness/migrations/\n"))
+    assert not rehearsal.apply()
+    assert f"[FAIL] {RULES}: git shows it" in rehearsal.steps[-1]["output"]
+
+
+@pytest.mark.parametrize("step", ["apply", "rollback"])
+def test_a_copy_that_nothing_imports_is_left_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    """Without a CLAUDE.md there is no import to migrate: whatever is there stays."""
+    root = _project(tmp_path)
+    (root / "CLAUDE.md").unlink()
+    (root / ".git/info/exclude").write_text(f"/{RULES}\n")
+    _write_rules(root)
+    rehearsal = _rehearsal(tmp_path, root, monkeypatch)
+    if step == "rollback":
+        assert rehearsal.apply(), rehearsal.steps[-1]
+    _after(rehearsal, monkeypatch, (root / RULES).unlink)
+    assert not getattr(rehearsal, step)()
+    assert f"{RULES}: changed" in rehearsal.steps[-1]["output"]
 
 
 # ── host command with the fake docker CLI ────────────────────────────────────

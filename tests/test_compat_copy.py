@@ -46,6 +46,9 @@ def _repo(tmp_path: Path, toolkit: Path, *, install: str = "", per_skill: bool =
     _git(repo, "init", "-q", "-b", "main")
     _git(repo, "config", "user.email", "dev@example.com")
     _git(repo, "config", "user.name", "dev")
+    # Recent git leaves its maintenance running after the commit: its lock file comes and
+    # goes in .git/objects while a test compares two states of the repo.
+    _git(repo, "config", "maintenance.auto", "false")
     (root / "harness").symlink_to(toolkit / "lib")
     for name in ("agents", "codex"):
         (root / ".claude" / name).symlink_to(toolkit / name)
