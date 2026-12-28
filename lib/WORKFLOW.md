@@ -288,7 +288,7 @@ waits: there are still two lines. `next` and `backlog` wait for the end of the p
 ### One green check for the same tree
 
 When the implementer stops, a hook runs the full check on its final tree (`make verify` in a
-project with its own `check`). The code gate, the close and the task-close and phase-close
+project with its own `check`; in a tiered suite, the partial check). The code gate, the close and the task-close and phase-close
 gates reuse the last green run of exactly the same tree (`reused the green record`); the
 planning gates always run it. So launch the code gate right after the implementer: a note in
 `progress/current.md` in between is a change, and the suite runs again. Only the human decides to force a run
@@ -322,6 +322,12 @@ code gate, doc, close). Without that line every step runs the full suite, as alw
   it needs the full suite, so never skip the red task-close. Commit or remove loose changes
   first: a red check over uncommitted files (`progress/` apart), one with no failed test, or a
   run with no verdict does not count, and `make status` asks for the task-close again.
+
+**Partial check only, for the implementer** of a project whose `Makefile` declares
+`TEST_FILES`: it verifies with `bash harness/run_check.sh --subset <N.M.K>` (lint and types run
+whole in it) and never runs `make test`, `make verify`, `make check`, `make test-integration`,
+`make test-e2e` or pytest without naming test files, whatever a spec, brief, checklist or
+skill says. Without `TEST_FILES` nothing changes.
 
 ### Task flow and phases broken down whole
 

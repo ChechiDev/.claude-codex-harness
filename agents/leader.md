@@ -301,6 +301,9 @@ corresponding gate approves again.
      under a confirmed marker).
 3. **Implementation.** Launch `subagent_type: "implementer"` for that subtask.
    It writes `progress/impl_<N.M.K>.md` and returns a reference.
+   **Partial check only** where the `Makefile` declares `TEST_FILES`: your brief never asks for
+   `make test`, `make verify`, `make check` or a full run of the tests, only for
+   `bash harness/run_check.sh --subset <N.M.K>`.
 4. **Code gate — Codex.** `./harness/review_with_codex.sh code <N.M.K>`:
    - `CHANGES_REQUESTED` → back to the implementer with `progress/review_<N.M.K>.md`
      (after the 2nd rejection in a row, see "Model routing").

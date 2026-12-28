@@ -1,6 +1,6 @@
 ---
 name: implement
-description: "Claude only: Trigger: implement subtask, start implementation, code, subtask N.M.K. Implementation loop: read the subtask, test-first, code, make verify, write the impl report."
+description: "Claude only: Trigger: implement subtask, start implementation, code, subtask N.M.K. Implementation loop: read the subtask, test-first, code, verify, write the impl report."
 license: Apache-2.0
 metadata:
   author: "chechidev"
@@ -44,9 +44,14 @@ C projects follow the C conventions (C11, warning-clean compile, explicit error/
 2. **Write the unit test** in `tests/unit/` and run it: it must **fail**. If it already
    passes, the behavior exists → stop, report `blocked`.
 3. **Implement** in the declared `files:` only.
-4. **Verify**: `make verify` (lint + type + tests: acceptance and unit), or `bash
-   harness/run_check.sh --subset <N.M.K>` where the `Makefile` declares `TEST_FILES` (only
-   the tests of the task and the touched ones). Fix until green; refactor while green.
+4. **Verify**: `make verify` (lint + type + tests: acceptance and unit). Without `TEST_FILES`
+   in the `Makefile` only; a tiered suite has the rule below. Fix until green; refactor while
+   green.
+
+   **Partial check only (the `Makefile` declares `TEST_FILES`).** Run `bash
+   harness/run_check.sh --subset <N.M.K>` (lint and types whole, the tests of the task and the
+   touched ones). You never run `make test`, `make verify`, `make check` or pytest without naming
+   test files, whatever another document or the brief says.
 5. **Report**: write `progress/impl_<N.M.K>.md` with the files touched, the decisions
    taken (non-obvious choices, discarded alternatives) and the real output of step 4.
 6. **Reply** to the leader with the Output Format and return control.
@@ -70,7 +75,7 @@ Never return the diff in chat.
 Write the reason in `progress/current.md` and reply `blocked` when:
 - The spec is ambiguous and cannot be resolved from the subtask text alone.
 - Implementing it requires files not listed in `files:`.
-- An acceptance test looks wrong, or `make verify` fails for an out-of-scope reason.
+- An acceptance test looks wrong, or the check of step 4 fails for an out-of-scope reason.
 - A dependency (another subtask) is not yet `done`.
 
 Never guess. Never expand scope.

@@ -404,3 +404,96 @@ def test_gate_prompt_names_the_routed_role_file(
     assert len(lines) == 1, prompt.read_text()
     assert lines[0].endswith(f"/codex/{role}"), lines[0]
     assert all(other not in lines[0] for other in ("documenter.md", "claude-planner.md"))
+
+
+# ── tiered suite: an implementer never runs the full suite ────────────────────
+
+IMPLEMENTER_DOCS = [IMPLEMENTER, IMPLEMENT, TOOLKIT / "lib" / "WORKFLOW.md"]
+PARTIAL_ONLY = "Partial check only"
+FORBIDDEN_IN_TIERED = ("`make test`", "`make verify`", "`make check`", "pytest")
+
+
+def _partial_only_rule(doc: Path) -> str:
+    """The paragraph that states the rule, on one line."""
+    for block in doc.read_text().split("\n\n"):
+        if PARTIAL_ONLY in block:
+            return " ".join(block.split())
+    raise AssertionError(f"{doc.name} has no '{PARTIAL_ONLY}' rule")
+
+
+@pytest.mark.parametrize("doc", IMPLEMENTER_DOCS, ids=lambda p: p.stem)
+def test_tiered_implementer_runs_only_the_partial_check(doc: Path) -> None:
+    rule = _partial_only_rule(doc)
+    for word in ("TEST_FILES", "harness/run_check.sh --subset <N.M.K>", "never"):
+        assert word in rule, f"{doc.name} lacks {word!r}"
+    for command in FORBIDDEN_IN_TIERED:
+        assert command in rule, f"{doc.name} does not forbid {command}"
+    assert "naming" in rule, f"{doc.name}: pytest only naming test files"
+    assert "lint and types" in rule
+    # It wins over any other source of `make verify` (specs, CHECKPOINTS, AGENTS.md…).
+    assert "whatever" in rule
+
+
+@pytest.mark.parametrize("doc", [IMPLEMENTER, IMPLEMENT], ids=lambda p: p.stem)
+def test_full_verify_is_only_for_a_suite_that_is_not_tiered(doc: Path) -> None:
+    for line in doc.read_text().splitlines():
+        if line.startswith(("4. Run `make verify`", "4. **Verify**")):
+            assert "Without `TEST_FILES`" in line, line
+            return
+    raise AssertionError("no verify step")
+
+
+def test_leader_never_briefs_the_implementer_to_run_the_full_suite() -> None:
+    rule = _partial_only_rule(LEADER)
+    for word in ("TEST_FILES", "brief", "never", "`make test`", "--subset <N.M.K>"):
+        assert word in rule, word
+
+
+@pytest.mark.parametrize("tset", TEMPLATE_SETS[:1])
+def test_checkpoints_verify_box_is_the_partial_check_in_a_tiered_suite(tset: str) -> None:
+    text = " ".join((TOOLKIT / tset / "CHECKPOINTS.md").read_text().split())
+    assert "`make verify` green" in text
+    assert "`TEST_FILES`" in text and "--subset <N.M.K>" in text
+
+
+def _red_stop(root: Path, select_exit: int) -> tuple[str, list[str]]:
+    """The implementer's Stop hook on a red tree whose `check` is the project's own."""
+    [line] = [ln.strip() for ln in IMPLEMENTER.read_text().splitlines() if "command: '" in ln]
+    command = line.removeprefix("command: '").removesuffix("'").replace("''", "'")
+    (root / "harness").mkdir()
+    (root / "harness" / "run_check.sh").write_text(
+        'echo "run_check $*" >>ran\n[ "$1" = --covers-verify ] && exit 1\nexit 1\n'
+    )
+    (root / "harness" / "_test_select.py").write_text(
+        f"import sys\nraise SystemExit({{'on': {select_exit}}}.get(sys.argv[1], 0))\n"
+    )
+    (root / "Makefile").write_text("verify:\n\t@echo verify >>ran\n\t@false\n")
+    res = subprocess.run(
+        ["sh", "-c", command],
+        input=json.dumps({"stop_hook_active": False}),
+        env={**os.environ, "CLAUDE_PROJECT_DIR": str(root)},
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert res.returncode == 2, res.stderr
+    return res.stderr, (root / "ran").read_text().splitlines()
+
+
+def test_stop_hook_never_runs_make_verify_in_a_tiered_suite(tmp_path: Path) -> None:
+    err, ran = _red_stop(tmp_path, select_exit=0)
+    assert ran == ["run_check --covers-verify", "run_check --subset current"]
+    assert "never make test, make verify or make check" in err
+
+
+def test_stop_hook_is_unchanged_without_a_tiered_suite(tmp_path: Path) -> None:
+    err, ran = _red_stop(tmp_path, select_exit=4)
+    assert ran == ["run_check --covers-verify", "verify"]
+    assert err.startswith("make verify is red;")
+    assert "TEST_FILES" not in err and "--subset" not in err
+
+
+def test_stop_hook_keeps_make_verify_when_the_tiered_suite_is_in_doubt(tmp_path: Path) -> None:
+    # `active` says "may" (a dynamic include) where `on` says no: not a tiered suite.
+    _, ran = _red_stop(tmp_path, select_exit=1)
+    assert ran == ["run_check --covers-verify", "verify"]
