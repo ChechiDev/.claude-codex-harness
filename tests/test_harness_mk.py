@@ -211,11 +211,202 @@ def test_issue_targets_call_the_issue_script(tmp_path: Path) -> None:
         res = subprocess.run(["make", "-n", *args], cwd=root, text=True, capture_output=True)
         return res.stdout + res.stderr
 
-    assert "harness/issue.sh queue 14 now" in dry("issue", "N=14", "PRIORITY=now")
-    assert "harness/issue.sh queue 14 next" in dry("issue", "N=14")
-    assert "harness/issue.sh start 14" in dry("issue-start", "N=14")
+    assert "harness/issue.sh queue '14' 'now'" in dry("issue", "N=14", "PRIORITY=now")
+    assert "harness/issue.sh queue '14' 'next'" in dry("issue", "N=14")
+    assert "harness/issue.sh start '14'" in dry("issue-start", "N=14")
     assert "harness/issue.sh new" in dry("issue-new")
     assert "N=<issue number> is required" in dry("issue")
+
+
+# ── command-line variables never run as Make or shell code (issue #135) ──────
+
+# Each one creates `hacked` if Make or the shell runs it.
+INJECTIONS = (
+    "$(shell touch hacked)",
+    "${shell touch hacked}",
+    "$$(touch hacked)",
+    "$(touch hacked)",
+    "`touch hacked`",
+    "14; touch hacked",
+    "14 && touch hacked",
+    "14\ntouch hacked",
+    "14' ; touch hacked ; '",
+    '14" ; touch hacked ; "',
+)
+BAD_NUMBERS = ("14 15", " 14", "14 ", "14\n", " ", "-14", "+14", "1.4", "0x1", "#14", "14a", "%")
+UNICODE_DIGITS = ("\u00b2", "\uff11\uff14", "\u0661")  # str.isdigit() takes them
+BAD_PRIORITIES = (
+    "high",
+    "NOW",
+    "now next",
+    "nownow",
+    "now ",
+    " now",
+    "x xnowx",
+    "nowx ",
+    "nextx ",
+    "x now",
+    "no",
+    "nowbacklog",
+    "n%",
+    "%",
+    " ",
+)
+
+
+def _issue_project(tmp_path: Path) -> Path:
+    """A project whose issue.sh only records its arguments, one per line."""
+    root = tmp_path / "proj"
+    (root / "harness").mkdir(parents=True)
+    (root / "Makefile").write_text("verify:\n\t@true\ninclude harness/harness.mk\n")
+    (root / "harness/harness.mk").symlink_to(TOOLKIT / "lib/harness.mk")
+    script = root / "harness/issue.sh"
+    script.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" > called\n")
+    script.chmod(0o755)
+    return root
+
+
+def _make_in(
+    root: Path, *args: str, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    names = ("N", "PRIORITY", "HARNESS_HOME", "MAKEFLAGS", "MAKELEVEL")
+    base = {k: v for k, v in human_env().items() if k not in names}
+    return subprocess.run(
+        ["make", *args], cwd=root, text=True, capture_output=True, env={**base, **(env or {})}
+    )
+
+
+def _refused(root: Path, res: subprocess.CompletedProcess[str], text: str) -> None:
+    assert not (root / "hacked").exists(), res.stdout + res.stderr
+    assert not (root / "called").exists(), (root / "called").read_text()
+    assert res.returncode == 2 and text in res.stderr, res.stdout + res.stderr
+
+
+@pytest.mark.parametrize("target", ["issue", "issue-start"])
+@pytest.mark.parametrize("value", [*INJECTIONS, *BAD_NUMBERS, *UNICODE_DIGITS])
+def test_issue_targets_refuse_a_number_that_is_not_digits(
+    tmp_path: Path, value: str, target: str
+) -> None:
+    root = _issue_project(tmp_path)
+    _refused(root, _make_in(root, target, env={"N": value}), f"make {target}: N must be")
+    if not value.startswith(" "):  # make drops the blanks after the `=` of its command line
+        _refused(root, _make_in(root, target, f"N={value}"), f"make {target}: N must be")
+
+
+@pytest.mark.parametrize("target", ["issue", "issue-start"])
+@pytest.mark.parametrize("args", [(), ("N=",)])
+def test_issue_targets_need_a_number(tmp_path: Path, target: str, args: tuple[str, ...]) -> None:
+    root = _issue_project(tmp_path)
+    _refused(root, _make_in(root, target, *args), f"make {target}: N=<issue number> is required")
+
+
+@pytest.mark.parametrize("value", [*INJECTIONS, *BAD_PRIORITIES])
+def test_issue_refuses_an_unknown_priority(tmp_path: Path, value: str) -> None:
+    root = _issue_project(tmp_path)
+    res = _make_in(root, "issue", "N=14", env={"PRIORITY": value})
+    _refused(root, res, "make issue: PRIORITY must be now|next|backlog")
+    if not value.startswith(" "):
+        res = _make_in(root, "issue", "N=14", f"PRIORITY={value}")
+        _refused(root, res, "make issue: PRIORITY must be now|next|backlog")
+
+
+@pytest.mark.parametrize("target", ["issue-start", "issue-new"])
+def test_an_unused_variable_of_the_lane_is_not_expanded(tmp_path: Path, target: str) -> None:
+    """make expands the variables of its command line to export them to a recipe."""
+    root = _issue_project(tmp_path)
+    number = "$(shell touch hacked)" if target == "issue-new" else "14"
+    res = _make_in(root, target, f"N={number}", "PRIORITY=$(shell touch hacked)")
+    assert res.returncode == 0, res.stderr
+    assert (root / "called").exists() and not (root / "hacked").exists()
+
+
+@pytest.mark.parametrize(
+    ("args", "called"),
+    [
+        (("issue", "N=14"), ["queue", "14", "next"]),
+        (("issue", "N=14", "PRIORITY="), ["queue", "14", "next"]),
+        (("issue", "N=14", "PRIORITY=now"), ["queue", "14", "now"]),
+        (("issue", "N=14", "PRIORITY=next"), ["queue", "14", "next"]),
+        (("issue", "N=1234567890", "PRIORITY=backlog"), ["queue", "1234567890", "backlog"]),
+        (("issue-start", "N=14"), ["start", "14"]),
+        (("issue-new",), ["new"]),
+    ],
+)
+def test_issue_targets_pass_valid_values(
+    tmp_path: Path, args: tuple[str, ...], called: list[str]
+) -> None:
+    root = _issue_project(tmp_path)
+    res = _make_in(root, *args)
+    assert res.returncode == 0, res.stderr
+    assert (root / "called").read_text().splitlines() == called
+
+
+@pytest.mark.parametrize("line", ["export", ".EXPORT_ALL_VARIABLES:"])
+def test_a_project_that_exports_every_variable_still_works(tmp_path: Path, line: str) -> None:
+    """make expands what it exports: the checks of N must not run for other targets."""
+    root = _issue_project(tmp_path)
+    (root / "Makefile").write_text(line + "\n" + (root / "Makefile").read_text())
+    res = _make_in(root, "verify")
+    assert res.returncode == 0, res.stderr
+    assert _make_in(root, "issue", "N=14").returncode == 0
+    assert (root / "called").read_text().splitlines() == ["queue", "14", "next"]
+
+
+def test_a_value_the_project_makefile_computes_stays_as_it_was(tmp_path: Path) -> None:
+    root = _issue_project(tmp_path)
+    own = (
+        "WAIT = 30\nHARNESS_CHECK_LOCK_TIMEOUT = $(WAIT)\n"
+        "N = $(error this project needs N)\nPRIORITY = $(if $(filter issue,$@),now,next)\n"
+    )
+    (root / "Makefile").write_text(own + (root / "Makefile").read_text())
+    res = _make_in(root, "verify")  # nothing of the issue targets is expanded here
+    assert res.returncode == 0, res.stderr
+    assert _make_in(root, "issue", "N=14").returncode == 0
+    assert (root / "called").read_text().splitlines() == ["queue", "14", "now"]
+    database = _make_in(root, "-pn", "__harness_none__").stdout
+    assert "\nHARNESS_CHECK_LOCK_TIMEOUT = $(WAIT)\n" in database
+
+
+def test_a_project_priority_may_use_any_variable_name(tmp_path: Path) -> None:
+    root = _issue_project(tmp_path)
+    own = "p = backlog\nPRIORITY = $(p)\n"
+    (root / "Makefile").write_text(own + (root / "Makefile").read_text())
+    assert _make_in(root, "issue", "N=14").returncode == 0
+    assert (root / "called").read_text().splitlines() == ["queue", "14", "backlog"]
+
+
+def test_a_project_value_that_uses_a_typed_one_does_not_run_it(tmp_path: Path) -> None:
+    root = _issue_project(tmp_path)
+    own = "N = $(if $(filter now,$(PRIORITY)),14,15)\n"
+    (root / "Makefile").write_text(own + (root / "Makefile").read_text())
+    res = _make_in(root, "issue", "PRIORITY=$(shell touch hacked)now")
+    _refused(root, res, "make issue: PRIORITY must be now|next|backlog")
+
+
+@pytest.mark.parametrize("source", ["command line", "environment"])
+@pytest.mark.parametrize("value", INJECTIONS)
+def test_harness_link_takes_the_toolkit_path_literally(
+    tmp_path: Path, value: str, source: str
+) -> None:
+    root = _issue_project(tmp_path)
+    if source == "command line":
+        res = _make_in(root, "harness-link", f"HARNESS_HOME={value}")
+    else:
+        res = _make_in(root, "harness-link", env={"HARNESS_HOME": value})
+    assert res.returncode == 2, res.stdout + res.stderr
+    assert not (root / "hacked").exists(), res.stdout + res.stderr
+    said = "a value has a newline" if "\n" in value else f"no harness toolkit at {value}:"
+    assert said in res.stderr
+
+
+def test_harness_link_runs_a_toolkit_with_quotes_in_its_path(tmp_path: Path) -> None:
+    root = _issue_project(tmp_path)
+    toolkit = tmp_path / "it's a $HOME `x`"
+    toolkit.mkdir()
+    (toolkit / "install.sh").write_text('printf \'%s\\n\' "$@" > "$1/called"\n')
+    res = _make_in(root, "harness-link", f"HARNESS_HOME={toolkit}")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert (root / "called").read_text().splitlines() == [str(root), "--link"]
 
 
 @pytest.mark.parametrize("template", TEMPLATES)

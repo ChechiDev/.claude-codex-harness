@@ -176,6 +176,23 @@ def test_check_times_out_with_a_clear_error(proj: Path) -> None:
     assert not (proj / "run.log").exists()
 
 
+@pytest.mark.e2e
+@pytest.mark.parametrize("source", ["command line", "environment"])
+@pytest.mark.parametrize(
+    "value", ["$(shell touch hacked)", '1"; touch hacked; "', "`touch hacked`"]
+)
+def test_the_timeout_never_runs_as_code(proj: Path, value: str, source: str) -> None:
+    """Issue #135: a value that is not a number is a red check, not a command."""
+    var = "HARNESS_CHECK_LOCK_TIMEOUT"
+    args, env = ([f"{var}={value}"], {}) if source == "command line" else ([], {var: value})
+    res = subprocess.run(
+        ["make", "check", *args], cwd=proj, env=_env(**env), text=True, capture_output=True
+    )
+    assert not (proj / "hacked").exists(), res.stdout + res.stderr
+    assert res.returncode != 0 and f"{var}-must-be-a-number" in res.stderr, res.stderr
+    assert not (proj / "run.log").exists()
+
+
 @pytest.mark.parametrize("held", ["", "1"])
 def test_stop_hook_never_takes_the_lock_nor_blocks(proj: Path, held: str) -> None:
     """#55: with the lock held (and even a stray HARNESS_CHECK_LOCK_HELD) the Stop
