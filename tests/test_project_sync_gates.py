@@ -465,7 +465,7 @@ def _wrapper() -> str:
     """project_sync_due / project_sync_after, cut from the gate script as they are."""
     text = GATE_SCRIPT.read_text()
     start = text.index("PROJECT_SYNC_BUDGET=")
-    end = text.index("\n}\n", text.index("project_sync_after() {")) + 3
+    end = text.index("\n}\n", text.index("project_sync_after_close() {")) + 3
     return text[start:end]
 
 
@@ -499,6 +499,8 @@ def _bash(tmp: Path, body: str, rc: int = 0, toml: str = PROJECT_TOML) -> Any:
         (("task", "1.1", "TASK_APPROVED", "TASK_APPROVED"), True),
         (("phase", "01", "PHASE_APPROVED", "PHASE_APPROVED"), True),
         (("roadmap", "roadmap", "ROADMAP_APPROVED", "ROADMAP_APPROVED"), True),
+        (("close", "1.1.1", "", ""), True),
+        (("close", "ISS-3.1", "", ""), False),
         (("plan", "1.1.1", "CHANGES_REQUESTED", "PLAN_APPROVED"), False),
         (("phase", "01", "CHANGES_REQUESTED", "PHASE_APPROVED"), False),
         (("code", "ISS-3.1", "APPROVED", ""), False),
@@ -548,6 +550,55 @@ def test_the_gate_script_calls_it_only_after_the_final_verdict() -> None:
     )
     assert text.index('attempt_end "$STEP" "$ID" ok "$TOKEN"') < call
     assert text.count("project_sync_after;") == 1
+
+
+def test_every_close_runs_the_mirror_after_its_pr_step() -> None:
+    """Both ways a subtask closes (the doc gate, `close` again): after the close commit
+    and the PR step, which needs a clean tree and gives the card its PR."""
+    text = GATE_SCRIPT.read_text()
+    pr, mirror = 'open_pr_if_due "$1"', 'project_sync_after_close "$1"'
+    retry = text.index("  close)   [ -n")
+    assert text.index(pr, retry) < text.index(mirror, retry) < text.index("exit 0", retry)
+    doc = text.index('  close_attempt "$ID" || exit 1')
+    mirror = 'project_sync_after_close "$ID"'
+    assert text.index('open_pr_if_due "$ID"', doc) < text.index(mirror, doc)
+    assert text.index(mirror, doc) < text.index("exit 0", doc)
+
+
+@pytest.mark.parametrize(
+    ("sid", "rc", "ran"), [("1.1.1", 0, True), ("1.1.1", 1, True), ("ISS-3.1", 0, False)]
+)
+def test_the_mirror_after_a_close_never_changes_its_exit(
+    tmp_path: Path, sid: str, rc: int, ran: bool
+) -> None:
+    (tmp_path / "work").mkdir()
+    _init_git(tmp_path / "work")
+    res = _bash(tmp_path, f'project_sync_after_close {sid}; echo "after=$?"', rc=rc)
+    assert "after=0" in res.stdout, res.stdout + res.stderr
+    assert (tmp_path / "work" / "ran").exists() is ran
+
+
+@pytest.mark.parametrize("name", [f"{ITEM}.json", ".gitignore"])
+def test_a_map_committed_by_an_old_release_waits_for_the_next_gate(
+    tmp_path: Path, name: str
+) -> None:
+    """Its files are tracked: written after the close they would leave the tree dirty,
+    and a PR step to retry refuses that."""
+    work = tmp_path / "work"
+    (work / MAP_DIR).mkdir(parents=True)
+    _init_git(work)
+    (work / MAP_DIR / name).write_text(json.dumps(ENTRY))
+    _git(work, "add", "-f", ".")
+    _git(work, "commit", "-qm", "map")
+    res = _bash(tmp_path, 'project_sync_after_close 1.1.1; echo "after=$?"')
+    assert "after=0" in res.stdout and not (work / "ran").exists()
+
+
+def test_a_map_git_cannot_list_waits_with_a_warning(tmp_path: Path) -> None:
+    body = 'git() { return 128; }; project_sync_after_close 1.1.1; echo "after=$?"'
+    res = _bash(tmp_path, body)
+    assert "after=0" in res.stdout and not (tmp_path / "work" / "ran").exists()
+    assert "[WARN]" in res.stderr and "make project-sync" in res.stderr
 
 
 def test_a_hangup_during_the_mirror_keeps_the_gate_exit_code(tmp_path: Path) -> None:

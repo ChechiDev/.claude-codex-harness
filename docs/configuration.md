@@ -421,6 +421,32 @@ after a failure half way), `--timeout`, `-v`. Steps in
 Issues of the issues lane (and their `ISS-<n>.<k>` subtasks) are not mirrored (they
 already are GitHub issues).
 
+**The card's text** (tasks and subtasks; a phase keeps its checklist). Written by the
+sync from the repository, 0 tokens:
+
+| Part | From |
+|---|---|
+| What it does | `- plain:` in the spec (a task: in its section of the phase file); without it, the first paragraph of `## Description` (a task: its `goal:`) |
+| Done when | `- done_when:`; without it, the acceptance criteria (subtasks) |
+| How to try it | `- try_it:`; without it, the paths of the acceptance tests |
+| Files | `files:` (a task: every subtask's), each with its link |
+| Depends on, Unblocks | `depends:`, both ways (a task: through its subtasks) |
+| How it went | `progress/review_history/`: how often Codex asked for changes, and the first reason of each of the last 5 (one sentence, from the verdict's `## Summary`) |
+| Links | the close commit (`[N.M.K]`), the PR, `docs/reference/<spec name>.md` |
+| Layer, Risk | the plan's `layer:`; the rating its gates use (a task: the highest) |
+| Changelog | a task: its fragment, or its lines once in `CHANGELOG.md`; a subtask: its declaration. Only with the changelog activated |
+
+claude-planner writes the three plain fields (one line each) when it plans new work in a
+project with `[project]`. They are optional, no check requires them, and a spec sealed
+without them is never edited for it. Links point to the web address of `origin` (no
+credential in it is ever copied; a local path or an ssh host alias gives no links),
+pinned to the close commit, and only when this clone knows that `origin` has it: until
+the task's branch is pushed a closed subtask shows plain paths. A file of an open
+subtask links to the base branch when it already exists there. A *Planned* card from an
+earlier release gets its text from any clone's sync, unless somebody edited it; a started one from its owner's; a
+*Closed* one is not rewritten by another clone only because its *Unblocks* or
+*Changelog* line would differ, nor by one that does not hold all of the base's work.
+
 **Order.** The Project lists each phase, then its tasks, and under each task its
 subtasks, in the plan's order (`01`, `1.1`, `1.1.1`, `1.1.2`, `1.2`, `1.2.1`…): the
 order a view without a sort shows (a view sorted or grouped by hand keeps its own).
@@ -482,7 +508,7 @@ the web):
 A phase: the same with its phase-close gate; *Closed* once every task is Closed.
 A subtask: *Planned* (pending, blocked, or an unapproved baseline) · *In progress* ·
 *Done* (complete: done, or an approved baseline) · *Closed* once its task is.
-*Superseded*: an item the plan no longer has.
+*Superseded*: an item the plan no longer has (a planned subtask's is deleted instead).
 
 **Assignees.** GitHub's built-in field, on the drafts of tasks and subtasks (phases
 and items that are not drafts are never touched; a subtask follows its task's rule,
@@ -519,8 +545,8 @@ only with a card under its own task's card (the `parent=` of its marker: the car
 item id, which no renumbering, rename or cut-short run changes), and a subtask of a
 task that gets a new card takes no card at all: two tasks' subtasks often share a
 title (`Tests`), and a renumbering can hand one task's subtask id to another task.
-A subtask moved to another task is new work there (a new card; the old one turns
-*Superseded* by the usual rule). A subtask whose task is ambiguous (the WARN above) is left
+A subtask moved to another task is new work there (a new card; the old one is deleted or
+turns *Superseded* by the usual rule). A subtask whose task is ambiguous (the WARN above) is left
 alone too, and so are the cards under that task's candidate cards (none is paired,
 created nor superseded until you fix the extra task card). A subtask card whose marker
 is gone (a draft turned into an issue: only its *Level* and *Plan ID* remain) is never
@@ -562,7 +588,42 @@ until you delete one; a field filled from an older view in that instant is set r
 by the owner's next sync. A rewrite writes *Subtasks* and then *Status* last, so a run
 cut short is finished by the next one.
 
-**Re-plans.** A card no plan unit takes becomes *Superseded* (never deleted; the unit,
+**Dropped subtasks are deleted.** The card of a planned subtask that no plan unit takes
+leaves the Project (`gh project item-delete`). Phases and tasks never do. A deletion
+cannot be undone, so all of this must hold; short of it the card follows the *Superseded*
+rule below, and a later sync looks again (a git command that fails is never a proof):
+
+- **nobody worked on it or touched it**: Status empty or *Planned* (or *Superseded* by
+  this same clone while it was so); no Gate, Rounds, PR, Started nor Finished; still a
+  draft (one turned into an issue may have comments), not archived; no assignee; no value
+  in a field the mirror does not write on a subtask here; title, text and field values
+  exactly as this clone's sync last left them
+  (their fingerprint is in the map). It is read again right before: any change since, and
+  it stays.
+- **the approved plan dropped it**: roadmap, phase and task seals present and matching
+  `docs/plan/` as it is on disk (a half-written, unapproved or emptied plan deletes
+  nothing; nor does a phase left without tasks, nor any plan while a plan gate is open), and the base's plan has no subtask of that title, under any number (while it
+  does, the other clones would create it again: it waits for the merge).
+- **this checkout is up to date**: the base is `origin`'s tip and, on the task's own
+  branch, `origin` has nothing of that branch missing here (`git ls-remote`; no answer: no
+  deletion).
+- **git shows the drop**: on the task's own branch, this checkout's history had the
+  subtask, or no commit anywhere did (planned and dropped before the first close). From any
+  other branch, the base's history had it, and its task is *Closed*, or not started and
+  with no work on its branch. Either way the task's branch is not on `origin`, or its plan
+  there no longer has the subtask (push the re-plan first).
+- this clone had the card in its map. Outside a git repository, or in a shallow clone,
+  nothing is deleted. A subtask an earlier release left *Superseded* has no fingerprint:
+  it stays, delete it by hand if you do not want it.
+
+A refusal by GitHub is a WARN. So that no clone brings it back, a missing subtask card
+under a task that has its card is not created by a run whose plan may be behind: `origin`
+has newer work of its branch (its own task) or of the base, or does not answer, or the
+base or the task's branch once had that subtask and no longer does, or that branch had a PR
+and is gone
+(`[SKIP] project-sync: 1.2.3 has no card and gets none from here…`).
+
+**Re-plans.** Any other card no plan unit takes becomes *Superseded* (the unit,
 if any, gets a new card) only when this clone had it in its map and either it is the
 run's own task (the branch in the card's marker is the run's), or the base's plan
 (`git show <base>:feature_list.json`, read whole) has no unit of that level with its
@@ -582,7 +643,7 @@ new card of another branch's re-plan is never touched. Outside a git repository,
 of this clone's map that no unit takes is superseded.
 
 **The map is local.** `progress/project_items/<item>.json` (one file per item) is
-each clone's own memory of what it paired, used only for the supersede rule above: the
+each clone's own memory of what it paired, used only for the two rules above: the
 directory ignores itself in git (project-sync writes `progress/project_items/.gitignore`
 with `*` on every run that writes, and replaces it atomically when it holds anything
 else; a directory there stops the sync), so you never edit your `.gitignore` and the close never sees it. Only
@@ -653,10 +714,13 @@ cannot be created by gh: create the option by hand or rename the Area.
 **Run by the gates.** With `[project]`, `review_with_codex.sh` runs it itself (the
 script, never a model) once a gate's verdict is final, recorded and sealed: after an
 approved roadmap, phase, task or subtask plan gate, after every code verdict
-(`APPROVED` or `CHANGES_REQUESTED`: the Gate and Rounds fields follow) and after every
+(`APPROVED` or `CHANGES_REQUESTED`: the Gate and Rounds fields follow), after every
+subtask close (once its commit and its PR step are done, so the card gets its *Done*, its
+links and its PR) and after every
 task-close and phase-close verdict. Never for the issues lane (its issues are not
-mirrored), the stack and releases gates, a rejected planning gate, the close (its PR
-step needs a clean tree) nor manual mode (no verdict is final in that run: run `make
+mirrored), the stack and releases gates, a rejected planning gate, a close in a project
+that still has a committed map (below: writing it would dirty the tree for a `pr` retry;
+the next gate syncs) nor manual mode (no verdict is final in that run: run `make
 project-sync` after recording it). It runs as `project_sync.py --gate --budget 120`:
 
 - a WARN at most: a failure, a timeout or another run in progress prints

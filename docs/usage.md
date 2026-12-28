@@ -700,6 +700,15 @@ step, with a test Project first:
    task has its fragment. Details in
    [configuration](configuration.md#github-project-mirror-harnesstoml-project).
 
+**What a card says.** Open a task or a subtask in the Project and its text tells, without
+jargon, what it does and what for, when it is done and how to try it; then its files
+(each with its link), what it depends on and what it unblocks, how often Codex asked for
+changes and why, the links to its commit, PR and reference doc, its layer and risk, and
+its changelog line. claude-planner writes the plain words in the plan when it plans the
+work (`- plain:`, `- done_when:`, `- try_it:`); specs approved before that are not
+touched, their cards use their goal, description and criteria. Links appear once the
+work is on GitHub (after the push): before, they would lead nowhere.
+
 A Project mirrored before subtasks were rows: its *Level* field lacks `Subtask`, and
 the sync warns and mirrors phases and tasks only until you add it in the web (once):
 open the Project, `⋯` (top right) > *Settings* > *Level* (under *Custom fields*) >
@@ -710,8 +719,13 @@ options itself.
 A project already under way works the same: the first run rebuilds every item from
 the plan, `progress/` (verdicts, review rounds) and git (close commits, branches,
 merges). After a re-plan, run it again: renumbered tasks keep their items (paired by
-PR, title, then branch) and what the plan dropped turns *Superseded* (in a team,
-only under the conditions below).
+PR, title, then branch). A planned subtask that the plan dropped disappears from the
+Project (its card is deleted, no trace kept); a phase, a task or a subtask that somebody
+had started or touched by hand turns *Superseded* instead (in a team, only under the
+conditions below). A deletion cannot be undone, so in doubt (a checkout behind `origin`,
+a re-plan not approved or not pushed yet, the subtask still in the base) the card stays
+*Superseded* and a later sync deletes it once the doubt is gone. Cards that were already
+*Superseded* before this release stay: delete them by hand.
 
 **A team** (two or more people, each in their own clone and on their own task
 branch, one Project): every clone's gates sync, and none moves another person's work
@@ -725,7 +739,9 @@ back.
   branch`) is nobody's own: its card waits for the merge.
 - A re-plan on your branch renumbers or renames only your own task's card; new tasks
   get their cards at once. A card turns *Superseded* only if it is your own task's,
-  or once the base's plan dropped it and nobody started it.
+  or once the base's plan dropped it and nobody started it. The same goes for a deleted
+  subtask, and a clone whose plan is behind does not create its card again
+  (`[SKIP] project-sync: 1.2.3 has no card and gets none from here…`: fetch and merge).
 - Two cards for one task (two clones created it at the same instant: GitHub has no
   lock): a `[WARN]` names them and both are left alone. Delete the extra one in the
   Project.
@@ -734,8 +750,8 @@ back.
   once and commit.
 
 From then on the gates run it themselves after each final verdict (an approved plan,
-every code verdict, every task-close and phase-close), within 120 s and as a WARN at
-most: a failure never changes a gate. If a gate prints `[WARN] project-sync: … run
+every code verdict, every task-close and phase-close) and after every subtask close,
+within 120 s and as a WARN at most: a failure never changes a gate nor a close. If a gate prints `[WARN] project-sync: … run
 make project-sync` (no network, gh logged out, a first sync too large for 120 s), run
 `make project-sync` when you can: it resumes without duplicates. The map is local and
 never reaches a commit. Details in

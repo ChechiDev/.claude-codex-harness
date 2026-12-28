@@ -46,7 +46,11 @@ Status of a task: Planned (nothing started) · In progress (started, not all don
 In review (all done; task-close gate pending or its PR open) · Done (closed, not
 merged) · Closed (closed and merged, or no branch left to merge). A phase: the same
 with the phase-close gate, Closed once every task is Closed. Superseded: an item the
-plan no longer has (a re-plan); it is never deleted.
+plan no longer has (a re-plan). A subtask's is deleted instead when it was only planned,
+nobody touched it and git proves the approved plan dropped it (Drops); a phase's or a
+task's never is.
+
+The text of a task's and a subtask's card (what it does, files, links...): _project_card.
 
 A team (several clones, one Project; each person on their own task branch): a run
 rewrites a task's card (title, body, every field) only when it is the task of the
@@ -79,12 +83,12 @@ never added there) and nobody started it (no Started, PR or done subtask on the
 card, no PR nor local, fetched or pushed ref of its branch, Status empty or
 Planned); a new card of another branch's re-plan is never touched, and only the
 owner's plan revives a Superseded card. A merge's licence holds only while the card
-is still that task (same plan id and branch). It is never deleted. Two clones running
+is still that task (same plan id and branch). Two clones running
 at the same instant can still race (GitHub has no lock): a card created twice is
 then a WARN until the human deletes one.
 
 The map item -> plan unit (progress/project_items/<item>.json) is each clone's own
-memory, only for that supersede rule: its directory ignores itself in git (a
+memory, only for that supersede rule and the deletion: its directory ignores itself in git (a
 `.gitignore` of `*`, repaired when it says anything else), so nothing of it reaches a
 commit. Entries a project committed
 with the first releases stay tracked (git keeps them; the close still admits them):
@@ -95,7 +99,7 @@ A gh failure stops the run; every item created is found again by its marker, so 
 next run resumes without duplicates. One run at a time per checkout (a lock in the
 git dir); a run sweeps the temporary map files a killed run left.
 
-The gates run it themselves (review_with_codex.sh, after a final verdict) with
+The gates run it themselves (review_with_codex.sh, after a final verdict or a close) with
 `--gate --budget 120`: silent without [project], and any failure is a WARN naming
 `make project-sync` (exit 3), since the gate's verdict and exit code are not its
 business. The budget is cooperative (each gh call gets what is left) with a SIGALRM
@@ -115,6 +119,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import logging
 import os
@@ -124,8 +129,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-import unicodedata
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -136,11 +140,14 @@ from urllib.parse import urlsplit
 import _changelog
 import _config
 import _harness
+import _plan_seal
+import _project_card
 import _release_table
 import _releases
 import _resume
 import plan_status
 from _gate_run import live_run
+from _project_card import one_line as one_line  # project_init uses it from here
 from _status import say
 
 LOG = logging.getLogger("project_sync")
@@ -179,21 +186,49 @@ REPAIR_GLOB = "harness-doc-repair-*.json"  # review_with_codex.sh doc_repair_sna
 GATE_ADVICE = "the gate's verdict stands; run make project-sync"
 GATE_WARNED = 3  # --gate: the run failed and said so (one WARN line)
 WATCHDOG_GRACE = 2  # seconds past --budget before the watchdog stops a stalled run
+RE_ERE = re.compile(r"[\\.^$*+?()\[\]{}|]")  # what git's regular expressions give a meaning
+BLANK = r"([[:space:]]|\\[tnrf]|\\u[0-9a-f]{4})"  # and a blank in a JSON text
+TITLE_CUT = 230  # from here on a card may show the title cut (one_line, its id included)
 RE_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-RE_MENTION = re.compile(r"@(?=[A-Za-z0-9])")
-RE_MARKDOWN = re.compile(r"[\\`*_{}\[\]()<>#+!|~]")
 RE_SECRET = re.compile(r"\b(gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,})")
 RE_ROUND = re.compile(
     r"^## Round \d+: (\S+) gate, (\S+) \((\d{4}-\d{2}-\d{2} \d{2}:\d{2})\)", re.MULTILINE
 )
 RE_PR_MERGE = re.compile(r"^Merge pull request #(\d+) from [^/\s]+/(\S+)$")
 RE_BRANCH_MERGE = re.compile(r"^Merge branch '([^']+)'")
-TITLE_MAX = 256
 DEFAULT_BASES = ("main", "master")
 ERR_MAX = 300
 MAX_PAGES = 100
 NOTICE = "Mirrored from the plan by `make project-sync`; edits here are overwritten."
 
+ITEM_SELECTION = """
+id
+isArchived
+content {
+  __typename
+  ... on DraftIssue { id title body assignees(first: 1) { totalCount } }
+  ... on Issue { title }
+  ... on PullRequest { title }
+}
+fieldValues(first: 100) {
+  pageInfo { hasNextPage }
+  nodes {
+    __typename
+    ... on ProjectV2ItemFieldTextValue {
+      text field { ... on ProjectV2FieldCommon { name } }
+    }
+    ... on ProjectV2ItemFieldNumberValue {
+      number field { ... on ProjectV2FieldCommon { name } }
+    }
+    ... on ProjectV2ItemFieldDateValue {
+      date field { ... on ProjectV2FieldCommon { name } }
+    }
+    ... on ProjectV2ItemFieldSingleSelectValue {
+      name field { ... on ProjectV2FieldCommon { name } }
+    }
+  }
+}
+"""
 QUERY = """
 query($owner: String!, $number: Int!, $cursor: String) {
   viewer { login }
@@ -211,39 +246,23 @@ query($owner: String!, $number: Int!, $cursor: String) {
         items(first: 100, after: $cursor, orderBy: {field: POSITION, direction: ASC}) {
           pageInfo { hasNextPage endCursor }
           nodes {
-            id
-            isArchived
-            content {
-              __typename
-              ... on DraftIssue { id title body assignees(first: 1) { totalCount } }
-              ... on Issue { title }
-              ... on PullRequest { title }
-            }
-            fieldValues(first: 100) {
-              pageInfo { hasNextPage }
-              nodes {
-                __typename
-                ... on ProjectV2ItemFieldTextValue {
-                  text field { ... on ProjectV2FieldCommon { name } }
-                }
-                ... on ProjectV2ItemFieldNumberValue {
-                  number field { ... on ProjectV2FieldCommon { name } }
-                }
-                ... on ProjectV2ItemFieldDateValue {
-                  date field { ... on ProjectV2FieldCommon { name } }
-                }
-                ... on ProjectV2ItemFieldSingleSelectValue {
-                  name field { ... on ProjectV2FieldCommon { name } }
-                }
-              }
-            }
+            ITEM
           }
         }
       }
     }
   }
 }
-"""
+""".replace("ITEM\n", ITEM_SELECTION)
+ITEM_QUERY = """
+query($item: ID!) {
+  node(id: $item) {
+    ... on ProjectV2Item {
+      ITEM
+    }
+  }
+}
+""".replace("ITEM\n", ITEM_SELECTION)
 TARGET_QUERY = """
 query($login: String!, $item: ID!) {
   user(login: $login) { id }
@@ -282,6 +301,8 @@ RE_PLAN_ID = re.compile(r"^[A-Za-z0-9._-]{1,40}$")  # a card's id from the Proje
 IGNORE_ALL = "*\n"
 PROGRESS = (PLANNED, IN_PROGRESS, IN_REVIEW, DONE, CLOSED)  # a status moves forward only
 RANK_FIELDS = {"Subtasks": 1, "Status": 2}  # how far along a card is: written last
+# A subtask's card with any of these set saw work: never deleted.
+WORK_FIELDS = ("gate", "rounds", "pr", "started", "finished")
 HISTORY_MAX = 10  # base commits that changed a title's text, read to prove a drop
 
 
@@ -300,19 +321,12 @@ class StoppedError(BudgetError):
 # ── text ─────────────────────────────────────────────────────────────────────
 
 
-def one_line(text: str, limit: int = TITLE_MAX) -> str:
-    """Untrusted plan text as one line: control and separator characters become
-    spaces, @mentions are neutralized (no notification from a mirror), capped."""
-    chars = (" " if unicodedata.category(c)[0] in "CZ" else c for c in text)
-    flat = " ".join("".join(chars).split())
-    return RE_MENTION.sub("@⁠", flat)[:limit]
+def _normal(text: str) -> str:
+    return "\n".join(line.rstrip() for line in text.replace("\r\n", "\n").split("\n")).strip()
 
 
 def _same_text(a: str, b: str) -> bool:
-    def norm(s: str) -> str:
-        return "\n".join(line.rstrip() for line in s.replace("\r\n", "\n").split("\n")).strip()
-
-    return norm(a) == norm(b)
+    return _normal(a) == _normal(b)
 
 
 # ── the plan as the Project should show it ───────────────────────────────────
@@ -431,12 +445,14 @@ class GitFacts:
     def __init__(self, deadline: float | None = None) -> None:
         self.deadline = deadline  # --budget: every git query gets what is left
         self.log = self._log()
-        self.refs = set(
-            self._lines("for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes")
-        )
+        listed = self._run("for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes")
+        self.refs_known = listed is not None  # False: no branch found is no proof of none
+        self.refs = set((listed or "").split())
         self.base = self._base()
         self.base_sha = ""  # base_plan(): the commit of the base its plan was read from
+        self._abreast: bool | None = None  # abreast(), asked once
         self.head_log: list[tuple[str, str]] | None = None  # own_close_dates(), read once
+        self.subjects: dict[str, list[tuple[str, str]]] = {}  # close_commit(), read once
         self.merges = self._merges()
         self.repository = self._run("rev-parse", "--is-inside-work-tree") is not None
         head = (self._run("symbolic-ref", "-q", "--short", "HEAD") or "").strip()
@@ -461,6 +477,10 @@ class GitFacts:
         except OSError:
             return None
         return res.stdout if res.returncode == 0 else None
+
+    def query(self, *args: str) -> str | None:
+        """One git query for the cards' text (_project_card.Git)."""
+        return self._run(*args)
 
     def _lines(self, *args: str) -> list[str]:
         out = self._run(*args)
@@ -514,6 +534,20 @@ class GitFacts:
         tag = f"[{sid}]"
         return sorted(d for d, s in self.head_log if tag in s) or self.close_dates(sid)
 
+    def close_commit(self, sid: str, merged: bool, record: Path) -> str:
+        """The commit that closed <sid>, "" when there is none: in this checkout's history
+        or, once its task is merged, in the base's (every clone finds the same one; after
+        a squash merge, the commit that brought its task's close <record>)."""
+        rev = self.base if merged and self.base is not None else "HEAD"
+        if rev not in self.subjects:
+            rows = self._lines("log", rev, "--format=%H%x00%s")
+            self.subjects[rev] = [(h, t) for h, _, t in (row.partition("\0") for row in rows)]
+        tag = f"[{sid}]"
+        found = next((sha for sha, subject in self.subjects[rev] if tag in subject), "")
+        if found or rev == "HEAD":
+            return found
+        return (self._run("log", "-1", "--format=%H", rev, "--", str(record)) or "").strip()
+
     def merge(self, branch: str) -> tuple[str, int | None] | None:
         """(date, PR number) of the merge of `branch` into the base, from the subject of
         its merge commit (GitHub's or git's own)."""
@@ -566,17 +600,60 @@ class GitFacts:
             return False  # the base holds another version of it now (replaced or removed)
         return self._run("merge-base", "--is-ancestor", last, self.base) is not None
 
-    def base_current(self) -> bool:
-        """The base read here is origin's tip right now (`git ls-remote`): a clone that
-        has not fetched a merge never imposes an older plan's order. True without an
-        origin (one clone: its base is the only one); False when origin does not answer."""
+    def origin_tip(self, branch: str) -> str | None:
+        """The commit <branch> is at on origin right now (`git ls-remote`), "" when it
+        is not there; None when origin does not answer."""
+        out = self._run("ls-remote", "--heads", "origin", f"refs/heads/{branch}")
+        return None if out is None else (out.split() or [""])[0]
+
+    def base_behind(self) -> bool | None:
+        """The base read here is not origin's tip right now; None: cannot tell. False
+        without an origin (one clone: its base is the only one)."""
         if self.base is None:
+            return None
+        shared = self.has_origin()
+        if not shared:
+            return shared
+        tip = self.origin_tip(self.base.removeprefix("origin/"))
+        return tip != self.base_sha if tip and self.base_sha else None
+
+    def base_current(self) -> bool:
+        """The base read here is origin's tip right now: a clone that has not fetched a
+        merge never imposes an older plan's order."""
+        return self.base_behind() is False
+
+    def branch_behind(self, branch: str) -> bool | None:
+        """origin has work of <branch> that this checkout does not (its other machine
+        pushed it); None: cannot tell."""
+        shared = self.has_origin()
+        if not shared:
+            return shared
+        tip = self.origin_tip(branch)
+        if not tip:  # gone from origin since (merged there): nobody can compare with it
+            return None if tip is None or self._was_pushed(branch) else False
+        return self._run("merge-base", "--is-ancestor", tip, "HEAD") is None
+
+    def _was_pushed(self, branch: str) -> bool:
+        """This clone knows <branch> from origin: its remote branch, or its upstream."""
+        known = f"refs/remotes/origin/{branch}" in self.refs
+        return known or self._run("config", "--get", f"branch.{branch}.merge") is not None
+
+    def has_origin(self) -> bool | None:
+        """A remote named origin; None when git cannot tell."""
+        names = self._run("remote")
+        return None if names is None else "origin" in names.split()
+
+    def published_without(self, branch: str, title: str) -> bool:
+        """No other clone of <branch> can still plan a subtask <title>: the branch is not
+        on origin, or its plan there has none. False when git cannot tell."""
+        shared = self.has_origin()
+        tip = self.origin_tip(branch) if shared else ""
+        if shared is None or tip is None:
             return False
-        if self._run("remote", "get-url", "origin") is None:
+        if not tip:
             return True
-        name = self.base.removeprefix("origin/")
-        remote = (self._run("ls-remote", "--heads", "origin", f"refs/heads/{name}") or "").split()
-        return bool(remote) and bool(self.base_sha) and remote[0] == self.base_sha
+        units = self._plan_at(tip)
+        return units is not None and not _has_subtask(units, title)
 
     def pushed(self, branch: str) -> bool:
         """<branch> exists on origin now (no fetch needed: someone pushed it). True when
@@ -592,30 +669,98 @@ class GitFacts:
 
     def base_had(self, level: str, title: str) -> bool:
         """The base's plan had, at some point, a unit of this level and title: a unit it
-        no longer has was dropped there, not never added. `git log -S` finds the
-        commits that changed the title's text; their plans (and their parents') decide."""
+        no longer has was dropped there, not never added."""
         if self.base is None or not title:
             return False
-        needle = '"title": ' + json.dumps(title, ensure_ascii=False)
-        path = f"./{_harness.FEATURES_FILE.as_posix()}"
-        hits = self._lines(
-            "log",
-            "--first-parent",
-            "-n",
-            str(HISTORY_MAX),
-            "--format=%H",
-            "-F",
-            f"-S{needle}",
-            self.base,
-            "--",
-            path,
-        )
-        for rev in (r for commit in hits for r in (commit, f"{commit}^1")):
-            text = self._run("show", f"{rev}:{path}")
-            units = plan_units(text) if text is not None else None
-            if units and any(lv == level and t == title for lv, _, t in units):
+        hits = self._title_commits(title, "--first-parent", self.base) or []
+        return any(lv == level and t == title for units in self._plans(hits) for lv, _, t in units)
+
+    def ever(self, task: str, title: str, rev: str) -> bool | None:
+        """The plan had a subtask <title> under a task <task> at some commit of <rev>,
+        merged branches included; None: git cannot tell, or one of the commits that
+        touched the title holds no readable plan."""
+        hits = self._title_commits(title, rev)
+        if hits is None:
+            return None
+        known = True
+        for commit in hits:  # each plan read once: a failed read stays unknown
+            now, past = self._plan_at(commit), self._plan_at(f"{commit}^1")
+            if any(_has_subtask(units or (), title, task) for units in (now, past)):
                 return True
-        return False
+            # it wrote the title (the first plan has no parent to read) or removed it
+            known = known and now is not None and (past is not None or _has_subtask(now, title))
+        return False if known else None
+
+    def plan_unread(self) -> bool:
+        """The base has a plan this run could not read (or git cannot tell)."""
+        if self.base is None:
+            return False
+        out = self._run(
+            "ls-tree", "--name-only", self.base, "--", _harness.FEATURES_FILE.as_posix()
+        )
+        return out is None or bool(out.strip())
+
+    def abreast(self) -> bool:
+        """This checkout holds all of the base's work, and the base is origin's tip."""
+        if self._abreast is None:
+            args = ("merge-base", "--is-ancestor", self.base_sha, "HEAD")
+            merged = bool(self.base_sha) and self._run(*args) is not None
+            self._abreast = merged and self.base_current()
+        return self._abreast
+
+    def whole(self) -> bool:
+        """The clone has its full history (not a shallow one); False if git cannot tell."""
+        return (self._run("rev-parse", "--is-shallow-repository") or "").strip() == "false"
+
+    def had_subtask(self, task: str, title: str, rev: str) -> bool:
+        """The plan had, at some commit of <rev>, a subtask <title> under a task titled
+        <task> (its id may have changed since). False also when git cannot tell."""
+        if not task or not title:
+            return False
+        hits = self._title_commits(title, rev) or []
+        return any(_has_subtask(units, title, task) for units in self._plans(hits))
+
+    def dropped_on(self, branch: str, task: str, title: str) -> bool | None:
+        """origin's <branch> had, under <task>, a subtask <title> and has it no more; None:
+        git cannot tell (origin does not answer, has commits not fetched here, or no
+        longer has a branch this clone knew: merged there, its history out of reach)."""
+        tip = self.origin_tip(branch) if branch and self.has_origin() is not False else ""
+        if not tip:
+            return None if tip is None or self._was_pushed(branch) else False
+        units = self._plan_at(tip)
+        if units is None:
+            return None
+        return False if _has_subtask(units, title) else self.ever(task, title, tip)
+
+    def never_committed(self, title: str) -> bool:
+        """No commit this clone knows (every ref, and where they were) has the title in
+        the plan. False when git cannot tell."""
+        return self._title_commits(title, "--all", "--reflog") == []
+
+    def _title_commits(self, title: str, *where: str) -> list[str] | None:
+        """The latest commits of <where> that changed this title's text in the plan
+        (`git log -S`); None when git fails."""
+        # <title> is as a card shows it (one_line): one space for any run, one after an @
+        shown = json.dumps(title.replace("\u2060", ""), ensure_ascii=False)[1:-1]
+        words = [RE_ERE.sub(r"\\\g<0>", word) for word in shown.split()]
+        text = "".join(f"{w}{BLANK}{'*' if w.endswith('@') else '+'}" for w in words[:-1])
+        text += words[-1] if words else ""
+        end = "" if len(title) >= TITLE_CUT else '[[:space:]]*"'
+        needle = f'"title": "[[:space:]]*{text}{end}'
+        args = ("-n", str(HISTORY_MAX), "--format=%H", "--pickaxe-regex", f"-S{needle}", *where)
+        out = self._run("log", *args, "--", f"./{_harness.FEATURES_FILE.as_posix()}")
+        return None if out is None else out.split()
+
+    def _plans(self, commits: Iterable[str]) -> Iterator[set[PlanRow]]:
+        """The plan's units at each commit and at its parent (what it changed)."""
+        for rev in (r for commit in commits for r in (commit, f"{commit}^1")):
+            if units := self._plan_at(rev):
+                yield units
+
+    def _plan_at(self, rev: str) -> set[PlanRow] | None:
+        """The plan's units at a commit; None: no plan there, or not one to trust."""
+        text = self._run("show", f"{rev}:./{_harness.FEATURES_FILE.as_posix()}")
+        return plan_units(text) if text is not None else None
 
     def last_touch(self, path: Path) -> str | None:
         out = self._run("log", "-1", "--format=%cs", "--branches", "--remotes", "--", str(path))
@@ -664,6 +809,7 @@ class PlanReader:
         self.solo = extra.solo if extra else True
         self.areas = plan_status.plan_areas(data, cfg.areas)
         self.facts: dict[str, TaskFacts] = {}
+        self.writer = _project_card.Writer(Path(), data, cfg, _project_card.Web(git))
 
     def units(self) -> list[Unit]:
         out: list[Unit] = []
@@ -720,6 +866,10 @@ class PlanReader:
         self._extra(values, pid, tid)
         title = one_line(str(task.get("title", "")))
         lines = [_check(_harness.complete(s), s["id"], s["name"]) for s in subs]
+        raw = task.get("subtasks") or []
+        works = [(s, self._work(s, tid, facts.merged, pr)) for s in raw]
+        story = self.writer.task(task, _project_card.Work(pr=pr.number if pr else None), works)
+        lines = [*story, *(["**Checklist**", *lines] if lines else [])]
         body = _body(f"Task {tid} of phase {pid}.", lines, TASK, tid, branch)
         unit = Unit(
             TASK,
@@ -734,12 +884,19 @@ class PlanReader:
             own,
             facts.merged,
         )
-        raw = task.get("subtasks") or []
-        return [unit, *(self._subtask(r, unit, facts, pr, known) for r in raw)]
+        return [unit, *(self._subtask(w, unit, facts, pr, known) for w in works)]
+
+    def _work(
+        self, raw: dict[str, Any], tid: str, merged: bool, pr: PullRequest | None
+    ) -> _project_card.Work:
+        """What git says of a subtask's work (a baseline one has no close commit)."""
+        done = raw.get("status") == "done"
+        sha = self.git.close_commit(str(raw["id"]), merged, _harness.task_close(tid))
+        return _project_card.Work(sha if done else "", pr.number if pr else None)
 
     def _subtask(
         self,
-        raw: dict[str, Any],
+        work_of: tuple[dict[str, Any], _project_card.Work],
         task: Unit,
         facts: TaskFacts,
         pr: PullRequest | None,
@@ -747,6 +904,7 @@ class PlanReader:
     ) -> Unit:
         """A subtask's row: its task's branch, PR, owner and licence; the fields that
         mean nothing on a subtask (Subtasks, Started, Changelog) stay empty."""
+        raw, work = work_of
         pid = str(task.values["Phase"])
         sub = _leaf(raw, pid)
         sid = str(sub["id"])
@@ -771,7 +929,8 @@ class PlanReader:
             values["Area"] = plan_status.task_area(files, self.cfg.areas) or _config.GENERAL
         self._extra(values, pid, None)
         title = one_line(str(sub["name"]))
-        body = _body(f"Subtask {sid} of task {task.plan_id}.", [], SUBTASK, sid, task.branch)
+        story = self.writer.subtask(raw, work)
+        body = _body(f"Subtask {sid} of task {task.plan_id}.", story, SUBTASK, sid, task.branch)
         return Unit(
             SUBTASK,
             sid,
@@ -907,7 +1066,7 @@ def _subtask_status(sub: dict[str, Any], task: TaskFacts) -> str | None:
 
 def _check(done: bool, ident: object, title: object) -> str:
     """A checklist line; the plan's title is literal text, never Markdown."""
-    label = RE_MARKDOWN.sub(r"\\\g<0>", one_line(str(title)))
+    label = _project_card.literal(str(title))
     return f"- [{'x' if done else ' '}] {one_line(str(ident), 40)} {label}"
 
 
@@ -985,6 +1144,8 @@ def with_parent(unit: Unit, parent: str) -> Unit:
 
 
 def _body(head: str, lines: list[str], level: str, plan_id: str, branch: str = "") -> str:
+    while lines and not lines[-1]:
+        lines = lines[:-1]
     parts = [head, "", *lines, ""] if lines else [head, ""]
     return "\n".join([*parts, f"_{NOTICE}_", marker(level, plan_id, branch)])
 
@@ -1101,10 +1262,32 @@ class Entry:
     branch: str = ""
     pr: int | None = None
     superseded: bool = False
+    # Proofs a deletion asks for, absent from an entry without them (as before them):
+    digest: str = ""  # fingerprint of what the sync last left on the card
+    planned: bool = False  # Superseded by this clone while nobody had started it
 
     def as_json(self) -> str:
         data = {"schema": MAP_SCHEMA, **self.__dict__}
+        data = {k: v for k, v in data.items() if v or k not in OPTIONAL_KEYS}
         return json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+
+
+OPTIONAL_KEYS = ("digest", "planned")
+
+
+def fingerprint(title: str, body: str, values: Mapping[str, Value]) -> str:
+    """A card's title, text (line ends and margins aside) and field values, its Status
+    aside (it changes from Planned to Superseded)."""
+    aside = ("title", "status")
+    kept = {k.casefold(): str(v) for k, v in values.items() if v not in (None, "")}
+    rows = sorted([k, v] for k, v in kept.items() if k not in aside)
+    return hashlib.sha256(json.dumps([title, _normal(body), rows]).encode()).hexdigest()
+
+
+def _digest(unit: Unit) -> str:
+    """The fingerprint a deletion asks for: only of a subtask nobody has started."""
+    planned = unit.level == SUBTASK and unit.values.get("Status") == PLANNED
+    return fingerprint(unit.item_title, unit.body, unit.values) if planned else ""
 
 
 def read_entry(path: Path) -> Entry:
@@ -1127,7 +1310,9 @@ def parse_entry(text: str, stem: str, where: str) -> Entry:
     keys = {"schema", "project", "item", "level", "plan_id", "title", "branch", "pr", "superseded"}
     ok = (
         isinstance(data, dict)
-        and set(data) == keys
+        and set(data) - set(OPTIONAL_KEYS) == keys
+        and isinstance(data.get("digest", ""), str)
+        and isinstance(data.get("planned", False), bool)
         and data["schema"] == MAP_SCHEMA
         and all(
             isinstance(data[k], str)
@@ -1349,36 +1534,43 @@ def plan_rows(text: str) -> list[PlanRow] | None:
     return out
 
 
-def plan_units(text: str) -> set[tuple[str, str, str]] | None:
+def plan_units(text: str) -> set[PlanRow] | None:
     """(level, plan id, title) of a feature_list.json's phases, tasks and subtasks, or
-    None."""
+    None: a plan git cannot read whole is an unknown plan."""
     try:
         data = json.loads(text)
     except ValueError:
         return None
-    if not isinstance(data, dict):
-        return None
-    out: set[tuple[str, str, str]] = set()
-    for level, key in ((PHASE, "phases"), (TASK, "features")):
-        rows = data.get(key)
-        if not isinstance(rows, list):
+    phases, tasks = (_dig(data, key) for key in ("phases", "features"))
+    # a task without the key has no subtasks; any other shape is unknown
+    owners = [t for t in tasks if isinstance(t, dict)] if isinstance(tasks, list) else []
+    subs = [t.get("subtasks", []) for t in owners]
+    out: set[PlanRow] = set()
+    for level, rows in ((PHASE, phases), (TASK, tasks), *((SUBTASK, s) for s in subs)):
+        if not isinstance(rows, list) or not all(_named(row) for row in rows):
             return None
-        for row in rows:
-            if not isinstance(row, dict) or "id" not in row:
-                return None  # a plan git cannot read whole is an unknown plan
-            out.add(_plan_unit(level, row))
-            subs = row.get("subtasks") if level == TASK else None
-            for sub in subs if isinstance(subs, list) else []:
-                if not isinstance(sub, dict) or "id" not in sub:
-                    return None
-                out.add(_plan_unit(SUBTASK, sub))
+        out |= {_plan_unit(level, row) for row in rows}
     return out
+
+
+def _named(row: object) -> bool:
+    """A plan row that says which unit it is: without its title nobody can tell."""
+    title = _dig(row, "title")
+    return isinstance(row, dict) and "id" in row and isinstance(title, str) and bool(title.strip())
 
 
 def _plan_unit(level: str, row: dict[str, Any]) -> tuple[str, str, str]:
     pid = str(row["id"])
     shown = item_title(level, pid, str(row.get("title", "")))
     return level, pid, bare_title(level, pid, shown)
+
+
+def _has_subtask(units: Iterable[PlanRow], title: str, task: str | None = None) -> bool:
+    """A subtask <title>, whatever its id; with <task>, under a task of that title."""
+    rows = list(units)
+    owners = {i for lv, i, t in rows if lv == TASK and t == task}
+    found = [i.rpartition(".")[0] for lv, i, t in rows if lv == SUBTASK and t == title]
+    return bool(found) if task is None else bool(owners & set(found))
 
 
 @dataclass(frozen=True)
@@ -1599,6 +1791,8 @@ class Item:
     body: str
     values: dict[str, Value]  # casefolded field name -> value
     assignees: int | None = None  # the draft's assignees (None: not a draft, or unknown)
+    others: int = 0  # values of kinds the mirror never writes (an iteration...): the human's
+    archived: bool = False  # someone put it away in the web
 
 
 @dataclass(frozen=True)
@@ -1668,6 +1862,8 @@ def _item(node: object) -> Item:
         str(_dig(node, "content", "body") or ""),
         dict(p for p in pairs if p is not None),
         count if known and isinstance(count, int) else None,
+        pairs.count(None),
+        _dig(node, "isArchived") is not False,
     )
 
 
@@ -1859,6 +2055,16 @@ class GitHub:
         if not RE_NODE_ID.fullmatch(item):
             raise SyncError("gh project item-create: unexpected answer (no item id)")
         return item
+
+    def delete_item(self, seen: Item) -> bool:
+        """The item leaves the Project, only while it is still exactly as <seen>: read
+        again right before (a deletion cannot be undone); False when it changed."""
+        node = _dig(self._graphql(ITEM_QUERY, f"item={seen.id}"), "data", "node")
+        if node is None or _item(node) != seen:
+            return False
+        args = ["project", "item-delete", str(self.cfg.number), f"--owner={self.cfg.owner}"]
+        self._call(*args, f"--id={seen.id}", "--format=json", "--jq=.id")
+        return True
 
     def edit_draft(self, content_id: str, title: str, body: str) -> None:
         self._call(
@@ -2079,6 +2285,137 @@ class Scope:
     carries: Callable[[str], bool] = lambda branch: True  # noqa: ARG005
     worked: Callable[[str], bool] = lambda branch: False  # noqa: ARG005
     current: Callable[[], bool] = lambda: True  # the base read is origin's tip right now
+    asked: Callable[[str], bool] = lambda branch: False  # noqa: ARG005  # it had a PR
+    abreast: Callable[[], bool] = lambda: True  # the checkout holds the base's latest work
+    # a subtask's card may be deleted: (card, its live task's id, its task's card)
+    dropped: Callable[[Card, str | None, Card], bool] = lambda *_: False
+    # a missing subtask card is not made: this plan may be behind the one that dropped it
+    outdated: Callable[[Unit], bool] = lambda unit: False  # noqa: ARG005
+
+
+@dataclass(frozen=True)
+class Drops:
+    """The proof a deletion needs: the approved plan here, up to date with origin, no
+    longer has the subtask that git (or only this clone, before any commit) once had, and
+    no other clone can still plan it. A git failure is never a proof."""
+
+    root: Path
+    git: GitFacts
+    data: dict[str, Any]
+    scope: Scope
+    behind: dict[str, bool | None] = field(default_factory=dict)  # outdated(): asked once
+
+    def dropped(self, card: Card, task: str | None, above: Card) -> bool:
+        """<task>: the plan's task that has the card's task card, <above> (None: that
+        task left the plan too)."""
+        base = self.scope.base_plan
+        if base is None or not card.title or _has_subtask(base, card.title):
+            return False  # while the base has it, the clones on its plan would remake it
+        sure = self.git.refs_known and self.git.whole() and self.scope.current()
+        # and its branch, on origin, does not plan it (again)
+        if not sure or not self.git.published_without(card.branch, card.title):
+            return False
+        if not self._approved(task, above):
+            return False
+        if card.branch and card.branch == self.scope.branch:
+            if self.git.branch_behind(card.branch) is not False:
+                return False
+            here = self.git.had_subtask(above.title, card.title, "HEAD")
+            # known only to other commits: an older checkout, nothing was dropped here
+            return here or self.git.never_committed(card.title)
+        return self._unattended(card, above) and self.git.had_subtask(
+            above.title, card.title, str(self.git.base)
+        )
+
+    def _unattended(self, card: Card, above: Card) -> bool:
+        """Nobody can be working on its task: it is Closed, or not started at all."""
+        status = (above.status or PLANNED).casefold()
+        if status == CLOSED.casefold():
+            return True
+        idle = status in (PLANNED.casefold(), SUPERSEDED.casefold())
+        return idle and bool(card.branch) and not self.scope.worked(card.branch)
+
+    def _approved(self, task: str | None, above: Card) -> bool:
+        """The plan on disk is, seal by seal, the one Codex approved (never one half
+        written, unreadable or emptied), the task's own breakdown included."""
+        if not self.data["phases"] or not _plan_seal.roadmap_manifest(self.root).is_file():
+            return False
+        phases = [str(p["id"]) for p in self.data["phases"] if p.get("tasks")]
+        former = above.plan_id.partition(".")[0].zfill(2)
+        if former not in phases and former in {str(p["id"]) for p in self.data["phases"]}:
+            return False  # emptied: no seal of its breakdown says that was approved
+        manifests = [_plan_seal.phase_manifest(self.root, pid) for pid in phases]
+        if not manifests or not all(m.is_file() for m in manifests):
+            return False
+        own = task is None or _plan_seal.task_manifest(self.root, task).is_file()
+        whole = task is not None and _harness.sealed_specs(
+            _plan_seal.phase_manifest(self.root, f"{int(task.partition('.')[0]):02d}")
+        )
+        try:
+            # a warning counts too: the spec whose gate is open, a level not sealed
+            return (own or whole) and not any(_plan_seal.verify(self.root))
+        except (OSError, ValueError):
+            return False
+
+    def outdated(self, unit: Unit) -> bool:
+        """<unit>'s card is missing though its task has one: this checkout may be behind the
+        plan that dropped it. Its task's own branch asks whether origin has newer work of
+        that branch (and of the base, for a subtask the base lists); any other run, whether
+        its base is origin's tip. And neither the base nor the task's branch once had the
+        subtask and dropped it."""
+        base, title = self.scope.base_plan, _title(unit)
+        if unit.merged or (base is None and not self.git.plan_unread()):
+            return False  # nothing is ever deleted while the base has no plan
+        listed = base is not None and _has_subtask(base, title)
+        late = (listed or not unit.own) and self._late("")
+        late = late is not False or (unit.own and self._late(unit.branch) is not False)
+        if late or base is None or listed:
+            return late or base is None
+        rows = (_plan_unit(TASK, t) for t in self.data["features"] if str(t["id"]) == unit.parent)
+        task = next((name for _, _, name in rows), "")
+        if self.git.ever(task, title, str(self.git.base)) is not False:
+            return True
+        if self.scope.asked(unit.branch) and not self.git.origin_tip(unit.branch):
+            return True  # it had a PR and is gone (squashed: git shows no trace of the drop)
+        # its own branch may bring a subtask back
+        return not unit.own and self.git.dropped_on(unit.branch, task, title) is not False
+
+    def _late(self, branch: str) -> bool | None:
+        """origin has newer work of <branch> ("": of the base); None: cannot tell."""
+        if branch not in self.behind:
+            ask = self.git.branch_behind
+            self.behind[branch] = ask(branch) if branch else self.git.base_behind()
+        return self.behind[branch]
+
+
+def _bare_body(body: str, unit: Unit) -> bool:
+    """The body is the one the releases before the cards' text wrote, and only that: its
+    first line, a task's checklist, the notice and the marker."""
+    rows = [row.rstrip() for row in body.rstrip().splitlines() if row.strip()]
+    if len(rows) < 3 or rows[-2] != f"_{NOTICE}_" or not RE_MARKER.fullmatch(rows[-1]):
+        return False
+    head = unit.body.partition("\n")[0]
+    listed = unit.body.partition("**Checklist**\n")[2].partition("\n\n")[0].splitlines()
+    return rows[0] == head and rows[1:-2] == listed  # the lines are the same now
+
+
+def _untouched(item: Item, entry: Entry, specs: Iterable[FieldSpec]) -> bool:
+    """A subtask's draft exactly as the mirror last left it and nobody started: Planned
+    (or already Superseded), no work on it, not archived, no assignee, no value in a field
+    this project's mirror (<specs>) does not write on a subtask."""
+    never = {"subtasks", CHANGELOG.casefold(), *WORK_FIELDS}  # empty on a planned subtask
+    written = {"title", *(s.name.casefold() for s in specs)} - never
+    status = item.values.get("status") or PLANNED
+    idle = isinstance(status, str) and status.casefold() in (
+        PLANNED.casefold(),
+        SUPERSEDED.casefold(),
+    )
+    filled = {name for name, value in item.values.items() if value not in (None, "")}
+    ours = filled <= written and not item.others
+    draft = item.content_id is not None and item.assignees == 0 and not item.archived
+    return (
+        idle and ours and draft and entry.digest == fingerprint(item.title, item.body, item.values)
+    )
 
 
 def _progress_index(status: str | None) -> int:
@@ -2125,6 +2462,7 @@ class Sync:
     scope: Scope = field(default_factory=lambda: Scope())
     state: ProjectState = field(init=False)
     changes: int = 0
+    told: set[str] = field(default_factory=set)  # subtask cards with this run's very text
     rows: bool = True  # subtasks are rows (False: the Project's Level lacks Subtask)
 
     # schema
@@ -2235,8 +2573,13 @@ class Sync:
                 "the Project",
                 sys.stderr,
             )
+        live = {c.item: units[i].plan_id for i, c in found.paired.items()}
         for left in found.left:
-            self._supersede(left, memory.get(left.item))
+            entry = memory.get(left.item)
+            if entry is not None and self._may_delete(left, live.get(left.parent), entry):
+                self._delete(left, entry)
+            else:
+                self._supersede(left, entry)
         placed, created = self._units(units, found, memory)
         if self._orders(units):
             self._order(placed, self._positions(created))
@@ -2258,6 +2601,9 @@ class Sync:
             if plain.level == SUBTASK and card is None and not parent:
                 LOG.info("event=subtask_waits plan_id=%s reason=task_without_card", plain.plan_id)
                 continue  # never a subtask draft without its task's card (someone's Superseded)
+            if card is None and self._outdated(plain, found, units):
+                self._change_nothing(plain)
+                continue
             unit = with_parent(plain, parent)
             item = self._unit(unit, card, memory.get(card.item) if card else None)
             created = created or card is None
@@ -2269,6 +2615,22 @@ class Sync:
                 waiting.add(unit.plan_id)
             placed += [(item, unit.plan_id)] if item else []
         return placed, created
+
+    def _outdated(self, unit: Unit, found: Pairing, units: list[Unit]) -> bool:
+        """A subtask with no card under a task that already had one here: dropped by a
+        newer plan than this checkout's? (A new task's subtasks are just new.)"""
+        if self.scope.solo or unit.level != SUBTASK:
+            return False
+        had = any(units[i].plan_id == unit.parent for i in found.paired if units[i].level == TASK)
+        return had and self.scope.outdated(unit)
+
+    @staticmethod
+    def _change_nothing(unit: Unit) -> None:
+        say(
+            "SKIP",
+            f"project-sync: {unit.plan_id} has no card and gets none from here: this checkout's "
+            "plan is behind origin's, or origin does not answer (git fetch, merge)",
+        )
 
     def _positions(self, created: bool) -> list[str]:
         """The Project's items in its order: read again once the run created drafts
@@ -2324,6 +2686,40 @@ class Sync:
             if not self.dry:
                 self.gh.move(self.state.id, item, after)
 
+    def _may_delete(self, card: Card, task: str | None, entry: Entry) -> bool:
+        """A planned subtask's card that no unit took leaves the Project when nobody
+        worked on it, nobody touched it by hand and git proves the drop (Drops)."""
+        item, above = self.state.items.get(card.item), self.state.items.get(card.parent)
+        parent = card_of(above) if above else None
+        if self.scope.solo or card.level != SUBTASK or item is None or parent is None:
+            return False
+        if card.superseded and not entry.planned:
+            return False  # nobody can tell any more whether it was started
+        return _untouched(item, entry, self.specs) and self.scope.dropped(card, task, parent)
+
+    def _delete(self, card: Card, entry: Entry) -> None:
+        """A refusal by GitHub only warns, and a card that changed since it was read
+        stays: the next run looks at it again."""
+        line = f"delete item {card.item} (was {card.level} {card.plan_id}: no longer in the plan)"
+        if self.dry:
+            self._change(line)
+            return
+        if not self._deleted(card):
+            return
+        self._change(line)
+        del self.state.items[card.item]
+        self.gh.check_budget("a map change")
+        remove_entry(self.root, entry)
+
+    def _deleted(self, card: Card) -> bool:
+        try:
+            return self.gh.delete_item(self.state.items[card.item])
+        except BudgetError:
+            raise
+        except SyncError as exc:
+            say("WARN", f"project-sync: card {card.plan_id} not deleted: {exc}", sys.stderr)
+            return False
+
     def _supersede(self, card: Card, entry: Entry | None) -> None:
         """A card no unit took becomes Superseded only when this clone had it (its map)
         and either it is the run's own (solo, or its branch's task) or the base's plan no
@@ -2331,10 +2727,15 @@ class Sync:
         if card.superseded or entry is None or not self._may_supersede(card, entry):
             return
         self._change(f"supersede item {card.item} (was {card.level} {card.plan_id})")
+        planned = False
         if not self.dry:
             self.gh.check_budget("a map change")
+            item = self.state.items[card.item]
+            planned = card.level == SUBTASK and _untouched(item, entry, self.specs)
             write_entry(self.root, replace(entry, superseded=True))
         self._values(card.item, f"{card.plan_id} (superseded)", {"Status": SUPERSEDED})
+        if not self.dry and planned:  # only now is that Status surely this clone's
+            write_entry(self.root, replace(entry, superseded=True, planned=True))
 
     def _may_supersede(self, card: Card, entry: Entry) -> bool:
         """`entry` only proves this clone knew the card; its identity is the card's."""
@@ -2359,6 +2760,8 @@ class Sync:
             self._values(item, unit.plan_id, unit.values)
             self._assignee(unit, item, new=True)
             return item
+        if entry is not None and entry.digest and not _digest(unit) and not self.dry:
+            write_entry(self.root, replace(entry, digest=""))  # started: before any write
         added = False
         if unit.level == PHASE and not self.scope.solo:
             unit, added = keep_advance(unit, card, self.state.items.get(card.item))
@@ -2371,9 +2774,23 @@ class Sync:
             self._values(card.item, unit.plan_id, unit.values)
         else:
             self._values(card.item, unit.plan_id, self._empty(card.item, unit.values))
+            self._tell(unit, card)
         self._remember(unit, card, entry)
         self._assignee(unit, card.item, new=False)
         return card.item
+
+    def _tell(self, unit: Unit, card: Card) -> None:
+        """A planned card from before cards had a text gets it, like an empty field,
+        from any clone (started, it is its owner's)."""
+        item = self.state.items.get(card.item)
+        if item is None or unit.level == PHASE:
+            return
+        planned = _progress_index(card.status) <= 0 and unit.values.get("Status") == PLANNED
+        same = item.title == unit.item_title and card.branch in ("", unit.branch)
+        if planned and same and _bare_body(item.body, unit):
+            self._draft(unit, item)
+        elif unit.level == SUBTASK and same and _same_text(item.body, unit.body):
+            self.told.add(item.id)
 
     def _empty(self, item_id: str, values: dict[str, Value]) -> dict[str, Value]:
         """The values for the card's empty fields only (another person's card)."""
@@ -2390,6 +2807,8 @@ class Sync:
         entry = Entry(
             self.gh.key, card.item, unit.level, unit.plan_id, unit.title, unit.branch, unit.pr
         )
+        if card.item in self.told:
+            entry = replace(entry, digest=_digest(unit))
         if old is not None and replace(old, project=entry.project) == entry:
             return
         if not self.dry:
@@ -2424,17 +2843,29 @@ class Sync:
             return None
         item = self.gh.create_item(unit.item_title, unit.body)
         entry = Entry(self.gh.key, item, unit.level, unit.plan_id, unit.title, unit.branch, unit.pr)
+        entry = replace(entry, digest=_digest(unit))
         write_entry(self.root, entry)  # before anything else can fail (even the budget)
         return entry
 
     def _draft(self, unit: Unit, item: Item | None) -> None:
         if item is None or item.content_id is None:
             return
-        if item.title == unit.item_title and _same_text(item.body, unit.body):
+        same = _same_text(item.body, unit.body)
+        if unit.level == SUBTASK and item.title == unit.item_title and same:
+            self.told.add(item.id)
+        # another person's finished card: two plans may see different work ahead of it
+        same = same or (not unit.own and _project_card.same_story(item.body, unit.body))
+        if item.title == unit.item_title and same:
             return
+        if unit.merged and not unit.own and not self.scope.abreast():
+            return  # a clone behind the base never takes back what another one wrote
+        if unit.level != PHASE and "PR" not in unit.values:
+            return  # the PRs could not be listed: the text would lose its link
         self._change(f"edit item {unit.plan_id}: title/body")
         if not self.dry:
             self.gh.edit_draft(item.content_id, unit.item_title, unit.body)
+            if unit.level == SUBTASK:
+                self.told.add(item.id)
 
     def _values(self, item_id: str | None, label: str, values: dict[str, Value]) -> None:
         """Subtasks, then Status, last: a run cut short leaves the card's Status as it
@@ -2675,10 +3106,14 @@ def sync(  # noqa: PLR0913
     if plan is not None and pulls is not None and pulls.truncated:
         pulls = _eligible(gh, _branches(data, cfg, plan.phases), pulls)
     facts = GitFacts(deadline)
-    solo = not facts.repository
+    solo = _solo(root, facts)
     releases = plan.phases if plan is not None else None
     extra = Extra(releases, fragments, run.state.viewer, facts.head, solo)
     heads = set(pulls.latest) if pulls is not None else None
+
+    def asked(branch: str) -> bool:
+        return heads is None or branch in heads
+
     base = None if solo else facts.base_plan()
     run.scope = Scope(
         solo=solo,
@@ -2687,9 +3122,14 @@ def sync(  # noqa: PLR0913
         base_order=base[1] if base else None,
         base_had=facts.base_had,
         carries=(lambda branch: True) if solo else facts.carries,
-        worked=lambda b: heads is None or b in heads or facts.ref(b) is not None or facts.pushed(b),
+        worked=lambda b: asked(b) or facts.ref(b) is not None or facts.pushed(b),
+        asked=asked,
         current=facts.base_current,
+        abreast=facts.abreast,
     )
+    if not solo:
+        proof = Drops(root, facts, data, run.scope)
+        run.scope = replace(run.scope, dropped=proof.dropped, outdated=proof.outdated)
     units = PlanReader(data, cfg, facts, pulls.latest if pulls else None, extra).units()
     run.run(units, entries)
     if plan is not None:
@@ -2701,6 +3141,13 @@ def sync(  # noqa: PLR0913
     else:
         print(f"project-sync: Project {gh.key} is up to date")
     return 0
+
+
+def _solo(root: Path, facts: GitFacts) -> bool:
+    """Outside a git repository, and surely so: one person, every card is its own."""
+    if not facts.repository and _git_path(root, "HEAD") is not None:
+        raise SyncError("git cannot read this repository: run it again")
+    return not facts.repository
 
 
 def _git_path(root: Path, name: str) -> Path | None:
