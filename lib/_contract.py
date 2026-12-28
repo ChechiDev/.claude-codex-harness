@@ -42,6 +42,7 @@ import sys
 import tempfile
 import time
 import tomllib
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -352,41 +353,70 @@ def _flake8_files(inv: Inventory) -> None:
 
 
 def _tree_at(commit: str) -> dict[str, tuple[str, str]]:
-    """path -> (mode, blob) of the files tracked at `commit`, below ROOT."""
+    """path -> (mode, object) of the files (and submodules) tracked at `commit`, below ROOT."""
     listing = _oracle._git("ls-tree", "-r", "-z", commit) or ""
     tree: dict[str, tuple[str, str]] = {}
     for entry in listing.split("\0"):
         meta, _, rel = entry.partition("\t")
         fields = meta.split()
-        if rel and len(fields) == 3 and fields[1] == "blob":
+        if rel and len(fields) == 3 and fields[1] in ("blob", "commit"):
             tree[rel] = (fields[0], fields[2])
     return tree
 
 
-def _resolve_at(tree: dict[str, tuple[str, str]], rel: str) -> str | None:
-    """`rel` with every symlink in its path resolved inside the commit, as the live read
-    resolves it; None when a link leaves ROOT (unknown then: fail closed)."""
-    for _ in range(40):
-        parts = rel.split("/")
-        for i in range(1, len(parts) + 1):
-            mode, sha = tree.get("/".join(parts[:i]), ("", ""))
-            if mode == "120000":
-                target = _oracle._git("cat-file", "blob", sha) or ""
-                rel = os.path.normpath(
-                    os.path.join(os.path.dirname("/".join(parts[:i])), target, *parts[i:])
-                )
-                if not target or os.path.isabs(target) or rel == ".." or rel.startswith("../"):
-                    return None
-                break
-        else:
-            return rel
-    return None
+def _follow(
+    rel: str, link: Callable[[str], str | None], is_dir: Callable[[str], bool]
+) -> tuple[str | None, dict[str, str]]:
+    """`rel` with every symlink in its path resolved, one component at a time as the
+    kernel does (`link/..` is the parent of the link's target), and the links followed
+    (path -> target). None instead of a path when it cannot be told: a link that leaves
+    ROOT, a loop, `..` out of something that is not a directory (fail closed)."""
+    links: dict[str, str] = {}
+    if os.path.isabs(rel):
+        return None, links
+    todo = rel.split("/")[::-1]
+    done: list[str] = []
+    hops = 0
+    while todo:
+        part = todo.pop()
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not done or not is_dir("/".join(done)):
+                return None, links
+            done.pop()
+            continue
+        here = "/".join([*done, part])
+        target = link(here)
+        if target is None:
+            done.append(part)
+            continue
+        links[here] = target
+        hops += 1
+        if not target or os.path.isabs(target) or hops > 40:
+            return None, links
+        todo.extend(target.split("/")[::-1])
+    return "/".join(done), links
+
+
+def _follow_at(tree: dict[str, tuple[str, str]], rel: str) -> tuple[str | None, dict[str, str]]:
+    """`_follow` inside the commit."""
+
+    def link(path: str) -> str | None:
+        mode, sha = tree.get(path, ("", ""))
+        return (_oracle._git("cat-file", "blob", sha) or "") if mode == "120000" else None
+
+    def is_dir(path: str) -> bool:
+        # Directories are not listed; one git does not track (empty, ignored) counts too.
+        return path not in tree or tree[path][0] == "160000"
+
+    return _follow(rel, link, is_dir)
 
 
 def _blob_at(tree: dict[str, tuple[str, str]], rel: str) -> bytes | None:
     """The content `rel` reads as at that commit, or None when a link leaves ROOT.
     Raises FileNotFoundError for a broken link (the live read fails and adds nothing)."""
-    resolved = _resolve_at(tree, rel)
+    resolved, _ = _follow_at(tree, rel)
     if resolved is None:
         return None
     if resolved not in tree:
@@ -395,6 +425,26 @@ def _blob_at(tree: dict[str, tuple[str, str]], rel: str) -> bytes | None:
     if blob is None:
         raise FileNotFoundError(resolved)
     return blob.encode("utf-8", "surrogateescape")
+
+
+def _live_link(rel: str) -> str | None:
+    try:
+        return os.readlink(ROOT / rel)
+    except OSError:
+        return None  # not a link
+
+
+def _same_as_at(tree: dict[str, tuple[str, str]], rel: str) -> bool:
+    """`rel` reads now as it did at that commit: through the same links, the same file
+    with the same content. False in doubt (a link that leaves ROOT, an untracked file)."""
+    then = _follow_at(tree, rel)
+    resolved = then[0]
+    if resolved is None or resolved not in tree:
+        return False
+    if _follow(rel, _live_link, lambda path: (ROOT / path).is_dir()) != then:
+        return False
+    have = _oracle._git("hash-object", "--", resolved)
+    return have is not None and have.strip() == tree[resolved][1]
 
 
 def _live_flake8(rel: str) -> bool:
@@ -525,13 +575,11 @@ def baseline_create(args: list[str]) -> int:
         for k in inv
         if not k.startswith(("var:", "target:", "env:"))
     }
+    tree = _tree_at(commit)
     for rel in sorted(f for f in files if (ROOT / f).is_file()):
-        blob = _oracle._git("rev-parse", "-q", "--verify", f"{commit}:{rel}")
-        have = _oracle._git("hash-object", "--", rel)
-        if blob is None or have is None or blob.strip() != have.strip():
+        if not _same_as_at(tree, rel):
             warn(f"baseline-create: {rel} differs from {commit[:12]}: review it before sealing")
-    tree = _oracle._git("ls-tree", "-r", "--name-only", commit) or ""
-    for rel in tree.splitlines():
+    for rel in tree:
         name = Path(rel).name
         watched = (
             name in CONFIG_NAMES
@@ -539,7 +587,7 @@ def baseline_create(args: list[str]) -> int:
             or name == ".flake8"  # a tox.ini is watched only through its [flake8] key
             or rel.endswith(".mk")
         )
-        if watched and not (ROOT / rel).exists():
+        if watched and not (ROOT / rel).is_file():
             warn(f"baseline-create: {rel} existed at {commit[:12]} and is gone: review it")
     for key, origin in inv.items():
         if key.endswith(":origin") and origin in OVERRIDE_ORIGINS:
