@@ -472,7 +472,7 @@ harness/issue.sh resume              # after a `now` issue is merged: back to th
   `documentation`); fix the label if `make issue` refuses.
 - **`N`** is only digits (`N=14`, not `#14`) and the **`PRIORITY`** of `make issue`
   only `now`, `next` or `backlog` (empty: `next`): with any other value `make` stops
-  before a line of the recipe runs.
+  before a line of the recipe runs. Without `N` the recipe itself refuses.
 - **`now`** may interrupt a task only between subtasks, and must be started
   from that task's branch; **`next`** waits until the task is merged.
 - **Give it back** before any work: `harness/issue.sh release 14`.

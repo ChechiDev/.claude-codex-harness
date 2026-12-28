@@ -124,7 +124,9 @@ check:
 # Issues lane (GitHub): queue an issue, claim and start it, draft a new one.
 #   make issue N=14 [PRIORITY=now|next|backlog]   make issue-start N=14   make issue-new
 # N is ASCII digits and PRIORITY one of the three (empty: next). A value that is not
-# stops make while it expands the recipe, before any line of it runs.
+# stops make while it expands the recipe, before any line of it runs. An empty N is not
+# such a value: the recipe refuses it in the shell, so its dry run (make -n issue) ends
+# well and shows the check. Tests of installed projects need that.
 PRIORITY ?= next
 ifneq ($(call harness_typed,N),)
 issue issue-start issue-new: export override N := $(value N)
@@ -133,16 +135,18 @@ ifneq ($(call harness_typed,PRIORITY),)
 issue issue-start issue-new: export override PRIORITY := $(value PRIORITY)
 endif
 
-override harness_issue_n = $(or $(call harness_digits,$(N)),$(error make $@: $(if $(N),N must be the issue number (digits only),N=<issue number> is required)))
+override harness_issue_n = $(if $(N),$(or $(call harness_digits,$(N)),$(error make $@: N must be the issue number (digits only))))
 # The one of the three that is the same text as $1: each contains the other (the x on both
 # sides keep the blanks around the value).
 override harness_issue_known = $(strip $(foreach p,now next backlog,$(if $(findstring x$1x,x$(p)x),$(if $(findstring x$(p)x,x$1x),$(p)))))
 override harness_issue_priority = $(if $(PRIORITY),$(or $(call harness_issue_known,$(PRIORITY)),$(error make $@: PRIORITY must be now|next|backlog)),next)
 
 issue:
+	@[ -n "$(harness_issue_n)" ] || { echo "make issue: N=<issue number> is required" >&2; exit 2; }
 	harness/issue.sh queue $(call harness_quote,$(harness_issue_n)) $(call harness_quote,$(harness_issue_priority))
 
 issue-start:
+	@[ -n "$(harness_issue_n)" ] || { echo "make issue-start: N=<issue number> is required" >&2; exit 2; }
 	harness/issue.sh start $(call harness_quote,$(harness_issue_n))
 
 issue-new:
