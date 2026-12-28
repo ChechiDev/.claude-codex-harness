@@ -300,6 +300,65 @@ def test_issue_targets_need_a_number(tmp_path: Path, target: str, args: tuple[st
     _refused(root, _make_in(root, target, *args), f"make {target}: N=<issue number> is required")
 
 
+NO_NUMBER = ((), ("N=",), ("PRIORITY=now",), ("PRIORITY=",))
+
+
+@pytest.mark.parametrize("target", ["issue", "issue-start"])
+@pytest.mark.parametrize("args", NO_NUMBER)
+def test_a_dry_run_without_a_number_shows_the_check(
+    tmp_path: Path, target: str, args: tuple[str, ...]
+) -> None:
+    """Regression of #198: installed projects have sealed tests that need this dry run."""
+    root = _issue_project(tmp_path)
+    for env in ({}, {"N": ""}):
+        res = _make_in(root, "-n", target, *args, env=env)
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert res.stderr == ""
+        check, call = res.stdout.splitlines()
+        message = f"make {target}: N=<issue number> is required"
+        assert check == f'[ -n "" ] || {{ echo "{message}" >&2; exit 2; }}'
+        assert call.startswith(f"harness/issue.sh {'queue' if target == 'issue' else 'start'} ")
+        assert not (root / "called").exists()
+
+
+@pytest.mark.parametrize("target", ["issue", "issue-start"])
+@pytest.mark.parametrize("args", NO_NUMBER)
+def test_a_real_run_without_a_number_fails_in_the_shell(
+    tmp_path: Path, target: str, args: tuple[str, ...]
+) -> None:
+    root = _issue_project(tmp_path)
+    for env in ({}, {"N": ""}):
+        res = _make_in(root, target, *args, env=env)
+        _refused(root, res, f"make {target}: N=<issue number> is required\n")
+        assert res.stdout == ""
+        said, stopped = res.stderr.splitlines()
+        assert said == f"make {target}: N=<issue number> is required"
+        assert stopped.startswith("make: *** [") and stopped.endswith(f": {target}] Error 2")
+
+
+@pytest.mark.parametrize("target", ["issue", "issue-start"])
+@pytest.mark.parametrize("value", [*INJECTIONS, *BAD_NUMBERS, *UNICODE_DIGITS])
+def test_a_dry_run_refuses_a_bad_number_too(tmp_path: Path, value: str, target: str) -> None:
+    """`make -n` still runs a $(shell ...) that it expands."""
+    root = _issue_project(tmp_path)
+    res = _make_in(root, "-n", target, env={"N": value})
+    _refused(root, res, f"make {target}: N must be")
+    if not value.startswith(" "):
+        _refused(root, _make_in(root, "-n", target, f"N={value}"), f"make {target}: N must be")
+
+
+@pytest.mark.parametrize("dry", [(), ("-n",)])
+@pytest.mark.parametrize("number", [(), ("N=14",)])
+@pytest.mark.parametrize("value", [*INJECTIONS, "high"])
+def test_a_bad_priority_stops_make_with_or_without_a_number(
+    tmp_path: Path, value: str, number: tuple[str, ...], dry: tuple[str, ...]
+) -> None:
+    root = _issue_project(tmp_path)
+    res = _make_in(root, *dry, "issue", *number, f"PRIORITY={value}")
+    _refused(root, res, "make issue: PRIORITY must be now|next|backlog")
+    assert res.stdout == ""
+
+
 @pytest.mark.parametrize("value", [*INJECTIONS, *BAD_PRIORITIES])
 def test_issue_refuses_an_unknown_priority(tmp_path: Path, value: str) -> None:
     root = _issue_project(tmp_path)
