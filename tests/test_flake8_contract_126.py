@@ -40,11 +40,16 @@ def _flake8_project(project: Project) -> None:
     project.write("pyproject.toml", PYPROJECT_FLAKE8)
 
 
-def _baseline_symlinked(project: Project) -> None:
-    """baseline-create compares a symlink's target content with its blob (pre-existing,
-    out of #126's scope): it warns, so this one does not demand zero warnings."""
+def _baseline_linked_out(project: Project, *expected: str) -> None:
+    """A link out of the project has no content in the commit to compare with:
+    baseline-create warns about exactly the `expected` inputs (#128)."""
     project.commit_all("pre-rule")
-    assert _py(project, "baseline-create", "--from", "HEAD").returncode == 0
+    res = _py(project, "baseline-create", "--from", "HEAD")
+    assert res.returncode == 0, res.stdout + res.stderr
+    warns = _contract_warns(res)
+    assert len(warns) == len(expected), warns
+    for rel in expected:
+        assert any(f"baseline-create: {rel} " in w for w in warns), warns
     assert _py(project, "baseline-seal").returncode == 0
 
 
@@ -217,7 +222,7 @@ def test_v1_baseline_follows_symlinked_flake8_config(project: Project) -> None:
     _python_project(project)
     project.write("cfg/lint.ini", TOX_INI)
     (project.root / "tox.ini").symlink_to("cfg/lint.ini")
-    _baseline_symlinked(project)
+    _baseline(project)
     _as_v1(project)
     assert _contract_warns(_launch(project)) == []
     project.write("cfg/lint.ini", TOX_NO_FLAKE8)
@@ -230,7 +235,7 @@ def test_v1_baseline_symlink_out_of_the_project_fails_closed(project: Project) -
     outside = project.root.parent / f"{project.root.name}-flake8"
     outside.write_text(FLAKE8)
     (project.root / ".flake8").symlink_to(outside)
-    _baseline_symlinked(project)
+    _baseline_linked_out(project, ".flake8")
     _as_v1(project)
     warns = _contract_warns(_launch(project))
     assert any(".flake8" in w for w in warns), warns
@@ -250,7 +255,7 @@ def test_v1_baseline_shared_file_linked_out_without_flake8_is_silent(project: Pr
     outside = project.root.parent / f"{project.root.name}-tox.ini"
     outside.write_text(TOX_NO_FLAKE8)
     (project.root / "tox.ini").symlink_to(outside)
-    _baseline_symlinked(project)
+    _baseline(project)
     _as_v1(project)
     assert _contract_warns(_launch(project)) == []
 
@@ -268,7 +273,7 @@ def test_v1_baseline_follows_a_symlinked_directory_in_the_path(project: Project)
     project.write("cfg/versions/v1/lint.ini", FLAKE8)
     (project.root / "cfg/current").symlink_to("versions/v1")
     (project.root / ".flake8").symlink_to("cfg/current/lint.ini")
-    _baseline_symlinked(project)
+    _baseline(project)
     _as_v1(project)
     assert _contract_warns(_launch(project)) == []
     project.write("cfg/versions/v1/lint.ini", "[flake8]\nignore = E\n")
@@ -276,11 +281,24 @@ def test_v1_baseline_follows_a_symlinked_directory_in_the_path(project: Project)
     assert any(".flake8 changed" in w for w in warns), warns
 
 
+def test_v1_baseline_follows_a_link_through_an_untracked_directory(project: Project) -> None:
+    _python_project(project)
+    project.write("lint.ini", TOX_INI)
+    (project.root / "scratch").mkdir()  # empty: git does not track it
+    (project.root / "tox.ini").symlink_to("scratch/../lint.ini")
+    _baseline(project)
+    _as_v1(project)
+    assert _contract_warns(_launch(project)) == []
+    project.write("lint.ini", TOX_NO_FLAKE8)
+    warns = _contract_warns(_launch(project))
+    assert any("tox.ini[flake8] removed" in w for w in warns), warns
+
+
 def test_v1_baseline_keeps_a_symlink_target_byte_exact(project: Project) -> None:
     _python_project(project)
     project.write("lint\n", FLAKE8)  # a target name ending in a newline
     (project.root / ".flake8").symlink_to("lint\n")
-    _baseline_symlinked(project)
+    _baseline(project)
     _as_v1(project)
     assert _contract_warns(_launch(project)) == []
 
