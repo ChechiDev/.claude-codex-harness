@@ -66,7 +66,14 @@ from the M0b legacy inventory and from the I4 baseline. The steps:
 
 1. The human runs `_contract.py baseline-create --from <pre-rule commit>`. It warns for
    every file that differs from that commit and for every environment or command-line
-   override.
+   override. A symlinked config is followed on both sides (#128): it is unchanged when
+   the same links lead to the same file with the same content. New content, a link to
+   another target (even one with equal content) and a link replaced by a file (or the
+   reverse) warn. So does a link the commit cannot resolve: an absolute one, or one that
+   leads out of the project or to an untracked file. Ruff `extend` targets and
+   config-path flags are compared by the file they resolve to, so a link in between is
+   not compared there. A file whose only lint/type section is gone today (linked or not)
+   is no longer an input, so `baseline-create` does not compare it.
 2. Codex reviews it.
 3. `baseline-seal` writes the seal.
 
