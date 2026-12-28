@@ -152,7 +152,7 @@ def test_migrate_is_a_dry_run_by_default(tmp_path: Path) -> None:
     assert res.returncode == 0, res.stdout + res.stderr
     assert _snapshot(root) == before
     assert "--- a/Makefile" in res.stdout and "+++ b/Makefile" in res.stdout
-    assert "+@harness/WORKFLOW.md" in res.stdout
+    assert "+@.harness/WORKFLOW.md" in res.stdout
     assert "--apply" in res.stdout  # says how to write it
 
 

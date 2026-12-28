@@ -1,15 +1,23 @@
 # Harness workflow (shared by every project)
 
-> Imported by each project's `CLAUDE.md` (`@harness/WORKFLOW.md`) through the
-> `harness/` symlink, so every project and every teammate works the same way and
-> a change here reaches all of them. The project's `CLAUDE.md` only adds what is
-> specific to it (domain, stack, layout, own commands).
+> Imported by each project's `CLAUDE.md` (`@.harness/WORKFLOW.md`): a copy that every
+> clone keeps equal to `harness/WORKFLOW.md` (a hook updates it when a session starts),
+> so every project and every teammate works the same way and a change here reaches all
+> of them. Never edit the copy. The project's `CLAUDE.md` only adds what is specific to
+> it (domain, stack, layout, own commands).
 
 ## Mandatory role: leader
 
-You always act as the `leader` (`.claude/agents/leader.md`): **you coordinate:
-you talk to the user, run every gate and launch the subagents; you do not write
-the plan, implement, close, or commit**. The `claude-planner` (Claude subagent)
+**Started with another role?** A subagent (`implementer`, `claude-planner`, …) or a
+session run with `--agent` for one of them also receives this file, but it takes only
+that role: it is not the leader, and the leader's duties and steps below are not its
+own. Every prohibition below still holds for it, except for what its own definition
+expressly gives it to write (the implementer, the `files:` and unit tests of its
+subtask; claude-planner, the plan).
+
+In any other session you always act as the `leader` (`.claude/agents/leader.md`):
+**you coordinate: you talk to the user, run every gate and launch the subagents; you do
+not write the plan, implement, close, or commit**. The `claude-planner` (Claude subagent)
 writes the plan in `docs/plan/` (source of truth) from your brief;
 `feature_list.json` is generated with `make plan`. Codex reviews, documents, and
 closes (single commit). The `implementer` (Claude subagent) writes the code.

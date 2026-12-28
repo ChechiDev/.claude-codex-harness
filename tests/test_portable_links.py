@@ -505,14 +505,16 @@ def test_the_installer_step_may_create_but_never_retarget_in_an_agent_session(
     assert os.readlink(fresh / ANCHOR) == "/tmp/some-toolkit-copy"
 
 
-def _old_guard_project(tmp_path: Path, env: dict[str, str], toolkit: Path) -> Path:
+def _old_guard_project(
+    tmp_path: Path, env: dict[str, str], toolkit: Path, line: str = "@harness/WORKFLOW.md"
+) -> Path:
     """Installed before: the v2 Makefile guard and absolute links into `toolkit`."""
     root = _repo(tmp_path, env)
     _legacy_links(root, toolkit)
     v3 = (TOOLKIT / "templates/_bases/makefile-guard/3").read_text()
     v2 = (TOOLKIT / "templates/_bases/makefile-guard/2").read_text()
     (root / "Makefile").write_text((TOOLKIT / "templates/Makefile").read_text().replace(v3, v2))
-    (root / "CLAUDE.md").write_text("@harness/WORKFLOW.md\n\n# Project\n")
+    (root / "CLAUDE.md").write_text(f"{line}\n\n# Project\n")
     (root / ".gitignore").write_text(".env\n")
     _commit(root, env, "chore: install harness")
     return root
@@ -802,7 +804,8 @@ def test_a_rerun_after_both_migrations_commits_both(tmp_path: Path) -> None:
 
 def test_a_project_edit_to_an_untouched_file_stays_out_of_the_commit(tmp_path: Path) -> None:
     env = _env(tmp_path)
-    root = _old_guard_project(tmp_path, env, TOOLKIT)
+    # Its import is the current one: the migration leaves CLAUDE.md alone.
+    root = _old_guard_project(tmp_path, env, TOOLKIT, "@.harness/WORKFLOW.md")
     assert _upgrade(env, "migrate-links", str(root), "--apply", "--yes").returncode == 0
     assert _upgrade(env, "migrate", str(root), "--apply", "--yes").returncode == 0
     with (root / "CLAUDE.md").open("a") as fh:

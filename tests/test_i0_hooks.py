@@ -15,7 +15,7 @@ import subprocess
 import pytest
 from conftest import TOOLKIT, Project, bash_payload, write_payload
 
-HOOKS = {"guard_write.sh", "guard_bash.sh", "post_write.sh", "stop_gate.sh"}
+HOOKS = {"guard_write.sh", "guard_bash.sh", "post_write.sh", "stop_gate.sh", "workflow_sync.sh"}
 MALFORMED = ("not json{", "")
 
 
@@ -147,3 +147,15 @@ def test_stop_gate_without_a_makefile_allows_the_stop(project: Project) -> None:
     code, out = _raw(project, "stop_gate.sh", "")
     assert code == 0, out
     assert "no green full check for this state" in out
+
+
+# ── workflow_sync.sh (issue #137; never blocks, see test_workflow_copy_137.py) ────
+
+
+@pytest.mark.parametrize("stdin", ['{"source": "startup"}', *MALFORMED])
+def test_workflow_sync_makes_the_copy_whatever_the_payload(project: Project, stdin: str) -> None:
+    project.write("CLAUDE.md", "@.harness/WORKFLOW.md\n")
+    code, out = _raw(project, "workflow_sync.sh", stdin)
+    assert code == 0, out
+    copy = project.root / ".harness" / "WORKFLOW.md"
+    assert copy.read_bytes() == (TOOLKIT / "lib/WORKFLOW.md").read_bytes()

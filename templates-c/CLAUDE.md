@@ -5,7 +5,7 @@
 > protocol, issues lane) is shared by every project and imported below; this
 > file only adds what is specific to this C repo.
 
-@harness/WORKFLOW.md
+@.harness/WORKFLOW.md
 
 ## Inheritance of global preferences
 

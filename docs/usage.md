@@ -504,7 +504,7 @@ are **human-only**: run them from your own shell, never ask Claude to run them.
 - **Only harness-owned parts.** `docs/plan/issues/README.md` is the harness's
   whole file; in `Makefile`, `CLAUDE.md` and `AGENTS.md` only the harness
   fragment is managed (the `include harness/harness.mk` block, the
-  `@harness/WORKFLOW.md` import, the WORKFLOW pointer). Your targets and text
+  `@.harness/WORKFLOW.md` import, the WORKFLOW pointer). Your targets and text
   are never compared nor rewritten. A customised harness part stops the whole
   migration (a 3-way diff for a whole file); nothing is written. `src/`,
   `tests/` and any other file are never written.
@@ -525,6 +525,31 @@ are **human-only**: run them from your own shell, never ask Claude to run them.
 - **Migration level.** `make check` reports it; below the level the toolkit
   requires it is a WARN (never a FAIL in this version) with the command to run.
 - Claude cannot write `.harness/` (guards).
+
+### The workflow copy (each clone)
+
+`CLAUDE.md` imports the shared rules as `@.harness/WORKFLOW.md`: a real copy of
+`harness/WORKFLOW.md`, one per clone and out of git. Claude Code drops, without a
+message, an import whose file resolves outside the project, and `harness/` is a link to
+the toolkit.
+
+- **Who keeps it equal:** the `SessionStart` hook (`workflow_sync.sh`), at every start,
+  resume, `/clear` and compaction; also `install.sh`, `make harness-link`, `--migrate
+  --apply` and `make parallel-start`. By hand: `bash harness/workflow_sync.sh`.
+- **After a toolkit update** the next session gets the new rules. A `claude -p` run
+  may read `CLAUDE.md` before the hook ends, so the hook also tells the session to read the
+  file it has just updated.
+- **It never dirties the tree:** a new install ignores it in `.gitignore`, any other clone
+  in `.git/info/exclude`. A copy that git tracks, or that an ignore rule re-includes, is
+  not written: the hook says why.
+- **`make check` WARNs** (never a FAIL, and it writes nothing) when `CLAUDE.md` does not
+  import the copy, still has the old import, or the copy is missing or differs.
+- **A project installed before this** imports `@harness/WORKFLOW.md`. Updating the toolkit
+  changes none of its files: it loads the rules only if its external imports were approved
+  once, as before, and now each session is also told to read `harness/WORKFLOW.md`. Move it
+  once with `--migrate` (above), which changes that line, and commit `CLAUDE.md` and
+  `.harness/templates.json`; `--rollback` puts the line back and removes the copy.
+- Edit `lib/WORKFLOW.md` in the toolkit, never the copy (the guards block it for Claude).
 
 ### Portable links (each clone, each machine)
 
@@ -833,7 +858,7 @@ instead of running Codex. After an approved stack, roadmap, phase or plan gate,
 
 ## Hooks
 
-`settings.json` wires four hooks, each with an explicit `timeout` (seconds) so a
+`settings.json` wires five hooks, each with an explicit `timeout` (seconds) so a
 hung hook cannot stall a session for Claude Code's 600 s default:
 
 | Event | Matcher | Script | Timeout | On failure / timeout |
@@ -842,6 +867,7 @@ hung hook cannot stall a session for Claude Code's 600 s default:
 | PreToolUse | `Bash` | `guard_bash.sh` | 15 | blocks (`onFailure: "block"`) |
 | PostToolUse | `Edit\|Write\|MultiEdit\|NotebookEdit` | `post_write.sh` | 120 | never blocks (feedback only) |
 | Stop | — | `stop_gate.sh` | 15 | never blocks (advisory) |
+| SessionStart | — | `workflow_sync.sh` | 15 | never blocks (see [the workflow copy](#the-workflow-copy-each-clone)) |
 
 `post_write.sh` runs `make lint`. If the project `Makefile` declares a
 `LINT_FILES` variable (for example `LINT_FILES ?= .` used by the `lint`

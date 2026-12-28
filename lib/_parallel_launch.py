@@ -42,6 +42,7 @@ import _parallel
 import _parallel_pair as pair
 import _parallel_registry as registry
 import _session_launch
+import _workflow
 from _parallel import Pair, Refusal, Refused
 from _status import say
 
@@ -237,9 +238,14 @@ def _install(path: Path, project: Path) -> None:
             f"install.sh failed in {project} (its output is above)",
             "fix it and run the same command again",
         )
+    claude_md = project / "CLAUDE.md"
+    imported = claude_md.is_file() and _workflow.imports(
+        claude_md.read_text("utf-8", errors="replace"), _workflow.IMPORT
+    )
     for name, there in (
         ("harness/", (project / "harness").is_dir()),
         (".claude/settings.json", (project / ".claude/settings.json").is_file()),
+        (_workflow.COPY, not imported or _workflow.in_sync(project)),
     ):
         if not there:
             raise _refuse(

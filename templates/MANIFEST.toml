@@ -33,12 +33,16 @@ sha256 = "ae499b9a32194ec288934736b18fe781fb1676b33c1460c08bbbd9a02ae0420a"
 id = "claude-import"
 path = "CLAUDE.md"
 mode = "fragments"
-current = "1"
-signature = ["@harness/WORKFLOW.md"]
+current = "2"
+signature = ["@harness/WORKFLOW.md", "@.harness/WORKFLOW.md"]
 
 [[template.version]]
 version = "1"
 sha256 = "d3d94a515c13a19e76348942e64ce852ba2eb316db9581e15fd82a20a3165d85"
+
+[[template.version]]
+version = "2"
+sha256 = "6cca626c74897d795e6c30a90ea5cd9c9ff35fe7530c17a3df1b2c0903ba018e"
 
 [[template]]
 id = "agents-pointer"

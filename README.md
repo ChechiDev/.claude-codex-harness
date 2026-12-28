@@ -228,7 +228,9 @@ make issue-new                                # draft a new issue (Codex reviews
 ```
 
 The workflow rules Claude follows are shared the same way: each project's
-`CLAUDE.md` imports `@harness/WORKFLOW.md`. A project installed before that
+`CLAUDE.md` imports `@.harness/WORKFLOW.md`, a copy per clone (out of git) that a
+`SessionStart` hook keeps equal to the toolkit's: Claude Code does not load an import
+through the `harness/` link. A project installed before that
 moves to it with `install.sh <project> --migrate`: a dry-run by default,
 `--apply` to write (all-or-nothing, backed up, `--rollback <id>` to undo; it never
 touches links). Human-only; see [usage](docs/usage.md). The issues lane in
@@ -236,10 +238,11 @@ full: [issues lane](docs/design/issues-lane.md).
 
 ### Hooks
 
-`settings.json` wires four hooks, each with an explicit timeout: `guard_write.sh`
+`settings.json` wires five hooks, each with an explicit timeout: `guard_write.sh`
 and `guard_bash.sh` (PreToolUse, 15 s, fail closed: a crash or timeout blocks the
-call), `post_write.sh` (PostToolUse, 120 s, `make lint` feedback, never blocks) and
-`stop_gate.sh` (Stop, 15 s, advisory). Claude Code >= 2.1.295 is required.
+call), `post_write.sh` (PostToolUse, 120 s, `make lint` feedback, never blocks),
+`stop_gate.sh` (Stop, 15 s, advisory) and `workflow_sync.sh` (SessionStart, 15 s, the
+copy of the workflow rules, never blocks). Claude Code >= 2.1.295 is required.
 Details and recovery: [usage, hooks](docs/usage.md#hooks).
 
 ## Documentation
