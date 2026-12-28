@@ -8,16 +8,44 @@
 # A target is defined in exactly one of the two files: never redefine these here.
 .PHONY: plan status status-area status-json status-issues status-export check issue issue-start issue-new harness-link
 
+# Variables of the command line (issue #135). A value the user passes must reach a recipe
+# as text, never as Make or shell code: it is read unexpanded ($(value)), checked against
+# what it may hold, and quoted. Setting it again with `override X := $(value X)` matters
+# even where no recipe uses it: make expands the variables of its command line to export
+# them to each recipe, and that alone would run a $(shell ...).
+# STATUS_ARGS, PROJECT_SYNC_FLAGS and PROJECT_INIT_FLAGS are not covered: they are
+# argument lists, which the shell of the recipe splits on purpose. Nor is what make runs
+# before it reads this file: --eval, `N:=$(shell ...)`, `N!=...`, or (make 4.4 and later)
+# a $(shell ...) of the project Makefile, which gets the command-line variables too.
+# Not empty if the variable $1 comes from the command line or the environment. One that a
+# makefile of the project defines is its own code: it is left as it is.
+override harness_typed = $(filter command environment,$(origin $1))
+override define harness_newline :=
+
+
+endef
+override harness_comma := ,
+# The text as one shell word. A newline would start another line of the recipe: refused.
+override harness_quote = $(if $(findstring $(harness_newline),$1),$(error make $@: a value has a newline),'$(subst ','\'',$1)')
+# The text if it holds only ASCII digits, else nothing.
+override harness_digits = $(if $(subst 0,,$(subst 1,,$(subst 2,,$(subst 3,,$(subst 4,,$(subst 5,,$(subst 6,,$(subst 7,,$(subst 8,,$(subst 9,,$1)))))))))),,$1)
+# A project with a bare `export` would expand these for every recipe.
+unexport harness_typed harness_newline harness_comma harness_quote harness_digits
+unexport harness_issue_n harness_issue_known harness_issue_priority
+
 # Link this clone to the toolkit on this machine (install.sh --link): the anchor
 # .harness/toolkit and any harness link git does not track. Linked, it relinks to
 # the toolkit harness/ reaches; HARNESS_HOME=<toolkit> moves it to another. The
 # project Makefile's fallback (harness/ not linked) runs the same command.
 HARNESS_HOME ?= $(abspath $(realpath harness)/..)
+ifneq ($(call harness_typed,HARNESS_HOME),)
+override HARNESS_HOME := $(value HARNESS_HOME)
+endif
 
 harness-link:
 	@if [ -n "$${CLAUDECODE:-}$${CLAUDE_CODE_ENTRYPOINT:-}$${CODEX_SANDBOX:-}$${CODEX_SANDBOX_NETWORK_DISABLED:-}" ]; then echo "make harness-link is the human's: refused inside an agent session" >&2; exit 1; fi
-	@[ -f "$(HARNESS_HOME)/install.sh" ] || { echo "no harness toolkit at $(HARNESS_HOME): clone it there, or run make harness-link HARNESS_HOME=<toolkit>" >&2; exit 1; }
-	@bash "$(HARNESS_HOME)/install.sh" "$(CURDIR)" --link
+	@[ -f $(call harness_quote,$(HARNESS_HOME)/install.sh) ] || { printf '%s\n' $(call harness_quote,no harness toolkit at $(HARNESS_HOME): clone it there$(harness_comma) or run make harness-link HARNESS_HOME=<toolkit>) >&2; exit 1; }
+	@bash $(call harness_quote,$(HARNESS_HOME)/install.sh) $(call harness_quote,$(CURDIR)) --link
 
 # Regenerate the derived feature_list.json from docs/plan/ (source of truth).
 plan:
@@ -61,6 +89,12 @@ status-export:
 # A red direct run drops the green record (harness-check.ok, .log) and the partial one
 # (harness-check-partial.log): a tree seen red is never reused as green. A run of run_check.sh keeps or drops it itself.
 HARNESS_CHECK_LOCK_TIMEOUT ?= 1800
+# Seconds, with decimals or not. Anything else becomes a text that flock refuses and
+# shows: a red check, never a command.
+ifneq ($(call harness_typed,HARNESS_CHECK_LOCK_TIMEOUT),)
+override HARNESS_CHECK_LOCK_TIMEOUT := $(value HARNESS_CHECK_LOCK_TIMEOUT)
+override HARNESS_CHECK_LOCK_TIMEOUT := $(if $(call harness_digits,$(subst .,,$(HARNESS_CHECK_LOCK_TIMEOUT))),$(HARNESS_CHECK_LOCK_TIMEOUT),HARNESS_CHECK_LOCK_TIMEOUT-must-be-a-number)
+endif
 
 check:
 	@if [ -z "$${HARNESS_RUN_CHECK:-}" ] && [ "$${HARNESS_CHECK_LOCK_HELD:-}" != 1 ]; then \
@@ -89,15 +123,27 @@ check:
 
 # Issues lane (GitHub): queue an issue, claim and start it, draft a new one.
 #   make issue N=14 [PRIORITY=now|next|backlog]   make issue-start N=14   make issue-new
+# N is ASCII digits and PRIORITY one of the three (empty: next). A value that is not
+# stops make while it expands the recipe, before any line of it runs.
 PRIORITY ?= next
+ifneq ($(call harness_typed,N),)
+issue issue-start issue-new: export override N := $(value N)
+endif
+ifneq ($(call harness_typed,PRIORITY),)
+issue issue-start issue-new: export override PRIORITY := $(value PRIORITY)
+endif
+
+override harness_issue_n = $(or $(call harness_digits,$(N)),$(error make $@: $(if $(N),N must be the issue number (digits only),N=<issue number> is required)))
+# The one of the three that is the same text as $1: each contains the other (the x on both
+# sides keep the blanks around the value).
+override harness_issue_known = $(strip $(foreach p,now next backlog,$(if $(findstring x$1x,x$(p)x),$(if $(findstring x$(p)x,x$1x),$(p)))))
+override harness_issue_priority = $(if $(PRIORITY),$(or $(call harness_issue_known,$(PRIORITY)),$(error make $@: PRIORITY must be now|next|backlog)),next)
 
 issue:
-	@[ -n "$(N)" ] || { echo "make issue: N=<issue number> is required" >&2; exit 2; }
-	harness/issue.sh queue $(N) $(PRIORITY)
+	harness/issue.sh queue $(call harness_quote,$(harness_issue_n)) $(call harness_quote,$(harness_issue_priority))
 
 issue-start:
-	@[ -n "$(N)" ] || { echo "make issue-start: N=<issue number> is required" >&2; exit 2; }
-	harness/issue.sh start $(N)
+	harness/issue.sh start $(call harness_quote,$(harness_issue_n))
 
 issue-new:
 	harness/issue.sh new
