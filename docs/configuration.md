@@ -877,6 +877,7 @@ small allowlist:
 | `PreToolUse` `Edit\|Write\|MultiEdit\|NotebookEdit` | `harness/guard_write.sh` | blocks protected and out-of-scope writes; a call from the `claude-planner` subagent (`agent_type` in the hook payload) may write only `docs/plan/**` and `CLAUDE.md` |
 | `PreToolUse` `Bash` | `harness/guard_bash.sh` | blocks commits, attribution and shell writes to protected paths |
 | `PostToolUse` `Edit\|Write` | `harness/post_write.sh` | `make lint` only after each write; never blocks |
+| `SessionStart` | `harness/workflow_sync.sh` | makes `.harness/WORKFLOW.md`, the rules `CLAUDE.md` imports, equal to the toolkit's; writes nothing in a project not migrated; never blocks |
 | `Stop` | `harness/stop_gate.sh` | advisory, every turn: warns when there is no green record (`.git/harness-check.ok`) for the current state; never blocks, never runs `make check` |
 
 The full `make check` runs at the review gates, at `close` and before a PR:

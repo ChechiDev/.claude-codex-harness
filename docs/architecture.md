@@ -26,6 +26,7 @@ installs it onto a project in a **hybrid** way:
 |-----------|------|-----|
 | **Symlink** | `agents/`, `codex/`, `skills/`, `settings.json` → `.claude/`; `lib/` → `harness/`, relative through `.harness/toolkit` (the one machine-local link, ignored by git) | `git pull` in the toolkit updates every installed project at once; the same links work in every clone (`make harness-link` once per clone) |
 | **Copy**    | `CLAUDE.md`, `AGENTS.md`, `Makefile`, `CHECKPOINTS.md`, `docs/`, `progress/` | each project customizes them; never overwritten without `--force` |
+| **Synced copy** | `lib/WORKFLOW.md` → `.harness/WORKFLOW.md`, one per clone, out of git | Claude Code drops an import whose file resolves outside the project, so the rules cannot be imported through `harness/`; a `SessionStart` hook (`workflow_sync.sh`) keeps the copy equal, and `make check` WARNs when it is not |
 | **Generated** | `feature_list.json` | derived from `docs/plan/` by `make plan`; never copied or hand-edited |
 
 Because `harness/` is a symlink, a fix to `lib/` reaches installed projects
@@ -36,7 +37,7 @@ project must share lives in `lib/` and the copies only point to it:
 | Shared file (`lib/`, reached as `harness/`) | Pointed to by the copied file |
 |---|---|
 | `harness.mk`: the harness Make targets (`plan`, `status`, `check`, `issue`, `issue-start`, `issue-new`) | `Makefile`: its own toolchain targets + `include harness/harness.mk` at the end |
-| `WORKFLOW.md`: leader role, rules, startup protocol, issues lane | `CLAUDE.md`: `@harness/WORKFLOW.md` + project context; `AGENTS.md`: a pointer |
+| `WORKFLOW.md`: leader role, rules, startup protocol, issues lane | `CLAUDE.md`: `@.harness/WORKFLOW.md` (the synced copy) + project context; `AGENTS.md`: a pointer |
 | `pr_template.md`, `issue_template.md` | (used by the harness scripts directly) |
 
 Copied files change only through `install.sh <project> --migrate`

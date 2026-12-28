@@ -1,6 +1,18 @@
 {
   "$schema_comment": "Harness hooks. Run by the harness, not the agent: they cannot be bypassed. Paths use harness/ (symlink to the toolkit's lib/). sandbox (I3c, WARN phase, docs/design/I3c-sandbox.md): opt-in per project, off here; a project switches it on with sandbox.enabled true in .claude/settings.local.json, and then Claude's Bash runs in Claude Code's native sandbox under the rest of this block: denyWrite is enforced by the kernel, so expansions, Python, make recipes and scripts cannot write the harness-owned paths. The harness writers (gates, close, issues lane) are excludedCommands: they write progress/ and commit.",
   "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"$CLAUDE_PROJECT_DIR/harness/workflow_sync.sh\"",
+            "description": "Keeps .harness/WORKFLOW.md (the rules CLAUDE.md imports) equal to the toolkit's; never blocks.",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "Edit|Write|MultiEdit|NotebookEdit",

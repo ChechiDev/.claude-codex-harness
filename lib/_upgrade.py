@@ -10,6 +10,7 @@ Usage: python3 _upgrade.py migrate <project> [--apply [--yes]]
        python3 _upgrade.py rollback <project> <migration> [--apply [--yes]]
        python3 _upgrade.py link <project>
        python3 _upgrade.py migrate-links <project> [--apply [--yes]]
+       python3 _upgrade.py sync-workflow <project>
        (install.sh <project> --migrate | --rollback <migration> [--apply] [--yes]
         | --link | --migrate-links [--apply] [--yes])
 
@@ -25,9 +26,15 @@ one stops the migration with nothing changed (move the custom part into a
 project target and re-run). Then the guard + `include harness/harness.mk` go at
 the end, and `make -pn` must show every harness target coming from harness.mk
 and every other target from the project Makefile, or the Makefile is restored.
-CLAUDE.md gains `@harness/WORKFLOW.md`, AGENTS.md a pointer to it, and
+CLAUDE.md gains `@.harness/WORKFLOW.md` (in place of `@harness/WORKFLOW.md`, which
+Claude Code does not load: issue #137), AGENTS.md a pointer to the rules, and
 docs/plan/issues/README.md turns the issues lane on; nothing else
 of the project is touched. Running it again changes nothing.
+
+Workflow copy (lib/_workflow.py): a CLAUDE.md with that import needs .harness/WORKFLOW.md,
+a real copy of the toolkit's, one per clone and out of git. `sync-workflow` makes it equal
+(the SessionStart hook, workflow_sync.sh); so do install.sh, --link and --migrate --apply.
+It writes nothing in a project whose CLAUDE.md does not import it.
 
 Links (portable across machines and logins): the five harness links are versioned
 RELATIVE to one machine-local anchor, .harness/toolkit -> <toolkit> (ignored by
@@ -59,6 +66,7 @@ from typing import Any, NamedTuple
 
 import _changelog
 import _templates
+import _workflow
 from _status import say
 
 TOOLKIT = Path(__file__).resolve().parents[1]
@@ -131,7 +139,6 @@ LEGACY_GUARD = (
     f"{INCLUDE}\n"
 )
 LEGACY_GUARDS = (GUARD_V2, LEGACY_GUARD)
-IMPORT = "@harness/WORKFLOW.md"
 POINTER = (
     "\n> Shared workflow, the same in every project (leader role, gates, issues lane):\n"
     "> `harness/WORKFLOW.md`.\n"
@@ -394,6 +401,7 @@ def _read_record(root: Path) -> dict[str, Any] | None:
 # ── backups out of git (user decision A: .git/info/exclude) ──────────────────
 
 IGNORE_ENTRY = ".harness/migrations/"
+EXCLUDE_LINKED = "git's info/exclude is linked to another file; make it a file of its own"
 
 
 def _git(root: Path, *args: str) -> str | None:
@@ -437,6 +445,8 @@ def _add_exclude(root: Path) -> None:
     text = path.read_text("utf-8") if path.is_file() else ""
     if entry in text.splitlines():
         return
+    if not _exclude_is_the_clones(root):
+        raise MigrationError(f"{EXCLUDE_LINKED}; nothing was changed")
     path.parent.mkdir(parents=True, exist_ok=True)
     sep = "" if not text or text.endswith("\n") else "\n"
     path.write_text(f"{text}{sep}{entry}\n", "utf-8")
@@ -458,8 +468,38 @@ def _check_changelog(root: Path) -> None:
         say("WARN", _changelog.not_activated_warning(root))
 
 
+def _migrate_hint(root: Path) -> str:
+    return f"bash {TOOLKIT}/install.sh {root} --migrate (dry-run first)"
+
+
+def _claude_md(root: Path) -> str:
+    path = root / "CLAUDE.md"
+    return path.read_text("utf-8", errors="replace") if path.is_file() else ""
+
+
+def _check_workflow(root: Path) -> None:
+    """The rules reach the sessions (issue #137): WARN with the fix; writes nothing."""
+    problem = _workflow.import_problem(_claude_md(root))
+    if problem:
+        say("WARN", f"{problem}; run {_migrate_hint(root)}")
+    elif not _workflow.in_sync(root):
+        say(
+            "WARN",
+            f"{_workflow.COPY}, which CLAUDE.md imports, is not a copy of the toolkit's rules: "
+            "run bash harness/workflow_sync.sh (each new Claude session does)",
+        )
+    elif _git(root, "ls-files", "--", _workflow.COPY):
+        say(
+            "WARN",
+            f"git tracks {_workflow.COPY}: the next toolkit update cannot reach it; untrack it "
+            f"(git rm --cached {_workflow.COPY}) and commit",
+        )
+    else:
+        say("OK", f"CLAUDE.md imports {_workflow.COPY}, equal to the toolkit's")
+
+
 def _check_level(root: Path) -> int:
-    hint = f"bash {TOOLKIT}/install.sh {root} --migrate (dry-run first)"
+    hint = _migrate_hint(root)
     try:
         record = _read_record(root)
     except MigrationError as exc:
@@ -479,10 +519,23 @@ def _check_level(root: Path) -> int:
 def _with_fragment(tpl: _templates.Template, text: str) -> str:
     """`text` with the current version of an absent fragment added."""
     if tpl.id == "claude-import":
-        return f"{IMPORT}\n\n" + text
+        return f"{_workflow.IMPORT}\n\n" + text
     if tpl.id == "agents-pointer":
         return text.rstrip("\n") + "\n" + POINTER
     raise MigrationError(f"{tpl.path}: no rule to add fragment {tpl.id}")
+
+
+def _with_import(tpl: _templates.Template, state: _templates.State, text: str) -> str:
+    """CLAUDE.md with the current import and without the old one. Raises when the old one is
+    not as the template writes it: that text is the project's."""
+    new = _with_fragment(tpl, text) if state.kind == "absent" else _workflow.upgraded(text)
+    if _workflow.import_problem(new):
+        raise MigrationError(
+            f"{tpl.path}: {_workflow.OLD_IMPORT} is not alone in its line, or is inside a code "
+            f"block or a comment: put {_workflow.IMPORT} in a line of its own instead, by hand, "
+            "then re-run; nothing was changed"
+        )
+    return new
 
 
 def build_record(root: Path, tset: str, texts: dict[str, str]) -> dict[str, Any]:
@@ -501,6 +554,20 @@ def build_record(root: Path, tset: str, texts: dict[str, str]) -> dict[str, Any]
             state = _templates.State("absent" if tpl.mode == "whole" else "nofile")
         entries[tpl.path] = _templates.record_entry(tpl, state)
     return {"migration_level": MIGRATION_LEVEL_RECORDED, "set": tset, "templates": entries}
+
+
+def _managed_text(tpl: _templates.Template, state: _templates.State, path: Path) -> str | None:
+    """What the migration writes in <path>, None when nothing (the Makefile has its own rules)."""
+    if tpl.mode == "whole":
+        outdated = state.kind == "absent" or state.version != tpl.current
+        return tpl.current_text if outdated else None
+    if tpl.path == "Makefile" or state.kind == "nofile":
+        return None
+    text = path.read_text("utf-8")
+    if tpl.id == "claude-import":
+        new = _with_import(tpl, state, text)
+        return new if new != text else None
+    return _with_fragment(tpl, text) if state.kind == "absent" else None
 
 
 def _plan(root: Path) -> dict[str, str]:
@@ -523,10 +590,9 @@ def _plan(root: Path) -> dict[str, str]:
         say("WARN", note)
     for tpl in templates:
         state, path = states[tpl.path], root / tpl.path
-        if tpl.mode == "whole" and (state.kind == "absent" or state.version != tpl.current):
-            planned[tpl.path] = tpl.current_text
-        elif tpl.mode == "fragments" and state.kind == "absent" and tpl.path != "Makefile":
-            planned[tpl.path] = _with_fragment(tpl, path.read_text("utf-8"))
+        new_text = _managed_text(tpl, state, path)
+        if new_text is not None:
+            planned[tpl.path] = new_text
     texts = {
         t.path: planned[t.path] if t.path in planned else (root / t.path).read_text("utf-8")
         for t in templates
@@ -695,6 +761,14 @@ def _ignored(root: Path, rel: str) -> bool:
     return res.returncode == 0
 
 
+def _reincluded(root: Path, rel: str) -> bool:
+    """A .gitignore of the project (`!rel`) decides against ignoring it: no entry of
+    info/exclude can change that. The user's own excludes file weighs less than that entry
+    (git names it by its absolute path)."""
+    rule = _git(root, "check-ignore", "-v", "--no-index", "--", rel) or ""
+    return re.match(r"(?!/)(.*/)?\.gitignore:\d+:!", rule) is not None
+
+
 def _exclude_local(root: Path, rels: list[str]) -> list[str]:
     """Keep each untracked `rel` out of git: info/exclude unless an ignore rule already
     covers it. Returns the entries it added."""
@@ -739,6 +813,106 @@ def _migrate_links_hint(root: Path) -> str:
     )
 
 
+def _exclude_is_the_clones(root: Path) -> bool:
+    """info/exclude is the git dir's own file: through a link of either kind, the entry
+    would go into a file of the project, or of the user."""
+    common, path = (
+        _git(root, "rev-parse", "--git-common-dir"),
+        _git(root, "rev-parse", "--git-path", "info/exclude"),
+    )
+    if common is None or path is None:
+        return True  # outside git nothing is written
+    exclude = root / path
+    if exclude.resolve() != (root / common).resolve() / "info" / "exclude":
+        return False
+    return not exclude.exists() or exclude.stat().st_nlink == 1
+
+
+def _ignore_problem(root: Path) -> str:
+    """Why git would still show the workflow copy, or ""; it writes nothing."""
+    if _reincluded(root, _workflow.COPY):
+        return "an ignore rule of the project re-includes it in git; drop that rule"
+    if not _ignored(root, _workflow.COPY) and not _exclude_is_the_clones(root):
+        return EXCLUDE_LINKED
+    return ""
+
+
+def _copy_dir_problem(root: Path) -> str:
+    """Why what is at the path of the workflow copy may be a file of another place, or ""."""
+    return ".harness is a link" if (root / _workflow.COPY).parent.is_symlink() else ""
+
+
+def _copy_problem(root: Path) -> str:
+    """Why the workflow copy cannot be written without touching the project's git tree or
+    another place, or "". Keeps the copy out of git."""
+    linked = _copy_dir_problem(root)
+    if linked:
+        return linked
+    if (root / _workflow.COPY).is_dir():
+        return "it is a directory; move it away"
+    if _tracked(root, _workflow.COPY):
+        return f"git tracks it; untrack it (git rm --cached {_workflow.COPY}) and commit"
+    problem = _ignore_problem(root)
+    if not problem:
+        _exclude_local(root, [_workflow.COPY])
+        problem = "git still shows it" if _visible(root, [_workflow.COPY]) else ""
+    return problem
+
+
+def _sync_copy(root: Path) -> str:
+    """Make the workflow copy equal to the toolkit's; why it could not, or ""."""
+    try:
+        problem = _copy_problem(root)
+        if not problem:
+            _workflow.write(root)
+    except (MigrationError, OSError) as exc:
+        return str(exc)
+    return problem
+
+
+def sync_workflow(root: Path) -> int:
+    """The SessionStart hook: the copy that CLAUDE.md imports, made or updated (issue #137).
+    Never fails: what it prints goes into the session, which can read the toolkit's file."""
+    text = _claude_md(root)
+    if not _workflow.imports(text, _workflow.IMPORT):
+        say(
+            "WARN",
+            f"{_workflow.import_problem(text)}. If those rules are not in your context, read "
+            f"harness/WORKFLOW.md now. The human fixes it once: {_migrate_hint(root)}",
+        )
+    elif not _workflow.in_sync(root):
+        failed = _sync_copy(root)
+        if failed:
+            say("WARN", f"{_workflow.COPY} not updated: {failed}. Read harness/WORKFLOW.md now")
+        else:
+            say(
+                "OK",
+                f"{_workflow.COPY} updated from the toolkit. If the rules in your context are "
+                f"older, or there are none, read {_workflow.COPY} now",
+            )
+    return 0
+
+
+def _prepare_copy(root: Path, quiet: bool = False) -> None:
+    """The same for the commands that prepare a clone; nothing where it is not imported.
+    quiet: only what goes wrong (install.sh prints its own rows)."""
+    if not _workflow.imports(_claude_md(root), _workflow.IMPORT) or _workflow.in_sync(root):
+        return
+    failed = _sync_copy(root)
+    if failed:
+        say("WARN", f"{_workflow.COPY} not updated: {failed}")
+    elif not quiet:
+        say("OK", f"{_workflow.COPY} updated from the toolkit (this clone only, out of git)")
+
+
+def _install_copy(root: Path) -> int:
+    """install.sh's own step: a CLAUDE.md that it kept may not import the rules."""
+    _prepare_copy(root, quiet=True)
+    if _workflow.import_problem(_claude_md(root)):
+        _check_workflow(root)
+    return 0
+
+
 def link(root: Path, installer: bool = False) -> int:
     """Link this clone to this toolkit: the anchor plus every link git does not track.
     installer: install.sh's own step, which writes the ignore entries itself."""
@@ -763,6 +937,7 @@ def link(root: Path, installer: bool = False) -> int:
         changed.append(ANCHOR)
     if installer:
         return 0
+    _prepare_copy(root)
     return _link_report(root, local, changed, stale)
 
 
@@ -1258,6 +1433,32 @@ def _apply(root: Path, planned: dict[str, str], name: str) -> Path:
     return backup
 
 
+def _needs_copy(root: Path, planned: dict[str, str]) -> bool:
+    """The migrated CLAUDE.md imports the copy. Raises where git, or what is there, would
+    not let it be made and kept up to date, before anything of the project is written."""
+    if not _workflow.imports(planned.get("CLAUDE.md", _claude_md(root)), _workflow.IMPORT):
+        return False
+    problem = _copy_problem(root)
+    if problem:
+        raise MigrationError(f"{_workflow.COPY} cannot be made: {problem}; nothing was changed")
+    return True
+
+
+def _apply_with_copy(root: Path, planned: dict[str, str], copy: bool) -> Path:
+    """The migration and the copy that the new CLAUDE.md imports: both or none."""
+    backup = _apply(root, planned, "templates")
+    if not copy or _workflow.in_sync(root):
+        return backup
+    try:
+        _workflow.write(root)
+    except OSError as exc:
+        _restore_all_or_nothing(root, backup, _read_manifest(backup / "manifest.json"))
+        raise MigrationError(
+            f"{_workflow.COPY} cannot be made: {exc}; every file restored"
+        ) from exc
+    return backup
+
+
 def migrate(root: Path, apply: bool = False, yes: bool = False) -> int:
     check_links(root)
     _check_backup_dir(root)
@@ -1265,15 +1466,22 @@ def migrate(root: Path, apply: bool = False, yes: bool = False) -> int:
         raise MigrationError("the project has no Makefile")
     planned = _plan(root)
     if not planned:
+        if apply and _needs_copy(root, planned):
+            _prepare_copy(root)
+            if not _workflow.in_sync(root):
+                return 1  # it has said why
         say("OK", "already migrated: nothing to change")
         return 0
     if not apply:
         print(_diff(root, planned), end="")
         say("OK", f"dry-run, nothing written; would change: {', '.join(planned)}")
+        if not _workflow.in_sync(root):
+            say("OK", f"then makes {_workflow.COPY}, this clone's copy of the rules, out of git")
         say("OK", f"backups: {_exclude_plan(root)}")
         print(f"to write it: bash {TOOLKIT}/install.sh {root} --migrate --apply")
         return 0
     _confirm(yes, f"write {', '.join(planned)}?")
+    copy = _needs_copy(root, planned)
     note = _exclude_plan(root)
     try:  # before any project file: backups never appear unignored
         _add_exclude(root)
@@ -1281,7 +1489,7 @@ def migrate(root: Path, apply: bool = False, yes: bool = False) -> int:
         raise MigrationError(
             f"cannot write the info/exclude entry ({exc}); nothing changed"
         ) from exc
-    backup = _apply(root, planned, "templates")
+    backup = _apply_with_copy(root, planned, copy)
     say("OK" if not note.startswith("not a git") else "WARN", f"backups: {note}")
     say("OK", f"migrated: {', '.join(planned)} (rollback: --rollback {backup.name})")
     return 0
@@ -1333,6 +1541,23 @@ def _restore_all_or_nothing(root: Path, backup: Path, manifest: dict[str, Any]) 
         raise MigrationError(f"{exc}; the migrated files were put back, nothing undone") from exc
 
 
+def _drop_copy(root: Path) -> None:
+    """Without its import, the copy of the toolkit's rules is left over. One that git tracks
+    is the project's, and one behind a link is not this clone's."""
+    copy = root / _workflow.COPY
+    if _workflow.imports(_claude_md(root), _workflow.IMPORT) or not os.path.lexists(copy):
+        return
+    linked = _copy_dir_problem(root)
+    if linked:
+        say("WARN", f"{_workflow.COPY} not deleted: {linked}")
+        return
+    try:
+        if not _tracked(root, _workflow.COPY):
+            copy.unlink()
+    except (MigrationError, OSError) as exc:
+        say("WARN", f"{_workflow.COPY} is left over, delete it: {exc}")
+
+
 def rollback(root: Path, name: str, apply: bool = False, yes: bool = False) -> int:
     backup = root / MIGRATIONS / name
     if "/" not in name:
@@ -1360,19 +1585,25 @@ def rollback(root: Path, name: str, apply: bool = False, yes: bool = False) -> i
         print(f"to undo it: bash {TOOLKIT}/install.sh {root} --rollback {name} --apply")
         return 0
     _confirm(yes, f"undo {name}?")
+    imported = _workflow.imports(_claude_md(root), _workflow.IMPORT)
     _restore_all_or_nothing(root, backup, manifest)
+    if imported:  # this rollback may take the import away, and the copy with it
+        _drop_copy(root)
     say("OK", f"rolled back {name}: {', '.join(files)}")
     return 0
 
 
-def _links_command(args: list[str], apply: bool, yes: bool) -> int:
-    """link <project> [--installer] | migrate-links <project> [--apply [--yes]]; else
-    the usage (exit 2)."""
+def _clone_command(args: list[str], apply: bool, yes: bool) -> int:
+    """link <project> [--installer] | sync-workflow <project> [--installer] |
+    migrate-links <project> [--apply [--yes]]; else the usage (exit 2)."""
     if args[:1] == ["migrate-links"] and len(args) == 2:
         return migrate_links(Path(args[1]).resolve(), apply, yes)
     installer = args[2:] == ["--installer"]
     if args[:1] == ["link"] and (len(args) == 2 or installer) and not (apply or yes):
         return link(Path(args[1]).resolve(), installer=installer)
+    if args[:1] == ["sync-workflow"] and (len(args) == 2 or installer) and not (apply or yes):
+        root = Path(args[1]).resolve()
+        return _install_copy(root) if installer else sync_workflow(root)
     print(__doc__, file=sys.stderr)
     return 2
 
@@ -1386,12 +1617,13 @@ def main(argv: list[str]) -> int:
             return migrate(Path(args[1]).resolve(), apply, yes)
         if len(args) == 2 and args[0] == "level":  # make check, section 8
             _check_changelog(Path(args[1]).resolve())
+            _check_workflow(Path(args[1]).resolve())
             return check_level(Path(args[1]).resolve())
         if len(args) == 3 and args[0] == "register" and args[2] in _templates.SETS:
             return register(Path(args[1]).resolve(), args[2])
         if len(args) == 3 and args[0] == "rollback":
             return rollback(Path(args[1]).resolve(), args[2], apply, yes)
-        return _links_command(args, apply, yes)
+        return _clone_command(args, apply, yes)
     except MigrationError as exc:
         say("FAIL", f"refused: {exc}", sys.stderr)
         return 1

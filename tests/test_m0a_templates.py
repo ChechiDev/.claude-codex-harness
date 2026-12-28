@@ -26,7 +26,7 @@ LINKS = {
     "harness": "lib",
 }
 README = "docs/plan/issues/README.md"
-IMPORT = "@harness/WORKFLOW.md"
+IMPORT = "@.harness/WORKFLOW.md"
 OLD_REV = "54ca858"  # Makefile before harness.mk (tests/test_harness_mk.py)
 
 

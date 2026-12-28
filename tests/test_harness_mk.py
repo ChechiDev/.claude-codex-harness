@@ -471,7 +471,7 @@ def test_harness_link_runs_a_toolkit_with_quotes_in_its_path(tmp_path: Path) -> 
 @pytest.mark.parametrize("template", TEMPLATES)
 def test_claude_md_template_imports_the_shared_workflow(template: str) -> None:
     text = (TOOLKIT / template / "CLAUDE.md").read_text()
-    assert "\n@harness/WORKFLOW.md\n" in text
+    assert "\n@.harness/WORKFLOW.md\n" in text
     assert "## Project context" in text
     assert "Hard harness rules" not in text  # now shared, in WORKFLOW.md
 
@@ -509,7 +509,7 @@ def test_migrate_moves_an_untouched_project_to_harness_mk(tmp_path: Path, templa
     assert not re.search(r"^(plan|status|check):", text, re.MULTILINE)
     origins = _origins(root)
     assert all(origins.get(t) == "harness/harness.mk" for t in HARNESS_TARGETS)
-    assert (root / "CLAUDE.md").read_text().startswith("@harness/WORKFLOW.md\n")
+    assert (root / "CLAUDE.md").read_text().startswith("@.harness/WORKFLOW.md\n")
     assert "harness/WORKFLOW.md" in (root / "AGENTS.md").read_text()
 
 

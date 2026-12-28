@@ -5,17 +5,20 @@ Usage: python3 /toolkit/compat/_rehearse.py ROOT [--check-cmd CMD]
 
 Steps, in order; the first one that fails stops the rehearsal:
   snapshot          every file git sees (tracked + untracked, not ignored) with its
-                    sha256, every link of the project and CLAUDE_HOME, info/exclude
+                    sha256, every link of the project and CLAUDE_HOME, info/exclude, and the
+                    workflow copy (.harness/WORKFLOW.md, which git ignores)
   check-before      CMD (default `make check`, as `compat run`; no -s: MAKEFLAGS would
                     silence nested make output a project test may assert on); red here means
                     the rehearsal proves nothing: verdict inconclusive
   dry-run           `_upgrade.py migrate ROOT`: must succeed and change nothing
   apply             `--apply --yes`: links identical, record at the current versions
-                    and migration level, exclude entry present
+                    and migration level, exclude entry present, and the workflow copy equal
+                    to the toolkit's and out of git where CLAUDE.md imports it
   check-after       CMD again: must stay green
   rollback-dry-run  `rollback ROOT <migration>`: must succeed and change nothing
   rollback          `--apply --yes`: files and links back to the snapshot, except the
-                    declared ones (ROLLBACK_EXCEPTIONS and the exclude entry)
+                    declared ones (ROLLBACK_EXCEPTIONS and the exclude entries of the backups
+                    and of the workflow copy); that copy goes away with its import
 
 Prints a JSON report; exit 0 pass, 1 fail, 2 inconclusive.
 """
@@ -38,6 +41,7 @@ sys.path.insert(0, str(TOOLKIT / "lib"))
 
 import _templates  # noqa: E402
 import _upgrade  # noqa: E402
+import _workflow  # noqa: E402
 
 UPGRADE = TOOLKIT / "lib" / "_upgrade.py"
 DEFAULT_CHECK = "make check"
@@ -80,16 +84,31 @@ def _exclude_lines(root: Path) -> list[str]:
     return target[0].read_text("utf-8").splitlines()
 
 
+def _copy_sha(root: Path) -> str | None:
+    """The workflow copy as it is. Apart from `files`: git ignores it once migrated, and a
+    rollback may rightly leave it updated."""
+    path = root / _workflow.COPY
+    if path.is_symlink():
+        return f"link {os.readlink(path)}"
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+
+
 def snapshot(root: Path) -> Snapshot:
-    """Files git sees (sha256), links of the project and CLAUDE_HOME, info/exclude."""
+    """Files git sees (sha256), links of the project and CLAUDE_HOME, info/exclude and the
+    workflow copy."""
     rels = _git_files(root)
     files: dict[str, str] = {}
     for rel in _walk_files(root) if rels is None else rels:
         path = root / rel
-        if path.is_file() and not path.is_symlink():
+        if rel != _workflow.COPY and path.is_file() and not path.is_symlink():
             files[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
     links = {k: list(v) for k, v in _upgrade.link_snapshot(root).items()}
-    return {"files": files, "links": links, "exclude": _exclude_lines(root)}
+    return {
+        "files": files,
+        "links": links,
+        "exclude": _exclude_lines(root),
+        "workflow_copy": _copy_sha(root),
+    }
 
 
 def compare(s0: Snapshot, s1: Snapshot, allow: tuple[str, ...] = ()) -> list[str]:
@@ -114,6 +133,29 @@ def _exclude_diff(s0: Snapshot, s1: Snapshot, allowed: set[str]) -> list[str]:
     diffs = [f"info/exclude: removed {line!r}" for line in before if line not in after]
     extra = [line for line in after if line not in before and line not in allowed]
     return diffs + [f"info/exclude: added {line!r}" for line in extra]
+
+
+def _copy_diff(s0: Snapshot, s1: Snapshot) -> list[str]:
+    a, b = s0.get("workflow_copy"), s1.get("workflow_copy")
+    return [] if a == b else [f"{_workflow.COPY}: changed ({a} -> {b})"]
+
+
+def _imports_copy(root: Path) -> bool:
+    path = root / "CLAUDE.md"
+    text = path.read_text("utf-8", errors="replace") if path.is_file() else ""
+    return _workflow.imports(text, _workflow.IMPORT)
+
+
+def _copy_problems(root: Path, before: Snapshot, after: Snapshot, dropped: bool) -> list[str]:
+    """Where CLAUDE.md imports the workflow copy, it is the toolkit's and out of git; it goes
+    away with its import (dropped: the rollback took it); where there was none, no change."""
+    if _imports_copy(root):
+        problems = [] if _workflow.in_sync(root) else ["imported, but not equal to the toolkit's"]
+        problems += ["git shows it"] if _upgrade._visible(root, [_workflow.COPY]) else []
+        return [f"{_workflow.COPY}: {problem}" for problem in problems]
+    if dropped:
+        return [f"{_workflow.COPY}: left behind"] if after.get("workflow_copy") else []
+    return _copy_diff(before, after)
 
 
 def record_problems(record: dict[str, Any]) -> list[str]:
@@ -155,8 +197,11 @@ class Rehearsal:
         self.migration = ""
         self.record: dict[str, Any] | None = None
         self.changed: list[str] = []
+        self.imported = False  # the migrated CLAUDE.md imports the workflow copy
         target = _upgrade.exclude_target(root)
         self.exclude_entry = target[1] if target else ""
+        prefix = self.exclude_entry.removesuffix(_upgrade.IGNORE_ENTRY)
+        self.copy_entry = f"{prefix}{_workflow.COPY}" if target else ""
 
     def _step(self, name: str, ok: bool, output: str) -> bool:
         self.steps.append({"name": name, "ok": ok, "output": output[-OUTPUT_KEEP:]})
@@ -178,7 +223,7 @@ class Rehearsal:
 
     def _unchanged(self, name: str, before: Snapshot, code: int, out: str) -> bool:
         diffs = compare(before, after := snapshot(self.root))
-        diffs += _exclude_diff(before, after, set())
+        diffs += _exclude_diff(before, after, set()) + _copy_diff(before, after)
         if diffs:
             out += "\n[FAIL] changed something:\n" + "\n".join(diffs)
         return self._step(name, code == 0 and not diffs, out)
@@ -223,6 +268,8 @@ class Rehearsal:
         problems = [d for d in compare(before, after) if d.startswith("links ")]
         problems += [] if self.migration else ["no migration id in the output"]
         problems += self._record_problems()
+        self.imported = _imports_copy(self.root)
+        problems += _copy_problems(self.root, before, after, dropped=False)
         if self.exclude_entry and self.exclude_entry not in after["exclude"]:
             problems.append(f"info/exclude lacks {self.exclude_entry}")
         if problems:
@@ -238,7 +285,8 @@ class Rehearsal:
         code, out = self._upgrade("rollback", str(self.root), self.migration, "--apply", "--yes")
         final = self.final = snapshot(self.root)
         diffs = compare(self.s0, final, ROLLBACK_EXCEPTIONS)
-        diffs += _exclude_diff(self.s0, final, {self.exclude_entry})
+        diffs += _exclude_diff(self.s0, final, {self.exclude_entry, self.copy_entry})
+        diffs += _copy_problems(self.root, self.s0, final, dropped=self.imported)
         if diffs:
             out += "\n[FAIL] not back to the snapshot:\n" + "\n".join(diffs)
         return self._step("rollback", code == 0 and not diffs, out)

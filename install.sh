@@ -28,6 +28,12 @@
 # COPY (customizable per project, NOT overwritten unless --force):
 #   CLAUDE.md AGENTS.md Makefile CHECKPOINTS.md docs/ progress/
 #
+# SYNCED COPY (this machine only, out of git): .harness/WORKFLOW.md, the workflow rules
+# that CLAUDE.md imports. Claude Code does not load an import through the harness/ link
+# (the file is outside the project), so each clone has a real copy; the SessionStart hook
+# (lib/workflow_sync.sh) keeps it equal to lib/WORKFLOW.md. Only where CLAUDE.md imports
+# it: a project installed before it changes nothing until --migrate.
+#
 # GENERATED (never copied): feature_list.json is produced from docs/plan/.
 #
 # CHANGELOG (docs/design/releases.md): a new install (the harness never installed
@@ -41,8 +47,8 @@
 # terminal outside an agent session, --yes included.
 #
 # SHARED through the harness/ symlink: the harness Make targets (lib/harness.mk,
-# included by the copied Makefile) and the workflow rules (lib/WORKFLOW.md,
-# imported by the copied CLAUDE.md), so a change there reaches every project.
+# included by the copied Makefile) and the workflow rules (lib/WORKFLOW.md, through the
+# synced copy above), so a change there reaches every project.
 # --migrate moves a project installed before that to this shape: it drops the
 # harness targets copied into its Makefile (only when unchanged), adds the include
 # and the import, and verifies the result (lib/_upgrade.py). It is a dry-run (diff
@@ -219,6 +225,10 @@ else
   IGNORES+=(.venv/ __pycache__/ .pytest_cache/ .mypy_cache/ .ruff_cache/ "pyproject.toml.bak.*"
             .coverage ".coverage.*" coverage.xml htmlcov/)
 fi
+# A new install ignores the synced copy here; an existing project's .gitignore is not
+# edited for it (parallel-start refuses a worktree that changes): sync-workflow uses
+# .git/info/exclude there.
+[ "$FRESH" -eq 1 ] && IGNORES+=(.harness/WORKFLOW.md)
 touch "$DEST/.gitignore"
 # A last line without its newline would swallow the first appended entry.
 [ -s "$DEST/.gitignore" ] && [ -n "$(tail -c 1 "$DEST/.gitignore")" ] && printf '\n' >> "$DEST/.gitignore"
@@ -226,6 +236,9 @@ for entry in "${IGNORES[@]}"; do
   grep -qxF -- "$entry" "$DEST/.gitignore" || printf '%s\n' "$entry" >> "$DEST/.gitignore"
 done
 row "$GREEN" "[gen]" "feature_list.json .gitignore"
+
+# --- The copy of the workflow rules that CLAUDE.md imports (now that git ignores it) ---
+python3 "$TOOLKIT/lib/_upgrade.py" sync-workflow "$DEST" --installer
 
 # --- Python deps (before the root commit, so uv.lock is part of it) ---
 CHECK=1
