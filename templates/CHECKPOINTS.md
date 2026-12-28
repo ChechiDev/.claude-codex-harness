@@ -10,7 +10,8 @@
 - [ ] Base files: `AGENTS.md`, `CLAUDE.md`, `Makefile`, `CHECKPOINTS.md`, `docs/plan/PLAN.md`.
 - [ ] Docs: `docs/architecture.md`, `docs/conventions.md`, `docs/verification.md`.
 - [ ] Symlinks installed: `.claude/agents`, `.claude/codex`, `harness/`; dirs `docs/plan`, `docs/reference`.
-- [ ] `make check` finishes with exit 0 (includes plan↔feature_list sync).
+- [ ] `make check` finishes with exit 0 (includes plan↔feature_list sync). Tiered suite: the
+      harness's partial check of the subtask; the implementer does not run `make check`.
 
 ## C2 — The state is consistent
 - [ ] At most one leaf `in_progress` in the plan.
@@ -29,7 +30,9 @@
 - [ ] The ORM model is not used as a domain entity (there is mapping in infra).
 
 ## C4 — Quality and security
-- [ ] `make verify` green (ruff + strict mypy + pytest).
+- [ ] `make verify` green (ruff + strict mypy + pytest). Tiered suite (the `Makefile`
+      declares `TEST_FILES`): a subtask's box is `bash harness/run_check.sh --subset <N.M.K>`
+      green; nobody runs the full suite for it.
 - [ ] **SOLID / clean code**: single responsibility; no monster functions (ruff
       C90/PLR09xx caps pass); **DRY** — no duplicated logic, reuses what exists.
 - [ ] **Micro-task scope**: only the subtask's declared `files:` (1-3, or none for a confirmed test-only subtask) were touched.
