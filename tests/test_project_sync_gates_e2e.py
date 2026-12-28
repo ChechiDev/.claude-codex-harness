@@ -188,7 +188,13 @@ def test_gates_mirror_the_plan_and_the_map_stays_local(tmp_path: Path) -> None:
     assert len(mapped) == 3
     assert (cycle.project.root / MAP / ".gitignore").read_text() == "*\n"
 
+    # the close is mirrored too: the card is up to date without waiting for a gate
+    assert items[SID]["values"]["Status"] == "In progress"
     cycle.gate("doc", SID)
+    assert "project-sync:" in cycle.outputs[f"doc {SID}"], cycle.outputs[f"doc {SID}"]
+    closed = cycle.by_plan_id()
+    assert closed[SID]["values"]["Status"] == "Done"
+    assert closed["1.1"]["values"]["Subtasks"] == "1/1"
     assert not [f for f in cycle.committed() if f.startswith(MAP)]  # local, never committed
     assert git(cycle.project, "status", "--porcelain", "--untracked-files=all") == ""
     assert sorted(p.name for p in (cycle.project.root / MAP).glob("*.json")) == mapped
@@ -230,6 +236,7 @@ def test_a_failing_or_hanging_github_never_changes_a_gate(tmp_path: Path) -> Non
 
     cycle.mode("fail")
     cycle.gate("doc", SID)
+    assert WARN.search(cycle.outputs[f"doc {SID}"])  # a WARN: the close stands
     assert not [f for f in cycle.committed() if f.startswith(MAP)]
     assert git(cycle.project, "status", "--porcelain") == ""
     assert any(ln.startswith("pr create") for ln in cycle.gh_log())
@@ -276,7 +283,9 @@ def test_a_second_clone_never_moves_the_first_ones_task_back(tmp_path: Path) -> 
     git(a, "push", "-q", "origin", branch)
     before = cycle.by_plan_id()["1.1"]["values"]
     before_sub = cycle.by_plan_id()[SID]["values"]
-    assert before["Status"] == "In progress" and before["Gate"] == f"code {SID}: APPROVED"
+    # the close was mirrored: its only subtask done, its PR open
+    assert before["Status"] == "In review" and before["Gate"] == f"code {SID}: APPROVED"
+    assert before_sub["Status"] == "Done"
 
     # B: another clone, its own branch, an older view of task 1.1 (nothing done yet)
     clone = tmp_path / "B"

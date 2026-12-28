@@ -22,7 +22,7 @@ import pytest
 from conftest import TOOLKIT
 
 PROJECT_TOML = '[project]\nowner = "acme"\nnumber = 7\n'
-WRITE_VERBS = ("field-create", "item-create", "item-edit")
+WRITE_VERBS = ("field-create", "item-create", "item-edit", "item-delete")
 FULL_STATUS = ["Planned", "In progress", "In review", "Done", "Closed", "Superseded"]
 MAP_DIR = Path("progress/project_items")
 
@@ -47,6 +47,8 @@ class FakeGitHub:
     timeout_at_write: int | None = None
     lose_create_answer: bool = False  # create the item, then time out (answer lost)
     graphql_errors: bool = False
+    before_delete: Callable[[dict[str, Any]], None] | None = None
+    fail_delete: bool = False
     new_on_top: bool = False  # a new draft lands first (GitHub does not say where)
     calls: list[list[str]] = field(default_factory=list)
     timeouts: list[float] = field(default_factory=list)
@@ -113,6 +115,7 @@ class FakeGitHub:
             ("project", "field-create"): self._field_create,
             ("project", "item-create"): self._item_create,
             ("project", "item-edit"): self._item_edit,
+            ("project", "item-delete"): self._item_delete,
         }
         handler = handlers.get(tuple(args[1:3]))
         if handler is None:
@@ -133,6 +136,8 @@ class FakeGitHub:
             pairs[key] = (flag, val)
         if _moving(["api", "graphql", *args]):
             return self._move(pairs)
+        if "node(id: $item)" in pairs["query"][1]:
+            return self._reread(pairs["item"][1])
         assert pairs["owner"] == ("-f", "acme")
         assert pairs["number"] == ("-F", "7")
         assert "query" in pairs
@@ -186,14 +191,16 @@ class FakeGitHub:
                         "field": ref,
                     }
                 )
+        values += item.get("other_nodes", [])  # value types the mirror does not read
         return {
             "id": item["id"],
-            "isArchived": False,
+            "isArchived": item.get("archived", False),
             "content": {
                 "__typename": "DraftIssue",
                 "id": item["content_id"],
                 "title": item["title"],
                 "body": item["body"],
+                "assignees": {"totalCount": len(item.get("assignees", []))},
             },
             "fieldValues": {"pageInfo": {"hasNextPage": False}, "nodes": values},
         }
@@ -243,6 +250,20 @@ class FakeGitHub:
             self.lose_create_answer = False
             raise subprocess.TimeoutExpired(["gh"], 30)
         return project_sync.Result(0, item_id + "\n", "")
+
+    def _reread(self, item_id: str) -> project_sync.Result:
+        """One item again (right before it is deleted); None once it is gone."""
+        if self.before_delete is not None:  # someone touches it in the web meanwhile
+            self.before_delete(self.items[item_id])
+        node = self._node(self.items[item_id]) if item_id in self.items else None
+        return project_sync.Result(0, json.dumps({"data": {"node": node}}), "")
+
+    def _item_delete(self, args: list[str]) -> project_sync.Result:
+        assert args[0] == "7" and _opt(args, "owner") == "acme"
+        if self.fail_delete:
+            return project_sync.Result(1, "", "HTTP 403: forbidden")
+        item = self.items.pop(str(_opt(args, "id")))
+        return project_sync.Result(0, item["id"] + "\n", "")
 
     def _item_edit(self, args: list[str]) -> project_sync.Result:
         target = _opt(args, "id")

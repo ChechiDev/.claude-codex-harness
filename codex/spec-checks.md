@@ -21,6 +21,7 @@ An issue subtask has the id `ISS-<n>.<k>` where these say `N.M.K`.
 - **Acceptance**: every subtask has observable criteria, one test path each
   (`tests/acceptance/test_<id>.<ext>`); no criterion that only an
   implementation detail could check.
+- `plain:`, `done_when:`, `try_it:`: optional, but never false.
 - **Baseline** (`phase` and `task` modes; `status: baseline`: work that existed before the harness; it
   will skip the plan, code and doc gates, so this is its only review): read the
   declared `files:` and the tests its `acceptance:` names, and request changes

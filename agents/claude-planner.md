@@ -51,7 +51,8 @@ user, never run a gate, never set or change a `status:` (except writing
    - goal: <one sentence>
    ```
    If `harness.toml` `[git]` uses `{ticket}`, every task also needs
-   `- ticket: <id>` (the leader passes the ids). Together the tasks must cover
+   `- ticket: <id>` (the leader passes the ids). With `[project]` in
+   `harness.toml`, every task also has its plain words (below). Together the tasks must cover
    the phase goal. Never break down phase N+1 before phase N is done and
    `PHASE_CLOSE_APPROVED`.
 3. **Task kickoff specs** (one task at a time): one spec per subtask of that task
@@ -83,6 +84,23 @@ user, never run a gate, never set or change a `status:` (except writing
    `none` needs its reason (internal refactor, tests only…). Anything that breaks
    an interface, a format, a command or a default is `incompatible: yes: <what>`;
    never understate it. The task and issue gates refuse to run without it.
+   **Plain words** (only when `harness.toml` has `[project]`: the GitHub Project's cards
+   show them): three one-line fields, in a task right after its `- goal:`, in an `N.M.K`
+   spec right after `- depends:`:
+   ```markdown
+   - plain: Checks the map you give it before drawing anything. If a line is wrong, you see which one and why, not a crash.
+   - done_when: A good map opens; a map with a mistake is refused, naming the line.
+   - try_it: Open `maps/broken.txt` and read the message.
+   ```
+   `plain` says what it does and what for, in 1-3 sentences for someone who uses the
+   program and does not program: what they will notice (for internal work, what it makes
+   possible: "You will not see it yet: ..."). `done_when` is the acceptance criteria in
+   the same words, `try_it` how a person tries it by hand (nothing to try yet: say when
+   there will be). In the language of the plan; no class, file or pattern names (a path or command only in
+   `try_it`), no promise the spec does not make. They describe the contract, they never
+   replace `goal:` or `acceptance:`. Write them only in what this brief writes: never
+   edit an approved (sealed) phase or spec to add them (its card uses its goal, its
+   description and its criteria).
 4. **Issue specs** `ISS-<n>.<k>` in `docs/plan/issues/ISS-<n>-<slug>/ISS-<n>.<k>-<slug>.md`:
    same format and rules as `N.M.K` (the changelog declaration included, and
    `migrates:` as in step 3). Fill the header's `origin:` and `goal:`. An

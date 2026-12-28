@@ -1060,7 +1060,8 @@ publish_close() {
 
 # GitHub Project mirror (docs/configuration.md [project], opt-in): once a gate's verdict
 # is final, recorded and sealed, the harness runs project-sync itself, never a model.
-# Which: an approved plan (roadmap, phase, task, subtask plan), every code verdict and
+# Which: an approved plan (roadmap, phase, task, subtask plan), every code verdict, every
+# subtask close (its commit is the final word, project_sync_after_close) and
 # every task-close / phase-close verdict; never the issues lane (not mirrored). The
 # whole run has PROJECT_SYNC_BUDGET seconds (each gh call its [project] timeout) and
 # is a WARN at most: it never changes the verdict, the seal or this script's exit
@@ -1075,7 +1076,7 @@ PROJECT_SYNC_BUDGET=120
 project_sync_due() {
   case "$2" in ISS-*|draft|"") return 1 ;; esac
   case "$1" in
-    code|task-close|phase-close) return 0 ;;
+    code|close|task-close|phase-close) return 0 ;;
     roadmap|phase|task|plan) [ -n "$4" ] && [ "$3" = "$4" ] ;;
     *) return 1 ;;
   esac
@@ -1115,11 +1116,25 @@ project_sync_after() {
   esac
   return 0
 }
+# After the close commit of subtask $1 and its PR step (which needs a clean tree, and
+# gives the cards their PR). A map that an earlier release committed is still tracked:
+# written now it would dirty the tree for a `pr` retry, so it waits for the next gate.
+project_sync_after_close() {
+  local tracked
+  project_sync_due close "$1" "" "" && project_sync_configured || return 0
+  if ! tracked="$(git ls-files -- progress/project_items 2>/dev/null)"; then
+    warn "project-sync skipped: git cannot list its map; the close stands, run make project-sync" >&2
+    return 0
+  fi
+  [ -z "$tracked" ] || return 0
+  project_sync_after
+}
 
 case "$PHASE" in
   seal)    exec python3 "$HARNESS_DIR/_guard.py" seal "$@" ;;
   close)   [ -n "${1:-}" ] || usage; attempt_begin close "$1" || exit 1
-           close_attempt "$1" || exit 1; open_pr_if_due "$1"; exit 0 ;;
+           close_attempt "$1" || exit 1; open_pr_if_due "$1"
+           project_sync_after_close "$1"; exit 0 ;;
   pr)      [ -n "${1:-}" ] || usage; attempt_begin pr "$1" || exit 1
            open_pr_attempt "$1"; exit $? ;;
   # Selection contract (issue #65, I4b): Codex reviews progress/oracle_contract.json,
@@ -1817,6 +1832,7 @@ if [ "$PHASE" = "doc" ]; then
   doc_repair_loop "$ID" || exit 1
   close_attempt "$ID" || exit 1
   open_pr_if_due "$ID"
+  project_sync_after_close "$ID"
   exit 0
 fi
 
