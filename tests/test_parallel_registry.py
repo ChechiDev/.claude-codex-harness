@@ -1336,5 +1336,7 @@ def test_nothing_is_connected_to_it_yet() -> None:
     gates = {"_harness.py", "_issue.py", "_oracle.py", "_contract.py", "_pr.py", "_guard.py"}
     shell = {"review_with_codex.sh", "harness.mk"}
     # make orchestrate reads the pair and publishes a lone line's task-close.
-    orchestrator = {f"_orchestrate{name}.py" for name in ("", "_base", "_clean", "_finish", "_plan")}
+    orchestrator = {
+        f"_orchestrate{name}.py" for name in ("", "_base", "_clean", "_finish", "_plan")
+    }
     assert named <= {f"_parallel{name}.py" for name in names} | gates | orchestrator | shell
