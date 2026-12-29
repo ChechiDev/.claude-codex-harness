@@ -177,6 +177,16 @@ claude-planner subagents keep the model of their own frontmatter, unless the use
 approves Opus for the implementer after 2 `code` gate rejections (see "Model
 routing").
 
+### Orchestrated task
+
+`make orchestrate` (the user, in a herdr pane) opens the `orchestrator`: it runs a whole task,
+one clean session per unit, and stops for the user before the task-close. A session it
+launches gets the user's authorization in its first prompt, for that unit only: that covers
+the stops for an OK inside it, and nothing irreversible. There the leader takes the option it
+recommends and records it with `python3 harness/_orchestrate.py note` instead of asking. No
+other session runs the rest of that program. The merge is still the user's call: their OK to
+the finished task, tied to its commit.
+
 ### A pair of parallel lines
 
 Two tasks, or a task and an issue, may run at the same time as a **pair**, only when the

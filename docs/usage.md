@@ -401,6 +401,50 @@ Area CORE · 2 tasks
     2.3 Graph · in progress
 ```
 
+## 8a. A whole task unattended (`make orchestrate`)
+
+In a [herdr](https://herdr.dev) pane, at the project root, `make orchestrate` turns that pane
+into the `orchestrator` session (`agents/orchestrator.md`, sonnet / medium). Tell it "do task
+1.2" and leave:
+
+1. **Kickoff** of the task in a clean session, if it has no approved subtasks yet.
+2. **One clean session per subtask**, each in its own tab, in the order of their `depends:`,
+   up to its close commit. The model and effort are those of `harness.toml [sessions]`. One at
+   a time; two tasks in parallel only when you ask (the rules of a pair of parallel lines).
+3. **It stops before the task-close** and tells you what was done, what was decided without
+   you and why, unstable tests and doubts, and how to try it by hand.
+4. **With your OK**: task-close, PR, merge **only with a green CI**, and cleaning (its tabs, the
+   task branch here and in origin). The OK is for the commit you were shown: if anything else
+   is committed after it, it asks again.
+
+With `auto_pr` (the default) the PR is already open at step 3, because the last close opens it:
+what waits for you is the task-close and the merge.
+
+**What it decides alone.** Where a session would ask you and recommends an option, that option
+is taken and recorded with its reason, the kickoff included. It asks before anything
+irreversible.
+
+**When it stops and tells you**: a permission dialog in a session (it never answers one: do it in
+that tab), a quota that does not say when it comes back (with an hour, it waits and goes on), a
+gate that rejects twice with no way out or reaches its cap, a red CI (its failed GitHub Actions
+jobs run again once, and that is told as a doubt), a PR with no CI or that GitHub does not let
+in, the guard, a session that went away, or one that works for hours without progress.
+
+**If you close the window**, open another with `make orchestrate` and name the task: the state
+is git and the plan, and it goes on with the session, the merge or the cleaning that was half
+done. There is one orchestrator per project. It closes only the tabs it opened, once their
+session is over; one where you started something else is yours.
+
+```bash
+python3 harness/_orchestrate.py next 1.2      # where the task is (any terminal)
+python3 harness/_orchestrate.py summary 1.2   # what was done, decided and doubted
+python3 harness/_orchestrate.py log 1.2       # everything it recorded, in order
+```
+
+The record and the gate logs are in `.git/harness-orchestrator/`: local, out of git. Without
+herdr it says so and does nothing. With Claude's Bash sandbox on it only warns: herdr may be
+out of its reach.
+
 ## 8b. Resume after an interruption
 
 After a crash, a closed session or a failed step, nothing has to be remembered:
