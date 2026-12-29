@@ -1187,6 +1187,22 @@ RE_WRITE_CALL = re.compile(
     r"|\b(writeFile|appendFile|createWriteStream|rm|unlink|rename|copyFile|cp|symlink|mkdir"
     r"|chmod|truncate|rmdir)(Sync)?\s*\("
 )
+# A line with nothing in it that Bash expands or that the lexer may split otherwise: words
+# of plain characters and quoted text (no `$` nor backtick in double quotes), `>` to such a
+# word and `&&`, `||`, `|`, `;` or newlines. No here-doc, `<`, `( … )`, `&`, glob or brace;
+# a line continuation only between two words, after a blank. A `cd` only first, to a plain
+# absolute path without `..` (links): it fails only if the directory is not there.
+_WORD = r"""(?:[A-Za-z0-9_./,:=@%+-]|'[^']*'|"(?:[^"\\$`]|\\[^\n])*")+"""
+_BLANK = r"[ \t]+(?:\\\n[ \t]*)?"
+_REDIRECT = rf"[0-9]?>>?[ \t]*{_WORD}|[0-9]?>&[0-9]"
+_COMMAND = rf"(?!cd[ \t]){_WORD}(?:[ \t]+(?:{_REDIRECT})|{_BLANK}{_WORD})*"
+_CD = r"""cd[ \t]+(?P<quote>['"]?)(?:/(?!\.\.)[A-Za-z0-9_.,:=@%+-]*)+(?P=quote)[ \t]*(?:&&|[;\n])"""
+RE_LITERAL_LINE = re.compile(
+    rf"[ \t\n]*(?:{_CD}[ \t\n]*)?"
+    rf"{_COMMAND}(?:[ \t]*(?:&&|\|\||[|;\n])[ \t\n]*{_COMMAND})*[ \t\n;]*"
+)
+# Harness scripts that run a program named in their arguments (`--hook PROGRAM`).
+PROGRAM_STARTERS = frozenset({"_session_launch.py"})
 # Unmatched glob targets (I3b B) are matched lexically against these templates, one
 # fnmatch pattern per component; `**` spans any number of components. Keep in sync with
 # RE_CODEX_OWNED / classify / HARNESS_ENTRIES.
@@ -1673,6 +1689,9 @@ class BashAnalyzer:
         self._wrapped = False  # the current command runs under a wrapper (env, command, …)
         self._expanded: set[str] = set()  # the current command's words made by expansion
         self._cwd_moved = False  # a `cd` / `pushd` ran on this line (see _sure_path)
+        # a literal line, of `cd DIR` and `python3 ARG…` alone up to the current command:
+        # nothing changed the shell or what `python3` is
+        self._all_plain = RE_LITERAL_LINE.fullmatch(command) is not None
         self._sure_cd = True  # with a pair: every `cd` of the line surely runs
         self._wrappers: list[str] = []  # the words before the current command (env, X=y)
 
@@ -1788,8 +1807,12 @@ class BashAnalyzer:
 
     def _simple(self, simple: _shell.Command, depth: int) -> None:
         frame = self.frame
+        first = simple.words[0].raw if len(simple.words) > 1 else ""
+        self._all_plain &= depth == 0 and first in ("cd", "python3")
         self._expanded = set()
         words, dynamic, prefix = self._words(simple, depth, frame)
+        if self._all_plain and first == "cd":  # the path as written: does the `cd` work?
+            self._all_plain = os.path.isdir(words[1]) and os.access(words[1], os.X_OK)
         targets = self._targets(simple, depth)
         if not words:  # a plain assignment statement: it stays in this shell
             self.frame = frame
@@ -2372,7 +2395,8 @@ class BashAnalyzer:
             self._interpreter(name, args)
 
     def _interpreter(self, name: str, args: list[str]) -> None:
-        """E: Python code is parsed and its write calls checked; anything else (other
+        """E: Python code is parsed and its write calls checked. A plain run of a harness
+        script has no code on the line (_plain_harness_run). Anything else (other
         interpreters, `-m`, code that does not parse) keeps the fail-closed regex rule."""
         code = self._python_code(args) if name.startswith("python") else None
         dynamic = False
@@ -2386,11 +2410,32 @@ class BashAnalyzer:
                     write = _pywrites.Write(write.op, None, write.writes, write.destructive)
                 self._python_write(name, write, code)
             return
+        if name == "python3" and self._plain_harness_run(args):
+            return
         if RE_WRITE_CALL.search(self.raw):
             if _mentions_harness(self.raw):
                 raise Blocked(MSG_HARNESS.format(target=name))
             if _mentions_protected(self.raw):
                 raise Blocked(MSG_SHELL_OPAQUE.format(cmd=name))
+
+    def _plain_harness_run(self, args: list[str]) -> bool:
+        """`python3 harness/x.py ARG…` in a literal line (RE_LITERAL_LINE), after nothing
+        but `cd` and other `python3` runs: the code that runs is the installed toolkit's,
+        so a word such as `write` in an argument is text. False, and the fail-closed rule
+        stays, for an interpreter option (`-i` runs stdin) and a script that starts the
+        program its arguments name."""
+        if not self._all_plain or args[0].startswith(("-", "~")):
+            return False
+        if ".." in Path(args[0]).parts:
+            return False  # through a link it is another file than its normalized path
+        script, real = _lexical(args[0], self.cwd), resolve(args[0], self.cwd)
+        return (
+            script.parent in (ROOT / "harness", TOOLKIT / "lib")
+            and real.suffix == ".py"
+            and real.name not in PROGRAM_STARTERS
+            and real.is_file()
+            and _harness_script(real)
+        )
 
     def _python_write(self, name: str, write: _pywrites.Write, code: str) -> None:
         if write.writes is False:
