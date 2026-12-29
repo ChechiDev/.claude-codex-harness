@@ -205,3 +205,12 @@ parallel-update:
 
 parallel-release:
 	@python3 -B -E -s harness/_parallel_update.py make-release
+
+# The orchestrator of a whole task (agents/orchestrator.md): the user runs it in a pane of
+# herdr and says "do task N.M" to the session it becomes. The logic: _orchestrate.py.
+.PHONY: orchestrate
+orchestrate: override SHELL := /bin/sh
+orchestrate: override .SHELLFLAGS := -c
+
+orchestrate:
+	@python3 -B -E -s harness/_orchestrate.py open

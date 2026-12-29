@@ -37,6 +37,7 @@ task-by-task breakdown and the close gates: [task flow](docs/design/task-flow.md
 | Role | Runs on | Does |
 |------|---------|------|
 | `leader` (`agents/leader.md`) | Claude, `sonnet` | talks to you, runs every gate, never writes the plan or code |
+| `orchestrator` (`agents/orchestrator.md`) | Claude, `sonnet` | optional: runs a whole task unattended, one clean session per subtask, and stops for your OK before the task-close |
 | `claude-planner` (`agents/claude-planner.md`) | Claude, `opus` | writes `PLAN.md`, phases, task kickoffs and subtask specs |
 | `implementer` (`agents/implementer.md`) | Claude, `sonnet` | TDD on one subtask until `make verify` is green |
 | `codex-planner` (`codex/codex-planner.md`) | Codex, `gpt-6-sol` / `high` | stack, roadmap, phase, task, task-close, phase-close and releases gates |
@@ -220,6 +221,7 @@ make plan    # regenerate feature_list.json + the PLAN.md index from docs/plan/
 make status  # the whole plan: done / in progress / pending, gate verdicts, issue queue, next step
 make verify  # lint + type + test (Python: ruff, strict mypy, pytest)
 make check   # verify + harness invariants (plan sync, gates, seals, src/ scope)
+make orchestrate                              # in a herdr pane: a session that runs a whole task unattended
 harness/issue.sh intake 14                    # issues lane: duplicates, missing info, scope (read only)
 harness/issue.sh ask 14                       # with your OK: post the question, park it as needs-info
 make issue N=14 [PRIORITY=now|next|backlog]   # queue a GitHub issue

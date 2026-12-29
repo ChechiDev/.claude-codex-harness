@@ -282,13 +282,19 @@ def _commit_close(tid: str, branch: str) -> None:
     _git("update-ref", "-m", f"commit: {message}", ref, made, head)
 
 
-def publish(tid: str, found: Registry) -> str:
-    branch = _require_mine(found, tid).branch
+def commit_close(tid: str, branch: str) -> None:
+    """Commit the approved close of <tid> on <branch>, unless HEAD already has it. The rules
+    of the pair are of `publish`: a task that runs alone (_orchestrate_finish.py) has none."""
     problems = _close_problems(tid, _verdict_file)
     if problems:
         raise Refused(*problems)
     if not _nothing_new(tid):
         _commit_close(tid, branch)
+
+
+def publish(tid: str, found: Registry) -> str:
+    branch = _require_mine(found, tid).branch
+    commit_close(tid, branch)
     say("OK", f"parallel: the close of {tid} is committed")
     if _parallel_task._file(tid).exists():
         # The gate gives the claim back; it died before. A failure is said, and the next run
