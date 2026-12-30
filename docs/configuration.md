@@ -428,13 +428,21 @@ sync from the repository, 0 tokens:
 |---|---|
 | What it does | `- plain:` in the spec (a task: in its section of the phase file); without it, the first paragraph of `## Description` (a task: its `goal:`) |
 | Done when | `- done_when:`; without it, the acceptance criteria (subtasks) |
-| How to try it | `- try_it:`; without it, the paths of the acceptance tests |
+| How to try it | `- try_it:`; without it, the paths of the acceptance tests. Python projects: also the exact command (below) |
 | Files | `files:` (a task: every subtask's), each with its link |
 | Depends on, Unblocks | `depends:`, both ways (a task: through its subtasks) |
 | How it went | `progress/review_history/`: how often Codex asked for changes, and the first reason of each of the last 5 (one sentence, from the verdict's `## Summary`) |
 | Links | the close commit (`[N.M.K]`), the PR, `docs/reference/<spec name>.md` |
 | Layer, Risk | the plan's `layer:`; the rating its gates use (a task: the highest) |
 | Changelog | a task: its fragment, or its lines once in `CHANGELOG.md`; a subtask: its declaration. Only with the changelog activated |
+
+In a Python project (a `pyproject.toml`, not the C templates) every task and subtask
+card also gives the exact command to try it, in a block to copy: `uv run pytest` with its
+acceptance tests (a task: every subtask's), each once, quoted for the shell. It goes under
+the `- try_it:` steps, or replaces the list of files. The command is never shortened: when
+the test names are too long (over 1000 characters) or cannot be written in a command, it
+runs their whole files and says so in one sentence; when not even the files can be given,
+the card is as in other projects. Other projects are unchanged.
 
 claude-planner writes the three plain fields (one line each) when it plans new work in a
 project with `[project]`. They are optional, no check requires them, and a spec sealed

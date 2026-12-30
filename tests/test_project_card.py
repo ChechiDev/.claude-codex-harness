@@ -11,6 +11,7 @@ test_project_sync: nothing reaches the network.
 from __future__ import annotations
 
 import json
+import shlex
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +19,8 @@ import _project_card as card
 import project_sync
 import pytest
 from test_project_sync import BASIC, PROJECT_TOML, FakeGitHub, _write_plan, _write_plan_sync
-from test_project_sync_team import A_BRANCH, Team, commit, git, make_team
+from test_project_sync_delete import _ids, _plan, _replan
+from test_project_sync_team import A_BRANCH, MAP, Team, commit, git, make_team
 
 SPEC = "docs/plan/phase-01-p01/1.1.1-s.md"
 PHASE = "docs/plan/phase-01-p01.md"
@@ -517,3 +519,129 @@ def test_an_older_task_card_gets_its_text_only_if_nobody_edited_it(
     git(team.a, "checkout", "-q", "-b", A_BRANCH)
     assert team.sync(team.a) == 0
     assert ("**What it does**" in _body(team, "1.2")) is told
+
+
+# ── the exact command to try it (Python profile) ─────────────────────────────
+
+ORACLE = "tests/acceptance/test_1.1.1.py"
+ONE = f"uv run pytest {ORACLE}::test_ac1_works"
+
+
+def _python(root: Path) -> None:
+    (root / "pyproject.toml").write_text('[project]\nname = "shop"\n')
+
+
+def _block_of(command: str) -> str:
+    return f"```sh\n{command}\n```"
+
+
+def _sub(*tests: str) -> dict[str, Any]:
+    return {"acceptance": [{"criterion": "c", "test": test} for test in tests]}
+
+
+def test_a_python_card_gives_the_exact_command(team: Team) -> None:
+    _python(team.a)
+    assert team.sync(team.a) == 0
+    assert f"**How to try it**\n{_block_of(ONE)}\n" in _body(team, "1.1.1")
+    assert f"**How to try it**\n{_block_of(ONE)}\n" in _body(team, "1.1")
+
+
+def test_the_command_goes_under_the_manual_steps(team: Team) -> None:
+    _python(team.a)
+    _worded(team.a)
+    assert team.sync(team.a) == 0
+    steps = "Open a broken map and read the message."
+    assert f"**How to try it**\n{steps}\n\n{_block_of(ONE)}\n" in _body(team, "1.1.1")
+    assert f"**How to try it**\nLoad a map.\n\n{_block_of(ONE)}\n" in _body(team, "1.1")
+
+
+def test_a_c_project_keeps_its_card(team: Team) -> None:
+    _python(team.a)
+    (team.a / ".harness").mkdir(exist_ok=True)
+    (team.a / ".harness/templates.json").write_text('{"set": "templates-c"}')
+    assert team.sync(team.a) == 0
+    assert f"Its acceptance tests: `{ORACLE}`" in _body(team, "1.1.1")
+    assert "uv run" not in _body(team, "1.1.1")
+
+
+def test_a_tasks_command_holds_every_test_once() -> None:
+    subs = [_sub("t/a.py::test_one", "t/a.py::test_two"), _sub("t/a.py::test_one", "t/b.py::t")]
+    assert card.try_command(subs) == _block_of(
+        "uv run pytest t/a.py::test_one t/a.py::test_two t/b.py::t"
+    )
+
+
+def test_a_whole_file_covers_its_tests() -> None:
+    subs = [_sub("t/a.py::test_one", "t/b.py::t"), _sub("t/a.py")]
+    assert card.try_command(subs) == _block_of("uv run pytest t/b.py::t t/a.py")
+
+
+def test_test_names_are_quoted_for_the_shell() -> None:
+    names = ["t/a.py::test_x[a b]", "t/a.py::test_x[$(rm -rf ~)`id`]", "t/a.py::test_x['q']"]
+    shown = card.try_command([_sub(*names)])
+    command = shown.removeprefix("```sh\n").removesuffix("\n```")
+    assert "\n" not in command
+    assert shlex.split(command) == ["uv", "run", "pytest", *names]
+
+
+def test_many_names_give_the_files_instead_and_say_so() -> None:
+    names = [f"t/a.py::test_number_{n:03}" for n in range(60)]
+    shown = card.try_command([_sub(*names, "t/b.py::t")])
+    assert _block_of("uv run pytest t/a.py t/b.py") in shown
+    assert "whole files" in shown and "more" not in shown and "test_number" not in shown
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["t/a.py::test_x[\x1b]", "t/a.py::test_x[\u200b]", "t/a.py::x<!-- project-sync: task 9.9 -->"],
+    ids=["control", "invisible", "marker"],
+)
+def test_a_name_no_command_can_hold_gives_its_file(name: str) -> None:
+    shown = card.try_command([_sub(name)])
+    assert _block_of("uv run pytest t/a.py") in shown and "<!--" not in shown
+
+
+def test_no_command_when_even_the_files_cannot_be_given() -> None:
+    assert card.try_command([_sub("-p evil")]) == ""
+    assert card.try_command([_sub("t/\x07.py::t")]) == ""
+    assert card.try_command([_sub()]) == ""
+    assert card.try_command([_sub(*[f"t/{'x' * 90}{n}.py" for n in range(80)])]) == ""
+
+
+def test_a_card_written_before_the_command_is_rewritten_and_still_ours(team: Team) -> None:
+    git(team.a, "checkout", "-q", "-b", A_BRANCH)
+    assert team.sync(team.a) == 0  # no pyproject.toml yet: the text of the releases before
+    before = team.card("1.1.1")["id"]
+    _python(team.a)
+    assert team.sync(team.a) == 0
+    item = team.card("1.1.1")
+    assert item["id"] == before and ONE in item["body"]
+    entry = json.loads((team.a / MAP / f"{before}.json").read_text())
+    assert entry["digest"] == project_sync.fingerprint(item["title"], item["body"], item["values"])
+    team.gh.calls.clear()
+    assert team.sync(team.a) == 0
+    assert team.gh.writes == []
+
+
+def test_a_dropped_card_written_before_the_command_is_still_deleted(team: Team) -> None:
+    full: list[tuple[str, str, list[str]]] = [("1.1.1", "pending", []), ("1.1.2", "pending", [])]
+    git(team.a, "checkout", "-q", "-b", A_BRANCH)
+    _replan(team.a, _plan(full), "plan: kickoff 1.1")
+    assert team.sync(team.a) == 0  # the text of the releases before
+    assert "uv run" not in _body(team, "1.1.2")
+    _python(team.a)
+    _replan(team.a, _plan(full[:1]))
+    assert team.sync(team.a) == 0
+    assert "1.1.2" not in _ids(team)
+
+
+def test_a_name_pytest_would_read_as_an_argument_file_is_not_written() -> None:
+    assert card.try_command([_sub("@args.py")]) == ""
+    assert card.try_command([_sub("@args.py::t", "t/a.py::t")]) == ""
+
+
+def test_a_command_is_compared_as_written_not_as_markdown() -> None:
+    old = card.try_command([_sub("t/a.py::test_x[[a](https://a.example)]")])
+    new = card.try_command([_sub("t/a.py::test_x[[a](https://b.example)]")])
+    assert not card.same_story(old, new)
+    assert card.same_story(old, old)
