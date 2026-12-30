@@ -4,7 +4,7 @@ not kept as Superseded (user decision, 2026-12-28).
 A deletion cannot be undone, so it needs proof: the subtask was never started, nobody
 touched its card, the approved plan of this checkout dropped it (git shows it), and
 this checkout is not behind origin. Anything short of that keeps today's behaviour
-(Superseded, or left alone). Phases and tasks are never deleted.
+(Superseded, or left alone). Phases are never deleted; tasks: test_project_sync_delete_tasks.
 """
 
 from __future__ import annotations
@@ -243,18 +243,6 @@ def test_a_card_touched_right_before_the_deletion_stays(team: Team, key: str, va
     _replan(team.a, _plan(FULL[:1]))
     assert team.sync(team.a) == 0
     assert _deletes(team) == [] and "1.1.2" in _ids(team)
-
-
-def test_a_dropped_task_is_superseded_and_only_its_planned_subtasks_go(team: Team) -> None:
-    git(team.a, "checkout", "-q", "main")
-    _replan(team.a, _plan(FULL), "plan: both")
-    git(team.a, "push", "-q", "origin", "main")
-    assert team.sync(team.a) == 0
-    _replan(team.a, {"01": ("Foundations", [("1.1", "Parser", FULL)])})
-    git(team.a, "push", "-q", "origin", "main")
-    assert team.sync(team.a) == 0
-    assert _status(team, "1.2") == "Superseded"
-    assert "1.2.1" not in _ids(team)
 
 
 @pytest.mark.parametrize("pushed", [True, False])
@@ -631,7 +619,7 @@ def test_a_subtask_started_since_loses_its_fingerprint(team: Team) -> None:
     assert json.loads(path.read_text())["digest"]
     set_status(team.a, "1.1.2", "in_progress")
     assert team.sync(team.a) == 0
-    assert "digest" not in json.loads(path.read_text())
+    assert json.loads(path.read_text())["digest"] == project_sync.STARTED
 
 
 def test_unreadable_branches_are_no_proof(team: Team, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -763,7 +751,7 @@ def test_any_title_is_found_in_the_history(team: Team, title: str) -> None:
     commit(team.a, "plan: title")
     team.monkeypatch.chdir(team.a)
     facts = project_sync.GitFacts()
-    shown = project_sync._plan_unit("Subtask", {"id": "1.1.2", "title": title})[2]
+    shown = project_sync.plan_unit("Subtask", {"id": "1.1.2", "title": title})[2]
     assert facts.ever("Parser", shown, "HEAD") is True
     assert not facts.never_committed(shown)
 
@@ -801,6 +789,211 @@ def test_a_superseded_status_github_refused_is_no_proof(
     _replan(team.a, _plan(FULL[:1]))
     assert team.sync(team.a) == 0
     assert _deletes(team) == []
+
+
+def test_a_card_moved_by_hand_after_it_was_superseded_stays(team: Team) -> None:
+    """Superseded while planned, then somebody takes it up again in the web."""
+    _write_plan(team.a, _plan(FULL[:1]))  # not approved yet: superseded, not deleted
+    assert team.sync(team.a) == 0
+    team.card("1.1.2")["values"]["Status"] = "In progress"
+    assert team.sync(team.a) == 0
+    assert _status(team, "1.1.2") == "Superseded"
+    _replan(team.a, _plan(FULL[:1]))
+    assert team.sync(team.a) == 0
+    assert _deletes(team) == []
+
+
+def _hand(team: Team, field: str, value: str) -> None:
+    """Somebody touches 1.1.2 in the web."""
+    team.card("1.1.2")["values"][field] = value
+
+
+def test_an_older_checkout_of_its_own_branch_does_not_forget_it_was_started(team: Team) -> None:
+    """Superseded while started; then its own branch, a commit behind, makes it Planned."""
+    _hand(team, "Status", "In progress")
+    _replan(team.a, _plan(FULL[:1]))
+    assert team.sync(team.a) == 0
+    assert _status(team, "1.1.2") == "Superseded"
+    new = git(team.a, "rev-parse", "HEAD").strip()
+    git(team.a, "reset", "-q", "--hard", "HEAD~1")
+    assert team.sync(team.a) == 0
+    assert _status(team, "1.1.2") == "Planned"
+    git(team.a, "reset", "-q", "--hard", new)
+    for _ in range(2):
+        assert team.sync(team.a) == 0
+        assert _deletes(team) == [] and _status(team, "1.1.2") == "Superseded"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("Status", "In progress"), ("Started", "2026-12-01")],
+    ids=["status", "date"],
+)
+def test_a_card_seen_started_and_put_back_by_the_sync_stays(
+    team: Team, field: str, value: str
+) -> None:
+    """The owner's sync writes the plan's values over it: that somebody began it is not lost."""
+    _hand(team, field, value)
+    assert team.sync(team.a) == 0
+    assert _status(team, "1.1.2") == "Planned"
+    assert "Started" not in team.card("1.1.2")["values"]
+    _replan(team.a, _plan(FULL[:1]))
+    assert team.sync(team.a) == 0
+    assert _deletes(team) == [] and _status(team, "1.1.2") == "Superseded"
+
+
+def test_a_subtask_the_plan_started_and_took_back_stays(team: Team) -> None:
+    """Never committed, so only this clone's map remembers it."""
+    set_status(team.a, "1.1.2", "in_progress")
+    assert team.sync(team.a) == 0
+    set_status(team.a, "1.1.2", "pending")
+    assert team.sync(team.a) == 0
+    assert _status(team, "1.1.2") == "Planned"
+    _replan(team.a, _plan(FULL[:1]))
+    assert team.sync(team.a) == 0
+    assert _deletes(team) == [] and _status(team, "1.1.2") == "Superseded"
+
+
+def test_a_run_cut_short_does_not_forget_it_was_started(
+    team: Team, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It put the card back to Planned and died before the map's last write."""
+    _hand(team, "Status", "In progress")
+    real = project_sync.Sync._remember
+
+    def cut(self: project_sync.Sync, unit: project_sync.Unit, *rest: Any) -> None:
+        if unit.plan_id == "1.1.2":
+            raise project_sync.SyncError("cut short")
+        real(self, unit, *rest)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(project_sync.Sync, "_remember", cut)
+        assert team.sync(team.a) == 1
+    assert _status(team, "1.1.2") == "Planned"
+    _replan(team.a, _plan(FULL[:1]))
+    assert team.sync(team.a) == 0
+    assert _deletes(team) == []
+
+
+@pytest.mark.parametrize("twice", [False, True], ids=["not-in-the-plan", "ambiguous"])
+def test_a_card_this_run_leaves_alone_is_still_seen_started(team: Team, twice: bool) -> None:
+    """From another branch, whose plan lacks it, or with a copy of it in the Project."""
+    if twice:
+        team.gh.items["PVTI_copy"] = {**team.card("1.1.2"), "id": "PVTI_copy"}
+        card = next(c for i, c in team.gh.items.items() if i != "PVTI_copy" and _is(c, "1.1.2"))
+    else:
+        git(team.a, "checkout", "-q", "-b", "feat/9.9-other", "origin/main")
+        card = team.card("1.1.2")
+    card["values"]["Status"] = "In progress"
+    assert team.sync(team.a) == 0
+    assert card["values"]["Status"] == "In progress"
+    card["values"]["Status"] = "Planned"
+    team.gh.items.pop("PVTI_copy", None)
+    git(team.a, "checkout", "-q", A_BRANCH)
+    _replan(team.a, _plan(FULL[:1]))
+    assert team.sync(team.a) == 0
+    assert _deletes(team) == [] and _status(team, "1.1.2") == "Superseded"
+
+
+@pytest.mark.parametrize("why", ["ambiguous", "renamed-card", "waiting"])
+def test_a_start_only_the_plan_shows_counts_though_the_run_skips_its_card(
+    team: Team, why: str
+) -> None:
+    """1.1.2 starts and goes back, uncommitted, while the sync cannot tell its card."""
+    card, title = team.card("1.1.2"), str(team.card("1.1.2")["title"])
+    task = team.card("1.1")
+    if why == "ambiguous":
+        team.gh.items["PVTI_copy"] = {**card, "id": "PVTI_copy", "values": dict(card["values"])}
+    elif why == "renamed-card":
+        card["title"] = "1.1.2 Mine"
+    else:
+        team.gh.items["PVTI_copy"] = {**task, "id": "PVTI_copy", "values": dict(task["values"])}
+    set_status(team.a, "1.1.2", "in_progress")
+    assert team.sync(team.a) == 0
+    path = team.a / MAP / f"{card['id']}.json"
+    assert json.loads(path.read_text())["digest"] == project_sync.STARTED
+    card["title"] = title
+    card["values"]["Status"] = "Planned"
+    kept = {card["id"], task["id"], *(team.card(i)["id"] for i in ("01", "1.1.1", "1.2", "1.2.1"))}
+    team.gh.items = {i: c for i, c in team.gh.items.items() if i in kept}
+    set_status(team.a, "1.1.2", "pending")
+    _replan(team.a, _plan(FULL[:1]))
+    assert team.sync(team.a) == 0
+    assert _deletes(team) == [] and card["id"] in team.gh.items
+
+
+def test_a_start_counts_while_the_project_has_no_subtask_option(team: Team) -> None:
+    """Somebody took the option off the Level field: no subtask is synced meanwhile."""
+    options = team.gh.field_named("Level")["options"]
+    option = next(o for o in options if o["name"] == "Subtask")
+    options.remove(option)
+    set_status(team.a, "1.1.2", "in_progress")
+    assert team.sync(team.a) == 0
+    assert _status(team, "1.1.2") == "Planned"
+    options.append(option)
+    set_status(team.a, "1.1.2", "pending")
+    _replan(team.a, _plan(FULL[:1]))
+    assert team.sync(team.a) == 0
+    assert _deletes(team) == [] and _status(team, "1.1.2") == "Superseded"
+
+
+def _is(card: dict[str, Any], plan_id: str) -> bool:
+    return bool(card["values"].get("Plan ID") == plan_id)
+
+
+def test_a_shallow_clone_makes_no_missing_card(team: Team, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its history may start after the plan that dropped it."""
+    git(team.b, "fetch", "-q", "origin")
+    git(team.b, "checkout", "-q", "-b", "feat/1.2-graph")
+    _write_plan(team.b, _plan(FULL))
+    commit(team.b, "plan: as 1.1's branch had it")
+    del team.gh.items[team.card("1.1.2")["id"]]
+    real = project_sync.GitFacts._run
+
+    def shallow(self: project_sync.GitFacts, *args: str) -> str | None:
+        return "true\n" if "--is-shallow-repository" in args else real(self, *args)
+
+    monkeypatch.setattr(project_sync.GitFacts, "_run", shallow)
+    assert team.sync(team.b) == 0
+    assert "1.1.2" not in _ids(team)
+
+
+def _shallow(team: Team) -> Path:
+    """A real `git clone --depth 1` of the base."""
+    root = team.tmp / "shallow"
+    git(team.tmp, "clone", "-q", "--depth", "1", team.origin.as_uri(), str(root))
+    assert git(root, "rev-parse", "--is-shallow-repository").strip() == "true"
+    return root
+
+
+def test_a_shallow_clone_makes_the_missing_card_of_a_unit_the_base_lists(team: Team) -> None:
+    git(team.a, "push", "-q", "origin", f"{A_BRANCH}:main")
+    root = _shallow(team)
+    for plan_id in ("1.1.2", "1.2", "1.2.1"):
+        del team.gh.items[team.card(plan_id)["id"]]
+    assert team.sync(root) == 0
+    assert {"1.1.2", "1.2", "1.2.1"} <= set(_ids(team))
+
+
+def test_a_shallow_clone_makes_the_missing_card_of_a_merged_unit(team: Team) -> None:
+    """Its base is behind origin's, so any other unit's card waits; 1.1 is merged."""
+    for sid in ("1.1.1", "1.1.2"):
+        set_status(team.a, sid, "done")
+    (team.a / "progress/task_close_1.1.md").write_text("**Verdict:** TASK_CLOSE_APPROVED\n")
+    commit(team.a, "feat: parser [1.1.1] [1.1.2]")
+    git(team.a, "checkout", "-q", "main")
+    merged = f"Merge pull request #5 from x/{A_BRANCH}"
+    git(team.a, "merge", "-q", "--no-ff", A_BRANCH, "-m", merged)
+    git(team.a, "push", "-q", "origin", "main")
+    pr = {"number": 5, "headRefName": A_BRANCH, "state": "MERGED", "baseRefName": "main"}
+    team.gh.prs.append(pr)
+    root = _shallow(team)
+    git(team.a, "commit", "-q", "--allow-empty", "-m", "later")
+    git(team.a, "push", "-q", "origin", "main")
+    for plan_id in ("1.1.2", "1.2.1"):
+        del team.gh.items[team.card(plan_id)["id"]]
+    assert team.sync(root) == 0
+    assert "1.1.2" in _ids(team) and "1.2.1" not in _ids(team)
 
 
 def test_a_value_changed_only_in_its_case_counts(team: Team) -> None:
