@@ -7,7 +7,9 @@ import os
 import pty
 import re
 import shlex
+import shutil
 import subprocess
+import sys
 from collections.abc import Generator, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -91,6 +93,26 @@ def pytest_configure(config: pytest.Config) -> None:
 
 def pytest_unconfigure(config: pytest.Config) -> None:
     subprocess.Popen.__init__ = _real_popen_init  # type: ignore[method-assign]
+
+
+def _toolkit_pythons() -> set[str]:
+    """Every python3 the tests start the toolkit with: this one, the one on PATH and the
+    system's, for the tests that give a PATH of their own."""
+    paths = (os.environ.get("PATH"), "/usr/local/bin:/usr/bin:/bin", "/usr/bin:/bin")
+    found = {shutil.which("python3", path=path) for path in paths}
+    return {sys.executable, *(python for python in found if python)}
+
+
+def pytest_sessionstart(session: pytest.Session) -> None:
+    """Complete the toolkit's bytecode before any test runs. The fingerprint of a tree hashes
+    it, and Python writes a missing .pyc on first import: a test starting the toolkit with
+    another Python would move the fingerprint of the tests running next to it. Only in the
+    process that starts the xdist workers: they must find it done."""
+    if hasattr(session.config, "workerinput"):
+        return
+    for python in sorted(_toolkit_pythons()):
+        argv = [python, "-E", "-s", "-m", "compileall", "-q", "-l", str(TOOLKIT / "lib")]
+        subprocess.run(argv, check=False, capture_output=True, timeout=120)
 
 
 @pytest.hookimpl(wrapper=True)
