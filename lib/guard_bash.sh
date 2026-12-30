@@ -12,6 +12,9 @@
 #   3. No shell writes to protected paths (src/, tests/acceptance/, Codex verdicts):
 #      redirections, tee, sed -i, cp/mv/rm, find -delete, git checkout/clean, …
 #      This is best-effort; `make check` (_guard.py integrity) is the backstop.
+#   4. The make targets that settings.json allows unprompted or outside the sandbox
+#      (`make issue*`, `make plan`, `make parallel-*`) take only their documented form:
+#      no option, other variable or environment assignment (MAKE_FORMS, issue #199).
 # The decision logic lives in _guard.py.
 set -uo pipefail
 

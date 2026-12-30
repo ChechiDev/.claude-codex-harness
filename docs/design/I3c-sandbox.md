@@ -101,6 +101,22 @@ The approvals and seals (`contract-approve`, `baseline-*`, `seal`) are not
 excluded. They are human steps, and inside Claude's sandbox they fail
 read-only, which is one more barrier.
 
+### Only the documented form of a make target
+
+The exclusions and the permission rules match the start of the command line, and
+`make` takes options and variables that act before `harness.mk` is read:
+`make issue N=14 --eval='$(shell …)'`, `-f other.mk`, `N:=$(shell …)`, `SHELL=…`, or
+`MAKEFLAGS=… make issue`. A rule cannot express "and nothing else", so the Bash guard
+does (`MAKE_FORMS` in `_guard.py`, issue #199), with the sandbox on or off. After
+`make issue`, `issue-start`, `issue-new`, `plan` or `parallel-start|join|update|release`
+it accepts only the variables of the documented form, each with a literal value of
+`A-Z a-z 0-9 . _ @ -` (which value is right, the target says). It blocks anything else:
+options, other variables or goals, `$X` or `$(…)` in a value, arguments that `xargs`
+adds, and a variable set on the same line. `make plan <goal>` is left to the prompt: the
+rules for `plan` are exact. So are the forms that no rule matches, such as
+`make -n issue`. The test requires every `make` target with a rule that ends in a
+wildcard to have its form there.
+
 ### Adding a harness command
 
 **Rule: a harness command that Claude runs and that writes `progress/` (or
