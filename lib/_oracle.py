@@ -32,6 +32,11 @@ prove something if the normal check selects and executes them. This module:
                                 a re-plan's PLAN_APPROVED names every changed test in its
                                 `## Oracle changes` (exit 1 lists the ones it does not).
   replan-digest <leaf>          one digest of the current oracle files.
+  replan-record <leaf> [<digest>]
+                                after a re-plan's CHANGES_REQUESTED: record the oracle that
+                                round left, so the re-gates above can tell it from any other
+                                change (fly-in 3.4.5). Without the digest: print the change
+                                and the command that confirms it (exit 1). Gate or human only.
 
 Without a sealed baseline none of the checks is active (a note says so). Every
 finding is a [WARN] with its remedy; the exit code never changes (FAIL is the
@@ -56,12 +61,14 @@ import time
 import tomllib
 import uuid
 import xml.etree.ElementTree as ET
+from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _harness  # noqa: E402
 import _parallel_lock  # noqa: E402
+import _verdict  # noqa: E402
 from _status import say  # noqa: E402
 
 ROOT = Path(os.path.realpath(os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()))
@@ -1140,11 +1147,16 @@ def _replan_inputs(leaf: str, raw: str) -> tuple[Path, dict[str, str], dict[str,
     return snap, old, new
 
 
-def _oracle_diff(snap: Path, old: dict[str, str], new: dict[str, str]) -> str:
+def _contents(base: Path, rels: Iterable[str]) -> dict[str, bytes]:
+    return {rel: (base / rel).read_bytes() for rel in rels}
+
+
+def _oracle_diff(old: dict[str, bytes], new: dict[str, bytes]) -> str:
+    """The diff of exactly these bytes: it reads no file."""
     lines: list[str] = []
     for rel in sorted(old.keys() | new.keys()):
-        before = (snap / "oracle" / rel).read_text(encoding="utf-8") if rel in old else ""
-        after = (ROOT / rel).read_text(encoding="utf-8") if rel in new else ""
+        before = old.get(rel, b"").decode("utf-8")
+        after = new.get(rel, b"").decode("utf-8")
         lines += difflib.unified_diff(
             before.splitlines(keepends=True), after.splitlines(keepends=True),
             f"a/{rel}" if rel in old else "/dev/null",
@@ -1176,7 +1188,7 @@ def replan_history(args: list[str]) -> int:
         say("OK", f"re-plan of {leaf}: the snapshot is its current oracle, nothing superseded")
     else:
         try:
-            body = _oracle_diff(snap, old, new)
+            body = _oracle_diff(_contents(snap / "oracle", old), _contents(ROOT, new))
             history = ROOT / "progress" / "review_history" / f"{leaf}.md"
             history.parent.mkdir(parents=True, exist_ok=True)
             with history.open("a", encoding="utf-8") as fh:
@@ -1213,11 +1225,131 @@ def replan_digest(args: list[str]) -> int:
     rels = [f.relative_to(ROOT).as_posix() for f in _harness.acceptance_files(ROOT, args[0])]
     # A link anywhere below the root marks the file: the same bytes through a link are
     # not the file the run checked.
-    lines = [
-        f"{_sha_file(path) if (path := _regular(ROOT, rel)) else 'not-a-regular-file'}  {rel}\n"
+    files = {
+        rel: _sha_file(path) if (path := _regular(ROOT, rel)) else "not-a-regular-file"
         for rel in rels
-    ]
-    print(_sha_bytes("".join(lines).encode("utf-8")))
+    }
+    print(_files_digest(files))
+    return 0
+
+
+def _files_digest(files: dict[str, str]) -> str:
+    return _sha_bytes("".join(f"{sha}  {rel}\n" for rel, sha in files.items()).encode("utf-8"))
+
+
+# ── what a rejected re-plan left (fly-in 3.4.5) ──────────────────────────────
+
+# In the snapshot of the seal that round started from, next to its verified copy: guard-owned,
+# and dropped with it once an approval re-seals the oracle.
+REJECTED_RECORD = "rejected.json"
+
+
+def _current_oracle(leaf: str) -> dict[str, bytes] | None:
+    """path -> bytes of the leaf's oracle files now, each read once; None when one is not a
+    regular file reached without links, or there is none."""
+    rels = [p.relative_to(ROOT).as_posix() for p in _harness.acceptance_files(ROOT, leaf)]
+    paths = {rel: _regular(ROOT, rel) for rel in rels}
+    found = {rel: path.read_bytes() for rel, path in paths.items() if path is not None}
+    return found if found and len(found) == len(rels) else None
+
+
+def _rejection(leaf: str) -> str | None:
+    """The digest of the leaf's plan verdict when it is a CHANGES_REQUESTED with its
+    receipt, else None."""
+    rel = f"progress/plan_review_{leaf}.md"
+    path = _regular(ROOT, rel)
+    if path is None or _harness.read_verdict(path) != _verdict.REJECTED:
+        return None
+    receipt = ROOT / _verdict.receipt_rel(rel)
+    return _sha_file(path) if _verdict._receipt_matches(ROOT, receipt, rel, "plan") else None
+
+
+class _ReplanState(NamedTuple):
+    """One moment of a rejected re-plan; everything said about its oracle comes from
+    `current`, one read of the files (a second one could find other bytes)."""
+
+    snap: Path  # the snapshot of the current seal
+    sealed: dict[str, str]  # its entries
+    verdict: str  # digest of the rejected verdict
+    current: dict[str, bytes]
+
+    @property
+    def oracle(self) -> dict[str, str]:
+        return {rel: _sha_bytes(data) for rel, data in self.current.items()}
+
+    def record(self) -> dict[str, object]:
+        return {"verdict": self.verdict, "oracle": self.oracle}
+
+
+def _replan_state(leaf: str) -> _ReplanState | str:
+    """The state of the leaf's rejected re-plan now, or why the oracle in the tree cannot
+    be its work."""
+    sealed = _sealed_oracle(leaf)
+    if isinstance(sealed, str):
+        return sealed
+    found = _snapshot_of(leaf, str(sealed[2]))
+    if isinstance(found, str):
+        return found
+    verdict = _rejection(leaf)
+    if verdict is None:
+        return f"progress/plan_review_{leaf}.md is not a CHANGES_REQUESTED with its receipt"
+    current = _current_oracle(leaf)
+    if current is None:
+        return f"the oracle of {leaf} is missing or reached through a link"
+    return _ReplanState(found[0], found[1], verdict, current)
+
+
+def _read_json(path: Path) -> object:
+    text = _read(path)
+    try:
+        return None if text is None else json.loads(text)
+    except ValueError:
+        return None
+
+
+def rejected_rewrite(leaf: str) -> bool | None:
+    """Whether the oracle of <leaf>, byte for byte what the last, rejected round of its
+    re-plan left, differs from its seal; None when it is not that (no record, another
+    verdict or seal, any other change: fail closed)."""
+    _project_git_only()
+    state = _replan_state(leaf) if RE_LEAF.match(leaf) else "not a subtask"
+    if isinstance(state, str):
+        return None
+    if _read_json(state.snap / REJECTED_RECORD) != state.record():
+        return None
+    return state.oracle != state.sealed
+
+
+def replan_record(args: list[str]) -> int:
+    """Record the oracle a rejected round of the re-plan left. The gate calls it with the
+    digest of the oracle right after its verdict is final; a human (manual mode, or a round
+    of an older toolkit) reads the change first and then confirms its digest."""
+    if len(args) not in (1, 2) or not RE_LEAF.match(args[0]):
+        print(__doc__, file=sys.stderr)
+        return 2
+    _project_git_only()
+    leaf = args[0]
+    state = _replan_state(leaf)
+    if isinstance(state, str):
+        say("FAIL", f"replan-record {leaf}: nothing recorded: {state}")
+        return 1
+    digest = _files_digest(state.oracle)
+    if len(args) == 1:
+        print(_oracle_diff(_contents(state.snap / "oracle", state.sealed), state.current), end="")
+        print(
+            f"Nothing recorded yet. This is what differs from the sealed oracle of {leaf}. If its\n"
+            "last plan gate, which requested changes, wrote all of it, confirm it:\n"
+            f"  python3 harness/_oracle.py replan-record {leaf} {digest}"
+        )
+        return 1
+    if args[1] != digest or _current_oracle(leaf) != state.current:
+        say("FAIL", f"replan-record {leaf}: nothing recorded: the oracle is not {args[1]}")
+        return 1
+    _verdict.put_atomic(
+        _verdict.OsFileSystem(), state.snap / REJECTED_RECORD,
+        (json.dumps(state.record(), indent=2, sort_keys=True) + "\n").encode(), os.getpid(),
+    )  # fmt: skip
+    say("OK", f"recorded the oracle that the rejected plan gate of {leaf} left")
     return 0
 
 
@@ -1429,6 +1561,7 @@ COMMANDS = {
     "replan-drift": replan_drift,
     "replan-accounted": replan_accounted,
     "replan-digest": replan_digest,
+    "replan-record": replan_record,
 }
 
 # They decide or change what is sealed for every line: closed during a parallel pair (C8).
