@@ -368,17 +368,29 @@ again (a **re-plan**), last in that order: Codex rewrites the oracle from the sp
 accounts for every changed test (one whose criterion the approved spec moved to
 another subtask is removed and written in that subtask's oracle), and the re-seal
 voids any earlier code approval. Until then the re-gates above leave that oracle
-out (the third run), so run the re-plan only after them: a rejected plan gate takes
-the subtask out of that run. A done subtask's plan gate never runs again (nor
+out (the third run), so run the re-plan only after them. A done subtask's plan gate never runs again (nor
 `seal <id>` on a changed oracle): its sealed oracle changes only through the
 `migrates:` of a later subtask, in either lane (issue #149).
 
 A first plan gate that requests changes leaves the in-progress subtask's oracle red and
-unsealed. If its specs then change, re-gate them as above. This is the one rejected plan
-gate that stays in the third run: while its verdict is the last one, the oracle was never
-sealed and no code approval exists, that run leaves out the subtask's own oracle (never its
+unsealed. If its specs then change, re-gate them as above. While its verdict is the last
+one, the oracle was never sealed and no code approval exists, that run leaves out the subtask's own oracle (never its
 `migrates:`, nor a changed test configuration), and the plan gate, run after the re-gates,
 rewrites it. Never move or delete that test by hand. Any other red test still blocks.
+
+A **re-plan** that requests changes (e.g. a criterion has to change in the spec) may leave the
+sealed oracle rewritten. The gate records exactly what that round left, next to its copy of
+the sealed version (`.git/harness-replan/`, never writable by Claude). When the specs then
+change, the re-gates above assume that seal (`oracle:<id>`) in both runs and leave that oracle
+out of the third one, while the oracle is byte for byte the recorded one and that verdict and
+seal are the current ones; then the plan gate runs again and re-seals it. Never restore the
+sealed version: its seal would match again, but the reviewer's rewrite would be lost and the
+exception ends. A changed test configuration is tolerated only with an approved plan: with one
+changed while the plan is rejected, these re-gates get no third run. With no record (a round of an
+older toolkit, or manual mode) the re-gate blocks until the **human** runs
+`python3 harness/_oracle.py replan-record <id>`, reads the change it prints and confirms it with
+the command it gives. The rejected rounds count for the round cap: past it, the human raises
+`[review] max_rounds`.
 
 A re-plan may take two rounds: a defect of the oracle itself (e.g. `ruff format
 --check` red on it) is rewritten by Codex, who then requests changes, because no run has

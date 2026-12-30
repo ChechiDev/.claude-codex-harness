@@ -21,6 +21,11 @@ gate rewrites it, after the re-gate above it is approved. So T also holds the or
 of an `in_progress` subtask whose plan verdict is CHANGES_REQUESTED while they were never
 sealed (`_rejected_unsealed`): those files only, never its `migrates:` nor its `files:`.
 
+A re-plan that requests changes may have rewritten a sealed oracle, which then matches no
+seal until that gate approves, after the re-gate above it. Such a subtask adds its oracle to
+T too, and the re-gate assumes that seal (`rewritten`), only while the oracle is byte for
+byte what that round left, as its record says (_oracle.py replan-record; fly-in 3.4.5).
+
 This module also lets a changed test configuration file through when it is in the
 `files:` of an open subtask (never a conftest.py), and computes the cascade of the
 counterfactual run (_plan_seal.cascade).
@@ -29,6 +34,8 @@ Usage: _expect_red.py <ISS-n>   (cwd = project root)
        _expect_red.py leaf      T of the open subtasks (same exit codes)
        _expect_red.py own <id>  T of a plan gate's later round: the subtask's own oracle
           files and the oracles of its approved `migrates:`
+       _expect_red.py rewritten <ISS-n>|leaf  the seals a re-gate assumes because a rejected
+          re-plan rewrote that oracle: `oracle:<id>`, one per line (possibly none)
        _expect_red.py cascade <target>  the other pending re-gates, none above <target>,
           comma separated on one line (possibly empty); exit 2 for a malformed target
        _expect_red.py sealed <target>  exit 0 when <target> was sealed before (a
@@ -53,6 +60,7 @@ from typing import Any
 
 import _harness
 import _migrate
+import _oracle
 import _plan_seal
 
 # Paths the gate can pass to pytest/make exactly: no whitespace, quotes, globs or `$`.
@@ -118,8 +126,8 @@ def _never_sealed(root: Path, sid: str) -> bool:
     )
 
 
-def _rejected_unsealed(root: Path, leaf: dict[str, Any]) -> bool:
-    """In progress, its last plan gate requested changes, and its oracle was never sealed."""
+def _rejected(root: Path, leaf: dict[str, Any]) -> bool:
+    """In progress, and its last plan gate requested changes."""
     sid = str(leaf["id"])
     progress = root / "progress"
     plan_review = progress / f"plan_review_{sid}.md"
@@ -127,9 +135,41 @@ def _rejected_unsealed(root: Path, leaf: dict[str, Any]) -> bool:
         leaf["status"] == "in_progress"
         and _plain(root, plan_review)
         and _harness.read_verdict(plan_review) == "CHANGES_REQUESTED"
-        and _harness.read_verdict(progress / f"review_{sid}.md") != "APPROVED"
-        and _never_sealed(root, sid)
     )
+
+
+def _code_approved(root: Path, leaf: dict[str, Any]) -> bool:
+    return _harness.read_verdict(root / f"progress/review_{leaf['id']}.md") == "APPROVED"
+
+
+def _rejected_unsealed(root: Path, leaf: dict[str, Any]) -> bool:
+    """Its last plan gate requested changes, its oracle was never sealed and no code approval
+    exists."""
+    return (
+        _rejected(root, leaf)
+        and not _code_approved(root, leaf)
+        and _never_sealed(root, str(leaf["id"]))
+    )
+
+
+def _rejected_replan(root: Path, leaf: dict[str, Any]) -> bool | None:
+    """Its last plan gate, a re-plan, requested changes and its oracle is what that round
+    left: whether it differs from its seal. None in any other case. An earlier code approval
+    asks for a green oracle only while that is the sealed one: a rewrite makes it stale, and
+    only the re-seal, after this re-gate, voids it."""
+    if not _rejected(root, leaf) or root.resolve() != _oracle.ROOT:
+        return None
+    changed = _oracle.rejected_rewrite(str(leaf["id"]))
+    return None if not changed and _code_approved(root, leaf) else changed
+
+
+def _leaves(iid: str | None) -> list[dict[str, Any]]:
+    return [x for x in _harness.leaves() if iid is None or x.get("issue") == iid]
+
+
+def rewritten(root: Path, iid: str | None) -> list[str]:
+    """The seals a re-gate assumes: each one's oracle was rewritten by a rejected re-plan."""
+    return [f"oracle:{x['id']}" for x in _leaves(iid) if _rejected_replan(root, x)]
 
 
 def _ignored(root: Path, paths: list[Path]) -> set[Path]:
@@ -163,14 +203,14 @@ def ineligible(root: Path, leaf: str, entries: list[str]) -> list[str]:
 def tolerated(root: Path, iid: str | None) -> tuple[list[str], list[str]]:
     """(T, ineligible entries). T is empty whenever an entry is ineligible. With no
     issue (issue #125), the open subtasks of any kind: their own oracles and their
-    approved `migrates:` (issue #149). A subtask whose first plan gate requested changes
-    adds only its own unsealed oracle."""
-    leaves = [x for x in _harness.leaves() if iid is None or x.get("issue") == iid]
+    approved `migrates:` (issue #149). A subtask whose last plan gate requested changes adds
+    only its own oracle: never sealed, or what that rejected re-plan left."""
     files: set[str] = set()
     problems: list[str] = []
-    for leaf in leaves:
+    for leaf in _leaves(iid):
         is_open = _open(root, leaf)
-        if not is_open and not _rejected_unsealed(root, leaf):
+        rejected = _rejected_unsealed(root, leaf) or _rejected_replan(root, leaf) is not None
+        if not is_open and not rejected:
             continue
         sid = str(leaf["id"])
         own = _harness.acceptance_files(root, sid)
@@ -348,11 +388,23 @@ def _cmd_sealed(target: str) -> int:
         return 2
 
 
+def _cmd_rewritten(scope: str) -> int:
+    if scope != "leaf" and not _harness.RE_ISSUE_ID.match(scope):
+        print(__doc__, file=sys.stderr)
+        return 2
+    for target in rewritten(Path.cwd(), None if scope == "leaf" else scope):
+        print(target)
+    return 0
+
+
 def _cmd_config_ok() -> int:
     allowed, refused = config_ok(Path.cwd())
     for line in refused or allowed:
         print(line)
     return 1 if refused else 0
+
+
+COMMANDS = {"cascade": _cmd_cascade, "sealed": _cmd_sealed, "rewritten": _cmd_rewritten}
 
 
 def main(argv: list[str]) -> int:
@@ -363,8 +415,8 @@ def main(argv: list[str]) -> int:
     if argv[:1] == ["c-makefile-ok"]:
         path = Path("Makefile")
         return 0 if path.is_file() and c_makefile_ok(path.read_text(encoding="utf-8")) else 1
-    if argv[:1] in (["cascade"], ["sealed"]) and len(argv) == 2:
-        return (_cmd_cascade if argv[0] == "cascade" else _cmd_sealed)(argv[1])
+    if len(argv) == 2 and argv[0] in COMMANDS:
+        return COMMANDS[argv[0]](argv[1])
     if argv == ["config-ok"]:
         return _cmd_config_ok()
     if argv[:1] == ["own"] and len(argv) == 2 and LEAF_ID.match(argv[1]):

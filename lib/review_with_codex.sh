@@ -1374,7 +1374,7 @@ or one its re-plan must fix (a defect of the test) or remove or move to another 
 criterion an approved spec changed or reassigned)), a migrated oracle,
 or a test of its own in-progress subtask's unsealed oracle, only when
 its last plan gate requested changes before any seal (that gate, run again after this one,
-rewrites it)"
+rewrites it), or of the sealed one as its rejected re-plan left it"
   if [ "$iid" = "leaf" ]; then
     mode="$PHASE gate"
     why="a test of the in-progress subtask's sealed oracle: red by design while it is built, or
@@ -1383,7 +1383,7 @@ criterion an approved spec changed or reassigned), or an oracle in its approved 
 (rewritten at its plan gate, red until it is built); its own plan and code gates decide it;
 or a test of that subtask's unsealed oracle, only when
 its last plan gate requested changes before any seal (that gate, run again after this one,
-rewrites it)"
+rewrites it), or of the sealed one as its rejected re-plan left it"
   fi
   files="$(python3 "$HARNESS_DIR/_expect_red.py" "$iid" 2>&1)"; rc=$?
   if [ "$rc" -eq 3 ]; then
@@ -1435,6 +1435,14 @@ This gate has it only because the task-close of $ID was red on the full suite an
 has to repair that: check that the new specs cover every failure in progress/task_close_$ID.md
 (a gap there with no subtask is CHANGES_REQUESTED)."
 fi
+# The seals of the oracles that a rejected re-plan rewrote, comma separated (fly-in 3.4.5).
+# Any error gives none.
+rewritten_seals() {
+  local scope="leaf" seals
+  [ "$PHASE" != "issue" ] || scope="$ID"
+  seals="$(python3 "$HARNESS_DIR/_expect_red.py" rewritten "$scope" 2>/dev/null)" || return 0
+  printf '%s' "$seals" | paste -sd, -
+}
 ASSUME_STEP=""
 if [ "$CHECK_RC" -ne 0 ] && [ -z "${HARNESS_CHECK_CMD+set}" ]; then
   ASSUME=""
@@ -1463,6 +1471,18 @@ $ASSUME, this gate's target, and the other pending re-gates, none above it: $CAS
 Those stay pending: each one still needs its own gate and approval)"
       ASSUME="$ASSUME,$CASCADE"
     fi
+    # A rejected re-plan rewrote the oracle of the in-progress subtask, and only an approval
+    # of that gate, after this one, re-seals it (fly-in 3.4.5): assume that seal too, while
+    # the oracle is byte for byte what that round recorded. Any error assumes nothing.
+    REWRITTEN=""
+    [ -z "$REGATE" ] || REWRITTEN="$(rewritten_seals)"
+    if [ -n "$REWRITTEN" ]; then
+      SCOPE="$SCOPE
+and $REWRITTEN: the seal of an in-progress subtask's own oracle, which the last round of its
+plan gate rewrote before it requested changes (the gate recorded those bytes and the oracle is
+still exactly them)"
+      ASSUME="$ASSUME,$REWRITTEN"
+    fi
     ASSUME_LOG="$(new_log "$PHASE-assumed")"
     run_check_assuming "$ASSUME_LOG" "$ASSUME" "$SUBSET"
     ASSUME_RC=$?
@@ -1472,12 +1492,24 @@ $SCOPE:
 exit code $ASSUME_RC, full output in $ASSUME_LOG.
 With the first run red you may approve only if this run is green; list the first
 run's FAIL lines in your verdict."
+    [ -z "$REWRITTEN" ] || ASSUME_STEP="$ASSUME_STEP
+The mismatch of that oracle ($REWRITTEN) is expected and is no finding here: its plan gate, run
+again after this one, checks the rewrite against its copy of the sealed version and re-seals it.
+Name it in your verdict, but never ask to restore, edit or re-seal it, nor block because it does
+not follow the new specs yet: that is what the plan gate is waiting to fix."
     if [ "$ASSUME_RC" -ne 0 ]; then
       if [ "$PHASE" = "issue" ]; then
         ASSUME_STEP="$ASSUME_STEP$(third_run_step "$ID" "$ASSUME")"
       elif [ -n "$REGATE" ]; then
         ASSUME_STEP="$ASSUME_STEP$(third_run_step leaf "$ASSUME")"
       fi
+    fi
+    # The runs vouch only for the recorded bytes: they must still be there at the end.
+    if [ -n "$REWRITTEN" ] && [ "$(rewritten_seals)" != "$REWRITTEN" ]; then
+      ASSUME_STEP="$ASSUME_STEP
+That oracle changed while the counterfactual run (or a third one) was running, so it is no longer
+what the gate recorded: neither that run nor a third one counts, whatever its exit code. The red
+check blocks: request changes, and say so."
     fi
   fi
 fi
@@ -1775,6 +1807,10 @@ if [ "$MODE_EXEC" = "manual" ]; then
     echo "python3 harness/_verdict.py receipt $PHASE $ID"
     echo "--- then keep it in the review history ---"
     echo "python3 harness/_pr.py record $PHASE $ID $VERDICT_FILE"
+    if [ -n "$REPLAN_SNAP" ]; then
+      echo "--- if CHANGES_REQUESTED, record the oracle this round left (it prints the change and how to confirm it) ---"
+      echo "python3 harness/_oracle.py replan-record $ID"
+    fi
     if [ "$PHASE" = "task-close" ]; then
       echo "--- if TASK_CLOSE_APPROVED, give back the claim of the task in origin ---"
       echo "python3 harness/_parallel_task.py release $ID"
@@ -1818,6 +1854,11 @@ fi
 # not through a pipeline, so RC is the reviewer's own exit status.
 codex exec "${CODEX_ARGS[@]}" <<<"$PROMPT"
 RC=$?
+# The oracle a re-plan leaves, taken as soon as the reviewer exits: only these bytes are its
+# work (replan-record below refuses any other).
+REPLAN_LEFT=""
+[ -z "$REPLAN_SNAP" ] ||
+  REPLAN_LEFT="$(python3 "$HARNESS_DIR/_oracle.py" replan-digest "$ID" 2>/dev/null)" || REPLAN_LEFT=""
 
 if [ "$PHASE" = "doc" ]; then
   if [ $RC -ne 0 ]; then
@@ -1891,6 +1932,15 @@ trap - EXIT TERM INT
 # Keep every round, rejected ones included: the next verdict overwrites the file.
 python3 "$PR_PY" record "$PHASE" "$ID" "$VERDICT_FILE" ||
   warn "could not record $VERDICT_FILE in progress/review_history/" >&2
+
+# A rejected re-plan may have rewritten the sealed oracle: record exactly what it left, so a
+# re-gate above it (the specs change after a rejection) can tell it from any other change
+# (fly-in 3.4.5). Without the record that re-gate blocks; the human can still write it.
+if [ -n "$REPLAN_SNAP" ] && [ "$TOKEN" = "CHANGES_REQUESTED" ]; then
+  python3 "$HARNESS_DIR/_oracle.py" replan-record "$ID" "$REPLAN_LEFT" ||
+    warn "the oracle this round of $ID left is not recorded: a re-gate above it will block;" \
+      "the human records it: python3 harness/_oracle.py replan-record $ID" >&2
+fi
 
 # A closed task gives its claim back (claim/task-N.M, written at its kickoff): it would
 # count as an open line for ever. A failure only warns: the verdict stands.

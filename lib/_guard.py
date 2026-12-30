@@ -1296,6 +1296,8 @@ SEALERS: dict[str, frozenset[str]] = {
             "contract-approve",
             "red-record",
             "red-drop",
+            # What a rejected re-plan left as the oracle (fly-in 3.4.5).
+            "replan-record",
         }
     ),
     # I5 (issue #66): the verification contract baseline and its reseal.
