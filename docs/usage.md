@@ -763,13 +763,23 @@ options itself.
 A project already under way works the same: the first run rebuilds every item from
 the plan, `progress/` (verdicts, review rounds) and git (close commits, branches,
 merges). After a re-plan, run it again: renumbered tasks keep their items (paired by
-PR, title, then branch). A planned subtask that the plan dropped disappears from the
-Project (its card is deleted, no trace kept); a phase, a task or a subtask that somebody
-had started or touched by hand turns *Superseded* instead (in a team, only under the
+PR, title, then branch). A planned task or subtask that the plan dropped disappears from
+the Project (its card is deleted, no trace kept; a task, only if nobody had started any of
+its subtasks); a phase, and a task or subtask that somebody had started or touched by hand,
+turn *Superseded* instead (in a team, only under the
 conditions below). A deletion cannot be undone, so in doubt (a checkout behind `origin`,
 a re-plan not approved or not pushed yet, the subtask still in the base) the card stays
-*Superseded* and a later sync deletes it once the doubt is gone. Cards that were already
-*Superseded* before this release stay: delete them by hand.
+*Superseded* and a later sync deletes it once the doubt is gone. Cards that an
+earlier release left *Superseded* stay until you clean them up yourself:
+
+1. `git fetch`, on an up-to-date checkout of the base: `make project-clean`. It writes
+   nothing: it lists the cards it would delete and the ones it keeps, with the reason.
+2. Review the list. `no fingerprint` marks the cards of which this clone has no record:
+   open them in the Project if in doubt. To keep one, write anything in it or assign it to
+   yourself, and list again.
+3. To delete exactly that list, run the command it ends with: `make project-clean
+   PROJECT_CLEAN_FLAGS="--delete=<code>"`. If anything changed since the list, it deletes
+   nothing and you list again. It cannot be undone.
 
 **A team** (two or more people, each in their own clone and on their own task
 branch, one Project): every clone's gates sync, and none moves another person's work
@@ -784,7 +794,7 @@ back.
 - A re-plan on your branch renumbers or renames only your own task's card; new tasks
   get their cards at once. A card turns *Superseded* only if it is your own task's,
   or once the base's plan dropped it and nobody started it. The same goes for a deleted
-  subtask, and a clone whose plan is behind does not create its card again
+  task or subtask, and a clone whose plan is behind does not create its card again
   (`[SKIP] project-sync: 1.2.3 has no card and gets none from here…`: fetch and merge).
 - Two cards for one task (two clones created it at the same instant: GitHub has no
   lock): a `[WARN]` names them and both are left alone. Delete the extra one in the

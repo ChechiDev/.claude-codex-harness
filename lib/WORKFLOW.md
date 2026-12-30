@@ -52,11 +52,13 @@ closes (single commit). The `implementer` (Claude subagent) writes the code.
   roadmap gate; then **one phase at a time into
   tasks only** → phase gate; then, per task at its kickoff, its subtask specs →
   task gate. Stop for the user's OK at each level.
-- ✅ With `[project]` in `harness.toml` the gates mirror the plan into its GitHub
-  Project themselves; a `[WARN] project-sync` line never changes a gate's verdict:
+- ✅ With `[project]` in `harness.toml` the gates, and every subtask close, mirror the plan
+  into its GitHub Project themselves; a `[WARN] project-sync` line never changes a gate's verdict:
   report it, the user runs `make project-sync`. A phase card is shared by every clone:
   a sync adds its finished tasks to the checklist and never unticks or counts fewer for
   what it cannot see; the full count arrives once a checkout has merged the work.
+  `make project-clean` (old *Superseded* cards) only lists; its `--delete` is the user's to
+  order, after reviewing that list.
 - ✅ After the last subtask of a task: task-close gate (`TASK_CLOSE_APPROVED`, needed
   by the next task's kickoff); after the last task of a phase: phase-close gate
   (`PHASE_CLOSE_APPROVED`, needed by the next phase's breakdown). Any gap blocks.

@@ -493,7 +493,7 @@ the web):
 | Subtasks | text | complete/total (phases and tasks; empty on a subtask) |
 | Gate | text | the last gate round in `progress/review_history/` (`code 1.2.3: APPROVED`) |
 | PR | text | `#12`: the task branch's latest PR in this repo (`gh pr list`; forks ignored), or the merge commit's; a subtask shows its task's |
-| Started | date | first commit of the task branch, or its first close commit (git); empty on a subtask |
+| Started | date | a task: the first commit of its branch or its first close commit (git), or its earliest subtask's date if that is earlier; a subtask: its first gate round (`progress/review_history/<id>.md`) or its first commit (`[N.M.K]`), the earlier one (under an id a re-plan reused, only what came after the other unit's last commit); empty while it is *Planned*, and until one of the two exists; a shallow clone never clears it nor moves it forward |
 | Finished | date | merge commit of the branch on the base, else the task-close / phase-close commit (git); a subtask: its latest close commit (`[N.M.K]`) in this checkout's history, else on any branch (an id a re-plan reused keeps the new one's) |
 | Rounds | number | review rounds recorded in `progress/review_history/` |
 | Plan ID | text | `01`, `1.2`, `1.2.3` |
@@ -508,7 +508,8 @@ the web):
 A phase: the same with its phase-close gate; *Closed* once every task is Closed.
 A subtask: *Planned* (pending, blocked, or an unapproved baseline) · *In progress* ·
 *Done* (complete: done, or an approved baseline) · *Closed* once its task is.
-*Superseded*: an item the plan no longer has (a planned subtask's is deleted instead).
+*Superseded*: an item the plan no longer has (that of a task or subtask that was only
+planned is deleted instead).
 
 **Assignees.** GitHub's built-in field, on the drafts of tasks and subtasks (phases
 and items that are not drafts are never touched; a subtask follows its task's rule,
@@ -574,7 +575,7 @@ sync into the same Project; the rule is "owner by branch, forward only":
 |------|----------------------|
 | the task whose `[git] branch` is `B` | rewrites it (title, body, every field); if the card carries another branch (a renumbering), only when `B` holds that branch's work |
 | a task *Closed* in this checkout whose close record (`progress/task_close_<N.M>.md`, unchanged since its last commit, that commit in the base's history) | rewrites it |
-| any other task | creates it if missing; otherwise fills only its empty fields |
+| any other task | creates it if missing; otherwise fills only its empty fields (and, once finished here, moves *Started* back when its first work was earlier: never forward; until then a subtask whose date would come before its task's waits for its owner) |
 | a phase | rewrites it only if it sees it further along (Status, then done subtasks; *Closed* too); else fills its empty fields: it never goes back |
 | a subtask | as its task: rewritten by its task's branch (or once its task is *Closed* with its close in the base); else only its empty fields |
 | a *Superseded* card | left as it is (only its owner's plan revives a task's) |
@@ -588,21 +589,26 @@ until you delete one; a field filled from an older view in that instant is set r
 by the owner's next sync. A rewrite writes *Subtasks* and then *Status* last, so a run
 cut short is finished by the next one.
 
-**Dropped subtasks are deleted.** The card of a planned subtask that no plan unit takes
-leaves the Project (`gh project item-delete`). Phases and tasks never do. A deletion
+**Dropped tasks and subtasks are deleted.** The card of a planned task or subtask that no
+plan unit takes leaves the Project (`gh project item-delete`). Phases never do. A task goes
+after its subtasks, and only when none of their cards is left: one that somebody started,
+touched, or that is in doubt keeps the task's card too (*Superseded*). A deletion
 cannot be undone, so all of this must hold; short of it the card follows the *Superseded*
 rule below, and a later sync looks again (a git command that fails is never a proof):
 
 - **nobody worked on it or touched it**: Status empty or *Planned* (or *Superseded* by
-  this same clone while it was so); no Gate, Rounds, PR, Started nor Finished; still a
+  this same clone while it was so); no Gate, Rounds, PR, Started nor Finished (a task whose
+  breakdown a gate already reviewed has a Gate: it stays), on a task no subtask done nor
+  changelog fragment; still a
   draft (one turned into an issue may have comments), not archived; no assignee; no value
-  in a field the mirror does not write on a subtask here; title, text and field values
+  in a field the mirror does not write there; title, text and field values
   exactly as this clone's sync last left them
   (their fingerprint is in the map). It is read again right before: any change since, and
-  it stays.
+  it stays. Once a sync of this clone sees it started (on the card or in the plan here), the
+  map says so for good: it stays even if the card goes back to *Planned*.
 - **the approved plan dropped it**: roadmap, phase and task seals present and matching
   `docs/plan/` as it is on disk (a half-written, unapproved or emptied plan deletes
-  nothing; nor does a phase left without tasks, nor any plan while a plan gate is open), and the base's plan has no subtask of that title, under any number (while it
+  nothing; nor does a phase left without tasks, nor any plan while a plan gate is open), and the base's plan has no unit of that level and title, under any number (while it
   does, the other clones would create it again: it waits for the merge).
 - **this checkout is up to date**: the base is `origin`'s tip and, on the task's own
   branch, `origin` has nothing of that branch missing here (`git ls-remote`; no answer: no
@@ -610,18 +616,55 @@ rule below, and a later sync looks again (a git command that fails is never a pr
 - **git shows the drop**: on the task's own branch, this checkout's history had the
   subtask, or no commit anywhere did (planned and dropped before the first close). From any
   other branch, the base's history had it, and its task is *Closed*, or not started and
-  with no work on its branch. Either way the task's branch is not on `origin`, or its plan
-  there no longer has the subtask (push the re-plan first).
+  with no work on its branch. A task: always this second way (its own branch, if it exists,
+  means that somebody began it). Either way the task's branch is not on `origin`, or its
+  plan there no longer has the unit (push the re-plan first).
+- **git and `progress/` show no work on it**, whatever the card says (a sync may have
+  failed): no plan of any branch, nor of a deleted one this clone still has, where it (a
+  task: any of its subtasks) was started; no commit (`[N.M.K]`) and no gate round of its own.
 - this clone had the card in its map. Outside a git repository, or in a shallow clone,
-  nothing is deleted. A subtask an earlier release left *Superseded* has no fingerprint:
-  it stays, delete it by hand if you do not want it.
+  nothing is deleted. A card an earlier release left *Superseded* has no fingerprint: the
+  sync keeps it; `make project-clean` (below) lists those.
 
 A refusal by GitHub is a WARN. So that no clone brings it back, a missing subtask card
-under a task that has its card is not created by a run whose plan may be behind: `origin`
+under a task that has its card (or a missing task card, once the Project mirrors the plan) is
+not created by a run whose plan may be behind: `origin`
 has newer work of its branch (its own task) or of the base, or does not answer, or the
-base or the task's branch once had that subtask and no longer does, or that branch had a PR
-and is gone
-(`[SKIP] project-sync: 1.2.3 has no card and gets none from here…`).
+base or the task's branch once had that unit and no longer does, or that branch had a PR
+and is gone, or the clone is shallow and the base's plan does not list the unit
+(`[SKIP] project-sync: 1.2.3 has no card and gets none from here…`). A unit that the base,
+at `origin`'s tip, still lists gets its card from any clone, and so does a merged one. A
+clone with no base to compare with (`--single-branch`, no `origin/HEAD`) cannot tell, and
+may create it again.
+
+**Old *Superseded* cards: `make project-clean`.** By hand, never from a gate. It reads the
+Project, git and the plan, and lists every *Superseded* card in two groups, writing
+nothing:
+
+- *Would be deleted*: in this clone's map with the same branch (run it from the clone that
+  mirrored the card), a draft, not assigned nor archived; no Gate, Rounds, PR, Started nor
+  Finished, no subtask done, no value in a field the mirror does not write; its title and
+  text exactly as the mirror wrote them (this clone's fingerprint or, only without one, the text
+  of the releases before 2026-12-28 for a plan that is in git); no unit of its level and
+  title in the plan here (approved and sealed), in the base's (`origin`'s tip) nor in its
+  branch's; no plan of any branch where it was started, no commit nor gate round of its
+  own (under a number another unit has now, a round from before git had that unit counts as
+  the card's); without a fingerprint, *Subtasks*, and *Area* and *Release* if it has them,
+  as the plan gives them; a task: also no branch, no PR and no subtask card that stays.
+- *Kept*: any other, each with every reason. Phases always stay. A shallow clone,
+  an unreadable history, a base behind `origin` or a folder outside git keep them all; any
+  other git or GitHub query that fails keeps the cards it was about.
+
+`no fingerprint` marks a card this clone has no record of: nothing shows that anybody
+edited it, but your review of the list stands in for that proof. The list ends with the
+command to delete exactly those cards, `make project-clean
+PROJECT_CLEAN_FLAGS="--delete=<code>"`. The code is a digest of all the *Superseded* cards
+(the kept ones too), of what the list says of each, of the plan here and of the base's
+commit: when anything changed since, it
+fails and deletes nothing. Each card is read again right before its deletion (subtasks
+first); one that changed in that instant, or a refusal by GitHub, stops the run and says
+how many were deleted. There is no way to delete one of the kept cards from here: do it in
+the web. Other flags: `--timeout N`, `-v`.
 
 **Re-plans.** Any other card no plan unit takes becomes *Superseded* (the unit,
 if any, gets a new card) only when this clone had it in its map and either it is the

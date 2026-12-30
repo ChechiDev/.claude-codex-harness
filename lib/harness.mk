@@ -171,6 +171,13 @@ sandbox-check:
 project-sync:
 	@python3 -B harness/project_sync.py $(PROJECT_SYNC_FLAGS)
 
+# List the Superseded cards of the GitHub Project that could be deleted, and why the rest
+# stay (it writes nothing). To delete exactly what it listed, run by the human after
+# reviewing it: make project-clean PROJECT_CLEAN_FLAGS="--delete=<code of that list>"
+.PHONY: project-clean
+project-clean:
+	@python3 -B harness/project_clean.py $(PROJECT_CLEAN_FLAGS)
+
 # Create the GitHub Project, set its Status options and write [project] into
 # harness.toml (run by the human: it asks; --yes/--owner/--title/--number skip it).
 # e.g. make project-init PROJECT_INIT_FLAGS="--yes --owner=acme"
