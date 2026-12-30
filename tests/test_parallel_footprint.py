@@ -374,6 +374,9 @@ def test_a_file_of_a_merged_unrelated_history_counts(repo: Repo) -> None:
 
 def test_a_config_git_cannot_read_is_an_error(repo: Repo, tmp_path: Path) -> None:
     repo.git("config", "core.attributesFile", str(_write(repo, ".git/x/attrs")))
+    # Git reads the attributes only to compare contents, and a file whose stat data matches
+    # an older index needs no comparing: a stat that does not match forces it.
+    os.utime(repo.root / "harness.toml", (1, 1))
     locked = repo.root / ".git/x"
     locked.chmod(0o000)
     try:

@@ -14,11 +14,10 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
-from conftest import LEAF_ID, TOOLKIT, Project, bash_payload, write_payload
+from conftest import LEAF_ID, Project, bash_payload, write_payload
 
 BLOCKED = 2
 FORCE_LOG = "harness-commit-force.log"
@@ -38,16 +37,6 @@ CHECK_INPUTS = [
     "pytest.ini",
     "conftest.py",
 ]
-
-
-@pytest.fixture(scope="module", autouse=True)
-def _toolkit_bytecode() -> None:
-    """The fingerprint hashes the toolkit's bytecode too: compile it up front, so a
-    parallel test importing a just-changed module cannot move it between two reads."""
-    for python in {"python3", sys.executable}:
-        subprocess.run(
-            [python, "-m", "compileall", "-q", str(TOOLKIT / "lib")], check=False, timeout=120
-        )
 
 
 def _fingerprint(project: Project) -> subprocess.CompletedProcess[str]:

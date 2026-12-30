@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import os
 import subprocess
-import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -21,15 +20,6 @@ from conftest import DECLARED, TOOLKIT, Project, bash_payload, write_payload
 
 BLOCKED = 2
 REUSED = "reused the green record"
-
-
-@pytest.fixture(scope="module", autouse=True)
-def _toolkit_bytecode() -> None:
-    """The fingerprint hashes the toolkit's bytecode: complete it before any reading."""
-    for python in {"python3", sys.executable}:
-        subprocess.run(
-            [python, "-m", "compileall", "-q", str(TOOLKIT / "lib")], check=False, timeout=120
-        )
 
 
 @pytest.fixture
@@ -60,6 +50,30 @@ def _out(res: subprocess.CompletedProcess[str]) -> str:
 
 def _git_file(project: Project, name: str) -> Path:
     return project.root / ".git" / name
+
+
+# ── the toolkit holds still while the suite runs ─────────────────────────────
+
+MISSING_BYTECODE = """
+import importlib.util, pathlib, sys
+sources = pathlib.Path(sys.argv[1]).glob("*.py")
+cached = {p.name: pathlib.Path(importlib.util.cache_from_source(str(p))) for p in sources}
+print(*sorted(name for name, pyc in cached.items() if not pyc.is_file()))
+"""
+
+
+@pytest.mark.parametrize("path", [os.environ["PATH"], "/usr/bin:/bin"], ids=["suite", "system"])
+def test_no_python_of_the_suite_has_bytecode_left_to_write_in_the_toolkit(path: str) -> None:
+    """The fingerprint hashes the .pyc of another Python: one written between two readings,
+    by a test running next to this one, is a change."""
+    res = subprocess.run(
+        ["python3", "-c", MISSING_BYTECODE, str(TOOLKIT / "lib")],
+        env={"PATH": path},
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert res.stdout.split() == []
 
 
 # ── the same state is reused, and said ───────────────────────────────────────
