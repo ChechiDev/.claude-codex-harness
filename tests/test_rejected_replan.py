@@ -19,7 +19,6 @@ import shutil
 import subprocess
 from pathlib import Path
 
-import _oracle as oracle_module
 import pytest
 from conftest import TOOLKIT, Plan, Project, bash_payload
 from i0_projects import Installed, install_project
@@ -259,24 +258,65 @@ def test_without_a_digest_it_shows_the_change_and_records_nothing(plan: Plan) ->
     assert _tolerated(plan) == CLOSED
 
 
-def test_a_change_while_the_human_reads_it_gives_no_command(
-    plan: Plan, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+# Runs `replan-record <leaf> [<digest>]` in its own process (the guard fixes its root when it
+# is first imported) and has read <n> of the working oracle, and only that one, find other
+# bytes.
+SWAPPED_READ = f"""import sys
+from pathlib import Path
+
+sys.path.insert(0, {str(TOOLKIT / "lib")!r})
+import _oracle
+
+oracle, nth, count = _oracle.ROOT / "{ORACLE}", int(sys.argv[1]), 0
+original = oracle.read_bytes()
+
+
+def swapping(real):
+    def read(self, *args, **kwargs):
+        global count
+        if self != oracle:
+            return real(self, *args, **kwargs)
+        count += 1
+        self.write_bytes(original + b"# swapped\\n" if count == nth else original)
+        return real(self, *args, **kwargs)
+    return read
+
+
+Path.read_bytes = swapping(Path.read_bytes)
+Path.read_text = swapping(Path.read_text)
+sys.exit(_oracle.replan_record(["{SID}", *sys.argv[2:]]))
+"""
+
+
+def _record_swapping(plan: Plan, nth: int, *digest: str) -> Result:
+    return subprocess.run(
+        ["python3", "-c", SWAPPED_READ, str(nth), *digest],
+        cwd=plan.root, text=True, capture_output=True, check=False,
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize("nth", [1, 2])
+def test_a_change_while_it_is_confirmed_is_not_recorded(plan: Plan, nth: int) -> None:
+    snap = _round(plan)
+    res = _record_swapping(plan, nth, _digest(plan))
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert not (snap / "rejected.json").exists()
+
+
+@pytest.mark.parametrize("nth", [1, 2, 3, 4])
+def test_the_diff_shown_and_the_digest_to_confirm_are_of_the_same_bytes(
+    plan: Plan, nth: int
 ) -> None:
-    """The diff shown and the digest to confirm are of the same bytes, or nothing is."""
+    """A -> B -> A while the human's diff is made: never B on screen and the digest of A."""
     _round(plan)
-    monkeypatch.chdir(plan.root)
-    monkeypatch.setattr(oracle_module, "ROOT", plan.root.resolve())
-    real = oracle_module._oracle_diff
-
-    def swapped(snap: Path, old: dict[str, str], new: dict[str, str]) -> str:
-        _write_oracle(plan.root, SID, REWRITTEN + "# swapped\n")
-        return real(snap, old, new)
-
-    monkeypatch.setattr(oracle_module, "_oracle_diff", swapped)
-    assert oracle_module.replan_record([SID]) == 1
-    out = capsys.readouterr().out
-    assert "changed while it was read" in out
-    assert "replan-record 1.1.1 " not in out
+    res = _record_swapping(plan, nth)
+    assert res.returncode == 1, res.stdout + res.stderr
+    offered = re.search(rf"replan-record {SID} (\w{{64}})", res.stdout)
+    assert offered is not None, res.stdout + res.stderr
+    assert nth > 1 or "+# swapped\n" in res.stdout  # the swap does reach the command
+    shown = REWRITTEN + ("# swapped\n" if "+# swapped\n" in res.stdout else "")
+    _write_oracle(plan.root, SID, shown)
+    assert offered[1] == _digest(plan), res.stdout
 
 
 def test_a_digest_of_other_bytes_is_refused(plan: Plan) -> None:

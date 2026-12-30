@@ -1493,10 +1493,12 @@ exit code $ASSUME_RC, full output in $ASSUME_LOG.
 With the first run red you may approve only if this run is green; list the first
 run's FAIL lines in your verdict."
     [ -z "$REWRITTEN" ] || ASSUME_STEP="$ASSUME_STEP
-The mismatch of that oracle ($REWRITTEN) is expected and is no finding here: its plan gate, run
-again after this one, checks the rewrite against its copy of the sealed version and re-seals it.
-Name it in your verdict, but never ask to restore, edit or re-seal it, nor block because it does
-not follow the new specs yet: that is what the plan gate is waiting to fix."
+The mismatch of that oracle ($REWRITTEN) is expected and is no finding here: its plan gate, which
+can run only after this one approves, checks the rewrite against its copy of the sealed version and
+re-seals it. Name it in your verdict, but never ask to restore, edit or re-seal it, nor block
+because it does not follow the new specs yet: that is what the plan gate is waiting to fix.
+A seal mismatch of any oracle not named here still blocks, except those of the other pending
+re-gates above, which keep the coupled re-gate rule."
     if [ "$ASSUME_RC" -ne 0 ]; then
       if [ "$PHASE" = "issue" ]; then
         ASSUME_STEP="$ASSUME_STEP$(third_run_step "$ID" "$ASSUME")"

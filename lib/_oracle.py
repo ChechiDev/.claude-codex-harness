@@ -61,8 +61,9 @@ import time
 import tomllib
 import uuid
 import xml.etree.ElementTree as ET
+from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _harness  # noqa: E402
@@ -1146,11 +1147,16 @@ def _replan_inputs(leaf: str, raw: str) -> tuple[Path, dict[str, str], dict[str,
     return snap, old, new
 
 
-def _oracle_diff(snap: Path, old: dict[str, str], new: dict[str, str]) -> str:
+def _contents(base: Path, rels: Iterable[str]) -> dict[str, bytes]:
+    return {rel: (base / rel).read_bytes() for rel in rels}
+
+
+def _oracle_diff(old: dict[str, bytes], new: dict[str, bytes]) -> str:
+    """The diff of exactly these bytes: it reads no file."""
     lines: list[str] = []
     for rel in sorted(old.keys() | new.keys()):
-        before = (snap / "oracle" / rel).read_text(encoding="utf-8") if rel in old else ""
-        after = (ROOT / rel).read_text(encoding="utf-8") if rel in new else ""
+        before = old.get(rel, b"").decode("utf-8")
+        after = new.get(rel, b"").decode("utf-8")
         lines += difflib.unified_diff(
             before.splitlines(keepends=True), after.splitlines(keepends=True),
             f"a/{rel}" if rel in old else "/dev/null",
@@ -1182,7 +1188,7 @@ def replan_history(args: list[str]) -> int:
         say("OK", f"re-plan of {leaf}: the snapshot is its current oracle, nothing superseded")
     else:
         try:
-            body = _oracle_diff(snap, old, new)
+            body = _oracle_diff(_contents(snap / "oracle", old), _contents(ROOT, new))
             history = ROOT / "progress" / "review_history" / f"{leaf}.md"
             history.parent.mkdir(parents=True, exist_ok=True)
             with history.open("a", encoding="utf-8") as fh:
@@ -1238,12 +1244,12 @@ def _files_digest(files: dict[str, str]) -> str:
 REJECTED_RECORD = "rejected.json"
 
 
-def _current_oracle(leaf: str) -> dict[str, str] | None:
-    """path -> digest of the leaf's oracle files now; None when one is not a regular file
-    reached without links, or there is none."""
+def _current_oracle(leaf: str) -> dict[str, bytes] | None:
+    """path -> bytes of the leaf's oracle files now, each read once; None when one is not a
+    regular file reached without links, or there is none."""
     rels = [p.relative_to(ROOT).as_posix() for p in _harness.acceptance_files(ROOT, leaf)]
     paths = {rel: _regular(ROOT, rel) for rel in rels}
-    found = {rel: _sha_file(path) for rel, path in paths.items() if path is not None}
+    found = {rel: path.read_bytes() for rel, path in paths.items() if path is not None}
     return found if found and len(found) == len(rels) else None
 
 
@@ -1258,9 +1264,26 @@ def _rejection(leaf: str) -> str | None:
     return _sha_file(path) if _verdict._receipt_matches(ROOT, receipt, rel, "plan") else None
 
 
-def _replan_state(leaf: str) -> tuple[Path, dict[str, str], dict[str, object]] | str:
-    """(snapshot of the current seal, its entries, what a record of this moment says), or
-    why the oracle in the tree cannot be the work of a rejected re-plan."""
+class _ReplanState(NamedTuple):
+    """One moment of a rejected re-plan; everything said about its oracle comes from
+    `current`, one read of the files (a second one could find other bytes)."""
+
+    snap: Path  # the snapshot of the current seal
+    sealed: dict[str, str]  # its entries
+    verdict: str  # digest of the rejected verdict
+    current: dict[str, bytes]
+
+    @property
+    def oracle(self) -> dict[str, str]:
+        return {rel: _sha_bytes(data) for rel, data in self.current.items()}
+
+    def record(self) -> dict[str, object]:
+        return {"verdict": self.verdict, "oracle": self.oracle}
+
+
+def _replan_state(leaf: str) -> _ReplanState | str:
+    """The state of the leaf's rejected re-plan now, or why the oracle in the tree cannot
+    be its work."""
     sealed = _sealed_oracle(leaf)
     if isinstance(sealed, str):
         return sealed
@@ -1273,7 +1296,7 @@ def _replan_state(leaf: str) -> tuple[Path, dict[str, str], dict[str, object]] |
     current = _current_oracle(leaf)
     if current is None:
         return f"the oracle of {leaf} is missing or reached through a link"
-    return found[0], found[1], {"verdict": verdict, "oracle": current}
+    return _ReplanState(found[0], found[1], verdict, current)
 
 
 def _read_json(path: Path) -> object:
@@ -1292,10 +1315,9 @@ def rejected_rewrite(leaf: str) -> bool | None:
     state = _replan_state(leaf) if RE_LEAF.match(leaf) else "not a subtask"
     if isinstance(state, str):
         return None
-    snap, sealed, now = state
-    if _read_json(snap / REJECTED_RECORD) != now:
+    if _read_json(state.snap / REJECTED_RECORD) != state.record():
         return None
-    return now["oracle"] != sealed
+    return state.oracle != state.sealed
 
 
 def replan_record(args: list[str]) -> int:
@@ -1311,27 +1333,21 @@ def replan_record(args: list[str]) -> int:
     if isinstance(state, str):
         say("FAIL", f"replan-record {leaf}: nothing recorded: {state}")
         return 1
-    snap, sealed, now = state
-    current = _current_oracle(leaf) or {}
-    digest = _files_digest(current)
+    digest = _files_digest(state.oracle)
     if len(args) == 1:
-        shown = _oracle_diff(snap, sealed, current)
-        if _current_oracle(leaf) != current:
-            say("FAIL", f"replan-record {leaf}: the oracle changed while it was read; run it again")
-            return 1
-        print(shown, end="")
+        print(_oracle_diff(_contents(state.snap / "oracle", state.sealed), state.current), end="")
         print(
             f"Nothing recorded yet. This is what differs from the sealed oracle of {leaf}. If its\n"
             "last plan gate, which requested changes, wrote all of it, confirm it:\n"
             f"  python3 harness/_oracle.py replan-record {leaf} {digest}"
         )
         return 1
-    if args[1] != digest or now["oracle"] != current:
+    if args[1] != digest or _current_oracle(leaf) != state.current:
         say("FAIL", f"replan-record {leaf}: nothing recorded: the oracle is not {args[1]}")
         return 1
     _verdict.put_atomic(
-        _verdict.OsFileSystem(), snap / REJECTED_RECORD,
-        (json.dumps(now, indent=2, sort_keys=True) + "\n").encode(), os.getpid(),
+        _verdict.OsFileSystem(), state.snap / REJECTED_RECORD,
+        (json.dumps(state.record(), indent=2, sort_keys=True) + "\n").encode(), os.getpid(),
     )  # fmt: skip
     say("OK", f"recorded the oracle that the rejected plan gate of {leaf} left")
     return 0
