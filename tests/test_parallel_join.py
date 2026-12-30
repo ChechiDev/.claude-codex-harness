@@ -157,7 +157,9 @@ def test_a_line_of_another_person_is_refused(join_world: World) -> None:
 
 def test_a_line_taken_by_another_clone_is_refused(join_world: World) -> None:
     joins(join_world)
-    assert "already taken by bea" in refused(join_world, who="ana")
+    out = refused(join_world, who="ana")
+    assert "already taken by bea" in out
+    assert "give it up: make parallel-release ABANDON=1.5" in out
     assert not (join_world.tmp / "ana-1.5").exists()
 
 

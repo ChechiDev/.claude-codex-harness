@@ -1339,4 +1339,7 @@ def test_nothing_is_connected_to_it_yet() -> None:
     orchestrator = {
         f"_orchestrate{name}.py" for name in ("", "_base", "_clean", "_finish", "_plan")
     }
-    assert named <= {f"_parallel{name}.py" for name in names} | gates | orchestrator | shell
+    status = {"plan_status.py"}  # make status shows the pair, read only
+    assert (
+        named <= {f"_parallel{name}.py" for name in names} | gates | orchestrator | shell | status
+    )

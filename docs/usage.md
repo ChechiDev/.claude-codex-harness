@@ -373,6 +373,19 @@ Phase 02 — Generic core · …
 Issues: 1 open · 0 in progress → make status-issues
 ```
 
+While a pair of parallel lines is registered in origin, the state lines also show
+both, with their owner, branch and state (`active`, `reserved (not joined)`,
+`provisional`, `abandoned`, `paused by ISS-n`, `closed in origin/main`):
+
+```
+Parallel   1.3 · ana · feat/1.3-a · active
+           1.5 · bea · feat/1.5-b · reserved (not joined)
+```
+
+It only reads, and without a pair the output does not change. `closed in origin/main`
+is what your last `git fetch` saw. If origin cannot be reached, a clone that has seen
+the pair says `Parallel   unknown: cannot reach origin`; any other says nothing.
+
 The issues lane (§9) takes one line there, only when issues are planned on the
 branch. Three more views:
 

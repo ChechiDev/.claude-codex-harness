@@ -350,7 +350,8 @@ def _join_problems(found: Registry, line: str, me: str, shared_host: str) -> lis
         problems.append(
             Refusal(
                 f"{line} is already taken by {entry.owner} ({entry.state})",
-                f"work in the clone that has it, or give it up: release --abandon {line}",
+                "work in the clone that has it, or give it up: "
+                f"make parallel-release ABANDON={line}",
             )
         )
     elif entry.state == "reserved" and entry.owner.casefold() != me.casefold():
