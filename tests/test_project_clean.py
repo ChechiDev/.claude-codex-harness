@@ -724,3 +724,19 @@ def test_make_target(tmp_path: Path) -> None:
 def test_the_gates_never_run_it() -> None:
     gates = (Path(project_sync.__file__).parent / "review_with_codex.sh").read_text()
     assert "project_clean" not in gates and "project-clean" not in gates
+
+
+def test_a_card_from_before_the_test_command_keeps_its_fingerprint(
+    team: Team, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The clone now writes `uv run pytest` in its cards (a Python project): a card it
+    wrote before, and nobody touched, is still proven by what it wrote then."""
+    card = team.card("1.2.1")
+    assert "uv run" not in card["body"]
+    path = team.a / MAP / f"{card['id']}.json"
+    digest = project_sync.fingerprint(card["title"], card["body"], card["values"])
+    entry = {**json.loads(path.read_text()), "digest": digest, "superseded": True}
+    path.write_text(json.dumps({**entry, "planned": True}))
+    (team.a / "pyproject.toml").write_text('[project]\nname = "shop"\n')
+    out, _ = _list(team, capsys)
+    assert "[DELETE]" in _row(out, "1.2.1") and "no fingerprint" not in _row(out, "1.2.1")

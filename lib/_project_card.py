@@ -7,7 +7,8 @@ runs here (0 tokens), and nothing is asked to GitHub.
                    sealed: never edited for this): the first paragraph of `## Description`
                    (a task: its `goal:`)
   Done when        `- done_when:`; without it, the acceptance criteria
-  How to try it    `- try_it:`; without it, the acceptance tests
+  How to try it    `- try_it:`; without it, the acceptance tests. A Python project: the
+                   exact `uv run pytest` command of those tests, under `- try_it:`
   Files            `files:`, each with its link (a task: every subtask's)
   Depends on / Unblocks   `depends:`, both ways (a task: through its subtasks)
   How it went      progress/review_history/: how often Codex asked for changes, and why
@@ -24,6 +25,7 @@ untrusted text: one line, escaped, capped, @mentions neutralized.
 from __future__ import annotations
 
 import re
+import shlex
 import unicodedata
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
@@ -42,6 +44,10 @@ TEXT_MAX = 1000  # one field of the card
 REASON_MAX = 200
 LIST_MAX = 30  # files, criteria
 REJECTIONS_MAX = 5  # the latest ones, each with its reason
+PYTEST = "uv run pytest "
+FILES_COMMAND_MAX = 4 * TEXT_MAX  # the command that runs whole files, when names do not fit
+TOO_LONG = "The test names are too long for one command, so it runs their whole files."
+UNWRITABLE = "A test name cannot be written in a command, so it runs the whole files."
 WHAT = "**What it does**"
 DEPENDS = "**Depends on:** "  # every card has it (one from before this text does not)
 UNBLOCKS, LINKS, CHANGELOG = "**Unblocks:** ", "**Links:** ", "**Changelog:** "
@@ -55,6 +61,7 @@ RE_MARKDOWN = re.compile(r"[\\`*_{}\[\]()<>#+!|~]")
 # itself (a host with a dot).
 RE_BLOCK = re.compile(r"^(?=[-=])|^(\d{1,9})(?=\.(?:\s|$))")
 RE_AUTOLINK = re.compile(r"(?<=:)(?=//[^\s/]*\.)|(?<=\bwww)(?=\.)", re.IGNORECASE)
+RE_FENCE = re.compile(r"^```sh\n[^\n]*\n```$", re.MULTILINE)  # a command (_shell)
 RE_LINK = re.compile(r"\[(`[^`\n]*`|[^\]\n]*)\]\((https://[^)\s]+)\)")
 RE_ROUND = re.compile(
     r"^## Round (\d+): (\S+) gate, (\S+) \((\d{4}-\d{2}-\d{2} \d{2}:\d{2})\)", re.MULTILINE
@@ -311,6 +318,8 @@ class Writer:
             self.needs[str(sub["id"])] = [str(d) for d in sub.get("depends") or []]
         self.phase_files = {str(p["id"]): str(p.get("file", "")) for p in data.get("phases") or []}
         self.activated = _changelog.activated(root)
+        python = (root / "pyproject.toml").is_file()
+        self.python = python and _changelog._template_set(root) != "templates-c"
 
     def subtask(self, sub: Item, work: Work) -> list[str]:
         sid = str(sub["id"])
@@ -322,7 +331,7 @@ class Writer:
         return [
             *_block(WHAT, literal(said.plain)),
             *_block("**Done when**", literal(said.done_when) or _bullets(map(literal, criteria))),
-            *_block("**How to try it**", literal(said.try_it) or _tests([sub])),
+            *_block("**How to try it**", self._how(said.try_it, [sub])),
             *_block("**Files**", self._files([(sub, work)])),
             f"{DEPENDS}{self._names(self.needs.get(sid, []))}",
             f"{UNBLOCKS}{self._names(unblocks)}",
@@ -343,7 +352,7 @@ class Writer:
         return [
             *_block(WHAT, literal(plain)),
             *_block("**Done when**", literal(said.done_when)),
-            *_block("**How to try it**", literal(said.try_it) or _tests([s for s, _ in subs])),
+            *_block("**How to try it**", self._how(said.try_it, [s for s, _ in subs])),
             *_block("**Files**", self._files(subs)),
             f"{DEPENDS}{self._names(n for n in needs if n != tid)}",
             f"{UNBLOCKS}{self._names(n for n in wanted if n != tid)}",
@@ -355,6 +364,12 @@ class Writer:
         ]
 
     # pieces
+    def _how(self, try_it: str, subs: Sequence[Item]) -> str:
+        steps, command = literal(try_it), try_command(subs) if self.python else ""
+        if not command:
+            return steps or _tests(subs)
+        return f"{steps}\n\n{command}" if steps else command
+
     def _read(self, rel: str) -> str:
         if not rel:
             return ""
@@ -483,6 +498,40 @@ def _tests(subs: Sequence[Item]) -> str:
     return f"Its acceptance tests: {', '.join(map(_code, paths[:LIST_MAX]))}{more}"
 
 
+def try_command(subs: Sequence[Item]) -> str:
+    """The command that runs exactly the acceptance tests of <subs>, as a code block to
+    copy; their whole files (and why) when the names do not fit or cannot be written;
+    "" when not even those can. Never a shortened command."""
+    named = (str(a.get("test", "")).strip() for s in subs for a in s.get("acceptance") or [])
+    tests = [t for t in dict.fromkeys(named) if t]
+    whole = {t for t in tests if "::" not in t}
+    tests = [t for t in tests if t in whole or t.partition("::")[0] not in whole]
+    if not tests:
+        return ""
+    writable = all(map(_writable, tests))
+    if writable and len(command := PYTEST + shlex.join(tests)) <= TEXT_MAX:
+        return _shell(command)
+    files = list(dict.fromkeys(t.partition("::")[0] for t in tests))
+    if not all(map(_writable, files)):
+        return ""
+    command = PYTEST + shlex.join(files)
+    if len(command) > FILES_COMMAND_MAX:
+        return ""
+    return f"{_shell(command)}\n{TOO_LONG if writable else UNWRITABLE}"
+
+
+def _writable(test: str) -> bool:
+    """Can be copied as it is: not an option nor an argument file of pytest, nothing
+    invisible or that breaks the line, nothing read as one of the mirror's markers."""
+    hidden = any(unicodedata.category(c)[0] == "C" or c in "\u2028\u2029" for c in test)
+    return bool(test) and not test.startswith(("-", "@")) and not hidden and "<!--" not in test
+
+
+def _shell(command: str) -> str:
+    """One line that starts with `uv`: nothing in it can close the block."""
+    return f"```sh\n{command}\n```"
+
+
 def _went(rounds: Sequence[Review], own: str) -> list[str]:
     if not rounds:
         return []
@@ -505,11 +554,17 @@ def same_story(shown: str, new: str) -> bool:
     lines and links aside, and has no link to add to it (a clone that knows less never
     takes one away, so two clones never undo each other)."""
 
+    def parts(body: str) -> tuple[list[str], str]:
+        """(its commands, to compare as written; the rest, whose links are Markdown)"""
+        body = body.replace("\r\n", "\n")
+        return RE_FENCE.findall(body), RE_FENCE.sub("", body)
+
     def lasting(body: str) -> list[str]:
-        rows = (row.rstrip() for row in body.replace("\r\n", "\n").split("\n"))
+        rows = (row.rstrip() for row in body.split("\n"))
         return [RE_LINK.sub(r"\1", r) for r in rows if r and not r.startswith(VOLATILE)]
 
     def links(body: str) -> set[str]:
         return {url for _, url in RE_LINK.findall(body)}
 
-    return lasting(shown) == lasting(new) and not links(new) > links(shown)
+    (was, old), (now, rest) = parts(shown), parts(new)
+    return was == now and lasting(old) == lasting(rest) and not links(rest) > links(old)
