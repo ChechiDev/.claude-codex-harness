@@ -1056,6 +1056,7 @@ instead, yourself, from a shell outside Claude:
 |---------|-------|-----|
 | `BLOCKED: there is no in_progress feature` on a `src/` write | no subtask started | let the leader start one (step 4) |
 | `BLOCKED: '<path>' is NOT in the declared 'files:'` | the code needs a file the plan did not declare | the leader adds it to the spec, `make plan`, and the plan gate runs again |
+| ``BLOCKED: `make issue` runs outside the sandbox or without a prompt …`` (also `plan`, `parallel-*`) | Claude added an option, another variable or an environment assignment | Claude runs the form the message shows, alone; anything else you run yourself |
 | `[FAIL] … no longer matches its seal` | a sealed acceptance test or plan file changed | revert it, or re-run the gate that approved it |
 | `make check` red right after the plan gate | acceptance tests are red until the code exists (unless under a confirmed marker) | expected; continue to step 5 |
 | The close says `blocked -> see progress/current.md` | Codex could not finish the close | fix the cause recorded there, then re-run `doc <N.M.K>` |

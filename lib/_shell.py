@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 
 LIT, QUOTED, VAR, CMD, PROC = "lit", "quoted", "var", "cmd", "proc"
 RE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+RE_ANSI_C = re.compile(r"\$'(?:[^'\\]|\\.)*'", re.DOTALL)
 SEPARATORS = ";&|()\n"
 REDIRECT_START = "<>"
 
@@ -44,6 +45,9 @@ class Command:
     stdin_expands: list[bool] = field(default_factory=list)
     # the `( … )` it is in, outermost first: two commands in the same one share its number
     subshell: tuple[int, ...] = ()
+    # `rm &>log x`: sh runs `rm` and then `>log x`, and so it is read; Bash runs one
+    # command, which is here, in the last of its pieces, if words follow the redirection
+    whole: Command | None = None
 
 
 def _respell(part: Part) -> str:
@@ -149,7 +153,11 @@ class Lexer:
         self.text = text
         self.i = 0
         self.commands: list[Command] = [Command()]
+        self.redirected: list[int] = []  # the commands that a `&>` starts
         self.unsure = False  # a construct read differently from Bash (fail closed)
+        # a `'` paired differently from Bash (`$'…\\'…'`, `"${x:-'}"`): what follows may look
+        # quoted. Apart from `unsure`, whose rules it does not change
+        self.mispaired = False
         self.subshells: list[int] = []  # the open `(`, each by its position
         # (command, delimiter, strip tabs, body expands)
         self.heredocs: list[tuple[Command, str, bool, bool]] = []
@@ -173,6 +181,7 @@ class Lexer:
         elif nxt == "{":
             end = _closing(text, i + 2, "{", "}")
             inner = text[i + 2 : end - 1]
+            self.mispaired |= quoted and "'" in inner
             if not RE_NAME.fullmatch(inner):  # `${X:-$(cmd)}`: the command runs
                 parts += [Part(CMD, c) for c in substitutions(inner)]
             parts.append(Part(VAR, inner if RE_NAME.fullmatch(inner) else ""))
@@ -190,6 +199,8 @@ class Lexer:
             end = len(text) if end < 0 else end
             parts.append(Part(QUOTED, text[i + 2 : end]))
             self.i = end + 1
+            whole = RE_ANSI_C.match(text, i)
+            self.mispaired |= whole is None or whole.end() != self.i
         else:
             parts.append(Part(QUOTED if quoted else LIT, "$"))
             self.i = i + 1
@@ -335,7 +346,26 @@ class Lexer:
             self.subshells.append(self.i)
         elif separator == ")":
             self.subshells = self.subshells[:-1]
+        if separator == "&" and self.text.startswith(">", self.i) and self.text[self.i - 2] != "&":
+            self.redirected.append(len(self.commands))
         self.commands.append(Command(subshell=tuple(self.subshells)))
+
+    def _join_redirected(self) -> None:
+        """Set `whole` where a `&>FILE` has words before it and after it."""
+        so_far: dict[int, Command] = {}  # `rm &>a x &>b y`: the pieces up to each one
+        for index in self.redirected:
+            piece = self.commands[index]
+            before = so_far.get(index - 1, self.commands[index - 1])
+            so_far[index] = Command(
+                [*before.words, *piece.words],
+                [*before.out_targets, *piece.out_targets],
+                [*before.in_targets, *piece.in_targets],
+                [*before.stdin, *piece.stdin],
+                [*before.stdin_expands, *piece.stdin_expands],
+                piece.subshell,
+            )
+            if before.words and piece.words:
+                piece.whole = so_far[index]
 
     def run(self) -> list[Command]:
         text = self.text
@@ -365,6 +395,7 @@ class Lexer:
                     self.commands[-1].words.append(self.word())
         if self.heredocs:
             self._read_heredocs()
+        self._join_redirected()
         return [c for c in self.commands if c.words or c.out_targets or c.in_targets]
 
 

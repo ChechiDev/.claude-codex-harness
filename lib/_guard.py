@@ -350,6 +350,41 @@ AGENT_WRITE_SCOPES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
 }
 
 
+# The make targets that settings.json runs without a prompt or outside the sandbox
+# (issue #199), with the variables of their documented form. The rules there match the start
+# of the line, and make takes options and variables that act before harness.mk is read
+# (`--eval`, `-f`, `N:=$(shell …)`, `SHELL=`): what follows the target is judged here.
+# Keep in sync with excludedCommands and permissions.allow.
+MAKE_FORMS: dict[str, tuple[tuple[str, ...], str]] = {
+    "issue": (("N", "PRIORITY"), "N=<n> [PRIORITY=now|next|backlog]"),
+    "issue-start": (("N",), "N=<n>"),
+    "issue-new": ((), ""),
+    "plan": ((), ""),
+    "parallel-start": (("T", "FOR"), "T=<N.M|ISS-n> [FOR=<login>]"),
+    "parallel-join": (("T",), "T=<N.M|ISS-n>"),
+    "parallel-update": (("SHOW", "APPROVED"), "[SHOW=1 | APPROVED=<print>]"),
+    "parallel-release": (("ABANDON",), "[ABANDON=<N.M|ISS-n>]"),
+}
+MAKES = frozenset({"make", "gmake"})
+# Text that is neither Make nor shell code. Which value is right, the target itself says.
+RE_MAKE_VALUE = re.compile(r"([A-Z]+)=[A-Za-z0-9._@-]*")
+RE_MAKE_GOAL = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]*")
+# `make plan` has only exact rules: with another goal it asks the human, as any command.
+MAKE_WITH_GOALS = frozenset({"plan"})
+# An assignment the analyser does not track: `X+=y`, `X[0]=y`.
+RE_OTHER_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\[[^]]*\]\+?|\+)=")
+RE_ANY_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\[[^]]*\])?\+?=")
+# On a line the lexer may misread: a call to one of them, by its text.
+RE_MAKE_CALL = re.compile(
+    r"\bg?make\b[\s'\"\\]+(" + "|".join(sorted(MAKE_FORMS, key=len, reverse=True)) + r")(?![\w-])"
+)
+MSG_MAKE = (
+    "BLOCKED: `make {target}` runs outside the sandbox or without a prompt, so Claude may run "
+    "only its documented form: `{form}`. Not accepted: {what}. Run it alone, with literal "
+    "values; anything else is the human's to run."
+)
+
+
 class Blocked(Exception):
     """A guard decision to block, carrying the message Claude reads."""
 
@@ -1694,6 +1729,7 @@ class BashAnalyzer:
         self._all_plain = RE_LITERAL_LINE.fullmatch(command) is not None
         self._sure_cd = True  # with a pair: every `cd` of the line surely runs
         self._wrappers: list[str] = []  # the words before the current command (env, X=y)
+        self._assigned = False  # `X+=y` / `X[0]=y` on this line (RE_OTHER_ASSIGNMENT)
 
     @property
     def cwd(self) -> Path:
@@ -1706,18 +1742,36 @@ class BashAnalyzer:
     def run(self, command: str | None = None, depth: int = 0) -> Findings:
         if depth > 4:
             raise Blocked(MSG_SHELL_OPAQUE.format(cmd="deeply nested shell"))
-        commands, unsure = _shell.split_checked(self.raw if command is None else command)
-        if unsure or (command is not None and _shell.RE_UNSURE_BODY.search(command)):
+        text = self.raw if command is None else command
+        lexer = _shell.Lexer(text)
+        commands, misread = lexer.run(), lexer.unsure
+        cut = command is not None and _shell.RE_UNSURE_BODY.search(command) is not None
+        if misread or cut:
             self._lenient_call(self._unfollowed)
+        self._lenient_call(
+            partial(self._hidden_make, text, commands, misread or lexer.mispaired, cut)
+        )
         subshells = _Subshells(self, commands)
         sure = self._sure_cd
-        self._sure_cd = sure and _parallel_guard.sure_cd(self.raw if command is None else command)
+        self._sure_cd = sure and _parallel_guard.sure_cd(text)
         for simple in commands:
             subshells.enter(simple.subshell)
+            if simple.whole is not None:
+                self._lenient_call(partial(self._whole, simple.whole, depth))
             self._lenient_call(partial(self._simple, simple, depth))
         subshells.enter(())
         self._sure_cd = sure
         return self.found
+
+    def _whole(self, simple: _shell.Command, depth: int) -> None:
+        """A command that a `&>FILE` splits, as Bash runs it: judged besides its pieces, in
+        a frame of its own, so that it only adds what it refuses."""
+        saved = self.frame
+        self.frame = saved.child(everything=True)
+        try:
+            self._simple(simple, depth)
+        finally:
+            self.frame = saved
 
     def _lenient_call(self, call: Callable[[], None]) -> None:
         """Run one analysis step; a lenient analyser skips a step's write block."""
@@ -1827,6 +1881,7 @@ class BashAnalyzer:
         try:
             for target, _ in targets:
                 self._check(target, destructive=False)
+            self._make_form(simple, words)
             words = self._pair_words(words, prefix)
             if words:
                 stripped, unsure = strip_wrappers_checked(words)
@@ -2218,6 +2273,65 @@ class BashAnalyzer:
             self.frame.tainted = True
         else:
             self._file_verbs(name, args)
+
+    def _make_form(self, simple: _shell.Command, words: list[str]) -> None:
+        """Issue #199: a call to a target of MAKE_FORMS, past shell words and wrappers, has
+        its documented form and nothing on the line sets a variable that make could read.
+        After a `source` the variables are unknown, but no rule covers that line. A project
+        script (`lenient`) is no such call either: the rules see its name."""
+        # `\\` and a newline between words is one here, with no text: Bash has none
+        words = [word for word in words if word]
+        command, before = self._past_shell_words(words)
+        is_make = len(command) > 1 and os.path.basename(command[0]) in MAKES
+        if self.lenient or not is_make or command[1] not in MAKE_FORMS:
+            return
+        target = command[1]
+        if "xargs" in before:
+            raise Blocked(_make_refusal(target, "arguments from xargs"))
+        if any(word.is_proc for word in simple.words):
+            raise Blocked(_make_refusal(target, "a process substitution"))
+        for arg in command[2:]:
+            if arg in self._dynamic or not _documented_argument(target, arg):
+                raise Blocked(_make_refusal(target, repr(arg)))
+        set_before = any(RE_ANY_ASSIGNMENT.match(word) for word in before)
+        if set_before or self._assigned or self.frame.vars or self.frame.exported:
+            raise Blocked(_make_refusal(target, "a variable set on the same line"))
+
+    def _hidden_make(
+        self, text: str, commands: list[_shell.Command], misread: bool, cut: bool
+    ) -> None:
+        """Issue #199: where the lexer may lose a command, a call to a target of MAKE_FORMS
+        is refused by its text. A here-doc that mentions one (a commit message, a report)
+        is data: it counts only if the lexer may have misplaced the here-doc itself."""
+        outside = text
+        for body in (body for simple in commands for body in simple.stdin if body):
+            outside = outside.replace(f"\n{body}\n", "\n\n", 1)
+        if self.lenient or not (misread or cut):
+            return
+        if call := RE_MAKE_CALL.search(text if misread else outside):
+            what = "a shell construct the guard cannot follow on the same line"
+            raise Blocked(_make_refusal(call.group(1), what))
+
+    def _past_shell_words(self, words: list[str]) -> tuple[list[str], list[str]]:
+        """(the command after `then`, `X+=y`, `timeout 5`, `xargs`…, the words before it)."""
+        rest = words
+        while rest:
+            if RE_ANY_ASSIGNMENT.match(rest[0]) or rest[0] in _parallel_guard.KEYWORDS:
+                following = rest[1:]
+            elif rest[0] in ("coproc", "function") and "{" in rest[1:3]:
+                following = rest[rest.index("{") + 1 :]  # `function f { make …; }`
+            elif rest[0] == "coproc":
+                following = rest[1:]
+            elif os.path.basename(rest[0]) == "xargs":
+                following = rest[1 + _xargs_options(rest[1:])[0] :]
+            else:
+                following = strip_wrappers(rest)
+            if following == rest:
+                break
+            rest = following
+        # with no command after them, the assignments stay in the shell
+        self._assigned |= not rest and any(RE_OTHER_ASSIGNMENT.match(word) for word in words)
+        return rest, words[: len(words) - len(rest)]
 
     def _delegation(self, name: str, words: list[str]) -> None:
         """Delegated execution (MSG_DELEGATED): a delegator run directly, as a command
@@ -3080,6 +3194,19 @@ class BashAnalyzer:
         # its `git config alias.…` writes persist for the git calls after it
         self._git_config.update(child._git_config)
         self._git_config_files |= child._git_config_files
+
+
+def _documented_argument(target: str, arg: str) -> bool:
+    """Whether <arg> belongs to the documented form of `make <target>`."""
+    if target in MAKE_WITH_GOALS and RE_MAKE_GOAL.fullmatch(arg):
+        return True
+    value = RE_MAKE_VALUE.fullmatch(arg)
+    return value is not None and value.group(1) in MAKE_FORMS[target][0]
+
+
+def _make_refusal(target: str, what: str) -> str:
+    form = f"make {target} {MAKE_FORMS[target][1]}".rstrip()
+    return MSG_MAKE.format(target=target, form=form, what=what)
 
 
 def _destination(args: list[str], target_flag: bool = True) -> tuple[str, list[str], bool]:
