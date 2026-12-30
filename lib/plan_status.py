@@ -6,7 +6,11 @@ Read-only and live: it reads feature_list.json (run `make plan` after editing
 docs/plan/) and the verdict files in progress/ as they are now.
 
 The NEXT STEP block (the step to take, from `next_step`) sits between the status
-lines (Stack, Changelog, Releases, Roadmap) and the first phase.
+lines (Stack, Changelog, Releases, Roadmap, Parallel) and the first phase.
+
+Parallel lines: while origin has a registered pair, `Parallel` shows both (owner, branch,
+state). It only reads; without a pair the output is the same. When origin cannot be
+asked, it says so in a clone that has seen the pair and stays silent in any other.
 
 Issues lane: `make status` sums the issues planned on this branch (docs/plan/issues/)
 up in one line, apart from the phases and their counters; `make status-issues`
@@ -50,6 +54,8 @@ import _changelog
 import _config
 import _gate_run
 import _harness
+import _parallel
+import _parallel_registry
 import _pr
 import _releases
 import _resume
@@ -86,6 +92,8 @@ ZERO_WIDTH = frozenset({"Mn", "Me", "Cf"})  # marks drawn over the previous char
 JSON_SCHEMA = 1
 TESTS_DIR = "tests"  # files under it never decide an Area
 NEXT_TITLE = "NEXT STEP"
+ORIGIN_TIMEOUT = 10  # seconds: `make status` never hangs on origin
+PAIR_STATES = {"reserved": "reserved (not joined)"}
 NEXT_INDENT = "  "
 NEXT_WIDTH = 80  # the wrapped step, indent included, fits an 80-column terminal
 NO_ISSUES = "No issues planned on this branch (docs/plan/issues/)."
@@ -216,6 +224,86 @@ def _release_lines() -> list[str]:
 
 def _roadmap_line() -> str:
     return f"Roadmap    {_gate_state(_harness.ROADMAP_REVIEW, 'ROADMAP_APPROVED')}"
+
+
+def _ask_origin(*args: str) -> str | None:
+    """Output of a git command that talks to origin, None when it fails. It never prompts
+    (no terminal) and never takes longer than ORIGIN_TIMEOUT."""
+    try:
+        res = subprocess.run(
+            ["git", *args],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+            timeout=ORIGIN_TIMEOUT,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return res.stdout if res.returncode == 0 else None
+
+
+def _closed_here(line: str) -> bool:
+    """Closed in the origin/main this clone has: `make status` does not fetch it."""
+    try:
+        return _parallel.closed_in_main(line)
+    except Exception:  # a plan of origin/main in any shape: status never fails on it
+        return False
+
+
+def _line_state(entry: _parallel_registry.Line) -> str:
+    state = entry.state
+    if state != "abandoned" and _closed_here(entry.id):
+        state = "closed in origin/main"
+    elif state != "abandoned" and entry.interrupt:
+        state = f"paused by {entry.interrupt.id} ({entry.interrupt.branch})"
+    return PAIR_STATES.get(state, state)
+
+
+def _unknown_pair(reason: str) -> list[str]:
+    return [f"Parallel   {paint(f'unknown: {reason}', 'WARN', OUT)}"]
+
+
+def _pair_tag(oid: str) -> str | None:
+    """The text of the pair's tag. Missing objects are downloaded, and no ref is written."""
+    local = _parallel_registry._git("cat-file", "tag", oid)
+    if local.returncode == 0:
+        return local.stdout
+    quiet = ("--quiet", "--no-tags", "--no-prune", "--no-write-fetch-head", "--refmap=")
+    ref = _parallel_registry.REF
+    if _ask_origin("fetch", *quiet, "--no-recurse-submodules", "origin", ref) is None:
+        return None
+    fetched = _parallel_registry._git("cat-file", "tag", oid)
+    return fetched.stdout if fetched.returncode == 0 else None
+
+
+def _pair_rows(tag: str) -> list[str]:
+    try:
+        found = _parallel_registry._read_message(tag)
+    except _parallel_registry.RegistryError as exc:
+        return _unknown_pair(exc.reason)
+    rows = [f"{e.id} · {e.owner} · {e.branch} · {_line_state(e)}" for e in found.lines]
+    return [f"{label:<11}{row}" for label, row in zip(("Parallel", ""), rows, strict=True)]
+
+
+def _parallel_lines() -> list[str]:
+    """Both lines of the pair that origin has now, [] when it has none. A clone that never
+    saw a pair also prints nothing when origin cannot be asked."""
+    if "origin" not in (_git_line("remote") or "").split():
+        return []
+    ref = _parallel_registry.REF
+    listed = _ask_origin("ls-remote", "origin", ref)
+    if listed is None:
+        seen = _git_line("for-each-ref", _parallel_registry.CACHE)
+        return _unknown_pair("cannot reach origin") if seen else []
+    oid = next((row.split()[0] for row in listed.splitlines() if row.endswith(f"\t{ref}")), "")
+    if not oid:
+        return []
+    tag = _pair_tag(oid)
+    return _unknown_pair("cannot read the pair in origin") if tag is None else _pair_rows(tag)
 
 
 def _number(item: Item) -> tuple[int, ...]:
@@ -496,7 +584,9 @@ def _queue_lines(data: Item, queue: list[Item] | None) -> list[str]:
 
 def _git_line(*args: str) -> str | None:
     try:
-        res = subprocess.run(["git", *args], text=True, capture_output=True, check=False)
+        res = subprocess.run(
+            ["git", *args], text=True, errors="replace", capture_output=True, check=False
+        )
     except OSError:
         return None
     return res.stdout.strip() if res.returncode == 0 else None
@@ -1021,11 +1111,12 @@ def _text(
     (`notes` last among them) and the first phase (or Area), the issues lane as one
     summary line."""
     status = [*_stack_lines(), *_release_lines()]
+    pair = _parallel_lines()
     if not data["phases"]:
-        status, body = [*status, *notes], ["No phases planned yet."]
+        status, body = [*status, *pair, *notes], ["No phases planned yet."]
     else:
         tree = _area_tree(data, areas, plan_areas(data, areas)) if by_area else _tree(data, areas)
-        status, body = [*status, _roadmap_line(), *notes], [*tree, RULE, _summary(data)]
+        status, body = [*status, _roadmap_line(), *pair, *notes], [*tree, RULE, _summary(data)]
     _, queue = _lane_queue()
     lines = [*status, *body, *_issues_summary(data)]
     return _with_next(lines, len(status), next_step(data, queue))
@@ -1069,4 +1160,6 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    # A partial clone would fetch what it lacks while reading, with no time limit.
+    os.environ["GIT_NO_LAZY_FETCH"] = "1"
     raise SystemExit(main(sys.argv[1:]))
