@@ -140,6 +140,9 @@ from time import monotonic
 from typing import Any
 from urllib.parse import urlsplit
 
+if __name__ == "__main__":  # first: see lib/__pycache__
+    sys.pycache_prefix = None
+
 import _changelog
 import _config
 import _harness

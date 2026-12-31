@@ -46,6 +46,9 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+if __name__ == "__main__":  # first: see lib/__pycache__
+    sys.pycache_prefix = None
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _oracle  # noqa: E402
 import _parallel_lock  # noqa: E402

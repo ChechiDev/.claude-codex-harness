@@ -46,6 +46,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+if __name__ == "__main__":  # first: see lib/__pycache__
+    sys.pycache_prefix = None
+
 from _status import say
 
 RECORD = Path(".harness/changelog.json")

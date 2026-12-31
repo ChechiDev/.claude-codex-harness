@@ -81,7 +81,7 @@ def other_machine(tmp: Path) -> Path:
         TOOLKIT,
         toolkit,
         symlinks=True,
-        ignore=shutil.ignore_patterns(".git", ".venv", "tests", ".*_cache", "__pycache__"),
+        ignore=shutil.ignore_patterns(".git", ".venv", "tests", ".*_cache", "*.pyc"),
     )
     machine = tmp / "machine-bea"
     machine.write_text(f"{BEA_MACHINE}\n")

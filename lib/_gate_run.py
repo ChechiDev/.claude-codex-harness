@@ -38,6 +38,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, get_args
 
+if __name__ == "__main__":  # first: see lib/__pycache__
+    sys.pycache_prefix = None
+
 Mode = Literal["code", "plan", "regate"]
 MODES: tuple[str, ...] = get_args(Mode)
 

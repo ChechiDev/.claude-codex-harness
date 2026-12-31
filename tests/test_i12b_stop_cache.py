@@ -20,7 +20,7 @@ pytestmark = pytest.mark.e2e  # real install.sh / make check (#68)
 ALREADY_GREEN = "last green full check matches this exact state"
 NO_GREEN = "no green full check for this state"
 UNKNOWN = "unknown"
-SKIP = shutil.ignore_patterns(".git", ".venv", "__pycache__", "*_cache", "scratchpad")
+SKIP = shutil.ignore_patterns(".git", ".venv", "*.pyc", "*_cache", "scratchpad")
 RED_GATE = '#!/usr/bin/env bash\necho "[FAIL]  gate broken by a toolkit update"\nexit 1\n'
 
 
@@ -118,11 +118,13 @@ def test_any_toolkit_change_changes_the_fingerprint(
 def test_python_bytecode_in_the_toolkit_is_part_of_the_key(
     setup: tuple[Path, Installed],
 ) -> None:
-    """Python may run a .pyc from lib/__pycache__ instead of its source: it counts."""
+    """Where nothing blocks lib/__pycache__, Python may run a .pyc from it instead of its
+    source: it counts."""
     toolkit, project = setup
-    before = _fingerprint(project).stdout
     cache_dir = toolkit / "lib/__pycache__"
-    cache_dir.mkdir(exist_ok=True)
+    cache_dir.unlink()
+    cache_dir.mkdir()
+    before = _fingerprint(project).stdout
     (cache_dir / "extra.cpython-312.pyc").write_bytes(b"\0")
     assert _fingerprint(project).stdout != before
 

@@ -314,6 +314,15 @@ as `.git/harness-close-<id>.msg`) unless a listed input is a link into `.git/`.
 Limits: every file under `docs/plan/` counts, ignored ones included, so a tool that
 writes there during the check (a cache, a coverage file) keeps the record from being
 written; inputs are read whole into memory.
+The toolkit has no bytecode: `lib/__pycache__` is a plain file that git tracks, so no
+Python, however it is started (a hook, a gate, `make`, a person, another version, `-O`),
+can read or write a `.pyc` there. Each script of `lib/`, run by its path as the harness
+always does (never `python3 -m`), also drops `PYTHONPYCACHEPREFIX` before it imports
+another one: that cache would hold code that runs and that no
+fingerprint sees. So the harness always runs the sources that the fingerprint hashes, and
+an import never changes it. The price is that each run compiles the modules it imports.
+Do not delete that file. If it is missing, any `.pyc` counts again, unless it is exactly
+what this Python compiles from its source.
 When the list changes every existing record stops matching once; the next gate,
 close or `pr` (or `harness/run_check.sh --record`) writes a fresh one.
 

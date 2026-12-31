@@ -42,6 +42,9 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
+if __name__ == "__main__":  # first: see lib/__pycache__
+    sys.pycache_prefix = None
+
 import _parallel_registry as registry
 from _parallel_registry import Line, Registry, RegistryError
 from _status import say

@@ -36,8 +36,7 @@ def counted(project: Project, tmp_path: Path) -> Runs:
     lib = tmp_path / "lib"
     lib.mkdir()
     for entry in (TOOLKIT / "lib").iterdir():
-        if entry.name != "__pycache__":
-            (lib / entry.name).symlink_to(entry)
+        (lib / entry.name).symlink_to(entry)
     (lib / "check.sh").unlink()
     (lib / "check.sh").write_text("#!/bin/sh\necho invariants-marker\n")
     (lib / "check.sh").chmod(0o755)

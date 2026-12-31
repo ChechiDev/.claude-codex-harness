@@ -64,6 +64,9 @@ import sys
 from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
 
+if __name__ == "__main__":  # first: see lib/__pycache__
+    sys.pycache_prefix = None
+
 import _config
 import _expect_red
 import _harness
