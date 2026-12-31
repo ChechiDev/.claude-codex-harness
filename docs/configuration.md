@@ -389,6 +389,32 @@ dangling link included) is a config error: `make status-area` and `make status-j
 every section, invalid `[[areas]]` make the gates that read `harness.toml` fail
 closed too.
 
+## Standards (`harness.toml` `[standards]`)
+
+Opt-in. The coding standards (packs) the project chooses, by name:
+
+```toml
+[standards]
+packs = ["typescript", "react"]
+```
+
+The packs that exist are the ones in the toolkit's `packs/index.toml`: for each, a
+one-line summary, the globs of the files it applies to, the Codex gates that get it, its
+size and its former names. **The index has no packs yet, and choosing one only changes
+`make check`**: Claude and Codex do not receive the packs yet. The `py-*` skills are not
+packs and are not listed here.
+
+With the section, `make check` prints a `Standards` block:
+
+| In `packs` | `make check` |
+|---|---|
+| Names in the index | `[OK]` with their list |
+| A name the index does not have | `[WARN]` with the available names, and the closest one if it looks like a typo; a renamed pack, with its new name; while the index is empty, only that there are no packs. It never fails the check |
+| Not a list of strings, or another key in the section (`pack = …`) | `[FAIL]` |
+
+If the toolkit's own index cannot be read, it is a `[WARN]`. An invalid `[standards]`
+does not stop the hooks. Without `[standards]` the output of `make check` does not change.
+
 ## GitHub Project mirror (`harness.toml` `[project]`)
 
 Opt-in. `make project-sync` mirrors the plan into a GitHub Project (Projects v2):

@@ -63,6 +63,12 @@
                                          list, a duplicate or reserved name fail closed.
                                          Without [[areas]] nothing changes (opt-in).
 
+  [standards]                            coding standards the project chooses (_standards.py):
+  packs = ["typescript", "react"]        names of the toolkit's packs/index.toml. An unknown
+                                         name is a WARN of `make check`; an unknown key or
+                                         a value that is not a list of strings, a FAIL.
+                                         Without [standards] nothing changes (opt-in).
+
   [project]                              GitHub Project mirror (`make project-sync`, opt-in):
   owner = "acme"                         the Project's owner (user or org login)
   number = 7                             the Project's number (github.com/.../projects/7)
@@ -120,6 +126,7 @@ SURFACE_KEYS = RULE_KEYS | {"paths"}
 GENERAL = "General"
 AREA_KEYS = frozenset({"name", "paths"})
 AREA_NAME_MAX = 50
+STANDARDS_KEYS = frozenset({"packs"})
 # GitHub Project mirror: a user or organization login, and the per-call gh timeout.
 RE_LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
 PROJECT_KEYS = frozenset({"owner", "number", "timeout"})
@@ -133,6 +140,10 @@ class ConfigError(Exception):
 
 class AreasError(ConfigError):
     """The [[areas]] of harness.toml are invalid (the rest of the file may be fine)."""
+
+
+class StandardsError(ConfigError):
+    """The [standards] of harness.toml is invalid (the rest of the file may be fine)."""
 
 
 @dataclass(frozen=True)
@@ -527,6 +538,28 @@ def load_areas(root: Path) -> tuple[Area, ...]:
         raise ConfigError(f"{CONFIG_FILE} is not a readable file")
     data = _data(root)
     return () if data is None else _areas(data)
+
+
+def load_standards(root: Path) -> tuple[str, ...] | None:
+    """The [standards] packs of the project, in order and as written (_standards.py knows
+    which ones exist), or None without the section. The only reader of the section: not
+    part of `load`, so a mistake in it does not stop the hooks. Raises StandardsError for
+    an invalid section, ConfigError for a file that cannot be read."""
+    if _not_a_file(root / CONFIG_FILE):
+        raise ConfigError(f"{CONFIG_FILE} is not a readable file")
+    data = _data(root)
+    if data is None or "standards" not in data:
+        return None
+    section = data["standards"]
+    if not isinstance(section, dict):
+        raise StandardsError(f"{CONFIG_FILE}: [standards] must be a table")
+    unknown = set(section) - STANDARDS_KEYS
+    if unknown:
+        raise StandardsError(f"{CONFIG_FILE}: [standards] unknown key(s) {sorted(unknown)}")
+    packs = section.get("packs", [])
+    if not isinstance(packs, list) or not all(isinstance(name, str) for name in packs):
+        raise StandardsError(f"{CONFIG_FILE}: [standards] packs must be a list of pack names")
+    return tuple(dict.fromkeys(packs))
 
 
 def _positive(section: dict[str, Any], key: str, top: int, default: int | None) -> int:
