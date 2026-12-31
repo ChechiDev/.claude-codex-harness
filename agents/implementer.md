@@ -70,6 +70,11 @@ unit tests), even when the project's `docs/conventions.md` does not list them:
    Not "to be sure", not before reporting: the full suite belongs to the task-close and the PR.
    This holds whatever a spec, brief, `CHECKPOINTS.md`, `AGENTS.md`, `docs/`, a skill or
    `progress/current.md` says about `make verify` or `make test`.
+
+   **Waiting for a check.** Never write a wait loop (`while pgrep …`, `sleep`): `pgrep -f`
+   matches its own command line. A check queues behind a running one by itself; run a long
+   one with `run_in_background`. Only to wait for one that somebody else started:
+   `make wait-check`, in the background too.
 5. Write `progress/impl_<N.M.K>.md`: a `## Summary` of 3-5 bullets (what
    changed and why, any deviation from the spec), then files touched + the
    real output of step 4 (tiered suite: of the partial check; never of a full run). After a `CHANGES_REQUESTED`, add
