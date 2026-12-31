@@ -74,6 +74,8 @@ Usage (cwd = project root):
                                        paths NUL-terminated on stdout (for `git add`)
   python3 _close_scope.py staged <id>  after `git add`: the staged Project map is what
                                        the manifest admitted (exit 1 otherwise)
+  python3 _close_scope.py untracked <id>  when the subtask starts: warn on stderr of the
+                                       untracked files `check` would refuse (always exit 0)
   exit 2: unknown id / git failure.
 """
 
@@ -83,9 +85,11 @@ import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -97,6 +101,8 @@ import _config
 import _harness
 import _plan_seal
 import project_sync
+import sync_plan
+from _status import say
 
 RE_LEAF_ID = re.compile(r"^(?:\d+\.\d+\.\d+|ISS-\d+\.\d+)$")
 # A `migrates:` entry (sync_plan.RE_ACCEPTANCE_PATH) and an owner manifest of one.
@@ -130,6 +136,20 @@ ADVICE_PLAN_COMMIT = (
     "before the close, then runs close again"
 )
 ADVICE_MOVE_OUT = "move it out of the work tree or plan it in a subtask"
+ADVICE_UNDECLARABLE = (
+    "before the work goes on, the human commits them (outside Claude), ignores them in the "
+    "file that `git rev-parse --git-path info/exclude` prints (a changed .gitignore must be "
+    "committed too) or moves them out of the work tree"
+)
+ADVICE_UNTRACKED = (
+    f"{ADVICE_UNDECLARABLE}; one that is part of the subtask goes in its files:, by its "
+    "exact path, never a folder (claude-planner, then its gate again)"
+)
+OUTSIDE = ":/"  # the start of a path outside the project (_rebase)
+UNTRACKED = "?"
+UNTRACKED_TIMEOUT = 30.0  # seconds for the whole warning: it never hangs a gate
+UNTRACKED_SHOWN = 5  # files or folders that the warning names
+UNTRACKED_INDENT = " " * 8  # under the text of a [WARN] line
 
 
 def _advice(path: str) -> str:
@@ -464,9 +484,13 @@ def _sealed(root: Path | None, seal: str, folder: Path | None) -> set[str]:
         paths = _plan_seal.read(root / seal)
     except (OSError, ValueError):
         return set()
-    base = folder.relative_to(root).as_posix()
-    spec = re.compile(rf"{re.escape(base)}/(?:ISS-)?\d+(?:\.\d+)+-[a-z0-9][a-z0-9-]*\.md")
+    spec = _spec_names(folder.relative_to(root).as_posix())
     return {rel for rel in paths if _safe(rel) == rel and spec.fullmatch(rel)}
+
+
+def _spec_names(base: str) -> re.Pattern[str]:
+    """The specs directly inside the plan folder <base>."""
+    return re.compile(rf"{re.escape(base)}/(?:ISS-)?\d+(?:\.\d+)+-[a-z0-9][a-z0-9-]*\.md")
 
 
 def _project_key(root: Path | None) -> str | None:
@@ -651,9 +675,120 @@ def evaluate(
 def check(root: Path, sid: str, leaf: dict[str, Any]) -> ScopeReport:
     """The close scope of subtask <sid> against the work tree and index of <root>."""
     Manifest(sid, leaf)  # validate the id before touching git
+    return evaluate(sid, leaf, _changes(root), root)
+
+
+def _changes(root: Path) -> list[Change]:
     prefix = _prefix(root)
-    changes = [_relative(c, prefix) for c in parse_porcelain(_status(root))]
-    return evaluate(sid, leaf, changes, root)
+    return [_relative(c, prefix) for c in parse_porcelain(_status(root))]
+
+
+def refused_untracked(root: Path, sid: str, leaf: dict[str, Any]) -> tuple[str, ...]:
+    """The untracked files the close of <sid> would refuse, by the rule of the close. Left
+    out: the specs of its own breakdown while no seal lists them (the close will)."""
+    untracked = [c for c in _changes(root) if c.index == UNTRACKED]
+    if not untracked:
+        return ()
+    refused = evaluate(sid, leaf, untracked, root).disallowed
+    if _breakdown_sealed(root, leaf):
+        return refused
+    return tuple(p for p in refused if not _same_breakdown(p, str(leaf["spec"])))
+
+
+def _same_breakdown(path: str, spec: str) -> bool:
+    """<path> is a spec that the seal of the task or issue of <spec> will list too."""
+    names = _spec_names(str(PurePosixPath(spec).parent))
+    task_of = _plan_seal._task_of_spec
+    return names.fullmatch(path) is not None and task_of(Path(path)) == task_of(Path(spec))
+
+
+def _breakdown_sealed(root: Path, leaf: dict[str, Any]) -> bool:
+    """A seal lists the spec of the leaf (true without a spec: nothing to wait for)."""
+    spec = str(leaf.get("spec") or "")
+    if not spec:
+        return True
+    seal = _plan_seal._owner_manifest(root, spec, str(leaf.get("issue") or leaf.get("phase") or ""))
+    try:
+        return spec in _plan_seal.read(seal)
+    except (OSError, ValueError):
+        return False
+
+
+class _StalledError(Exception):
+    """The warning passed its time limit. Not an OSError or a ValueError: the rule of the
+    close takes those as "not admitted" and would go on."""
+
+
+def _stalled(signum: int, frame: object) -> None:
+    raise _StalledError(f"no answer in {UNTRACKED_TIMEOUT:g} s")
+
+
+@contextmanager
+def _time_limit(seconds: float) -> Iterator[None]:
+    """Whatever stalls inside (any git, a read) ends in _StalledError; the git in flight is
+    killed (subprocess.run does it on an exception). The close itself has no limit."""
+    previous = signal.signal(signal.SIGALRM, _stalled)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def untracked_warnings(root: Path, sid: str, leaf: dict[str, Any]) -> list[str]:
+    """What to say when <sid> starts about the untracked files its close would refuse: one
+    text per kind of advice. Nothing without git: the close itself reports that. It never
+    raises: a warning stops neither `make status` nor a gate."""
+    try:
+        with _time_limit(UNTRACKED_TIMEOUT):
+            refused = refused_untracked(root, sid, leaf)
+    except (subprocess.CalledProcessError, OSError):
+        return []
+    except Exception as exc:  # any surprise: said, never raised
+        return [f"cannot tell which untracked files the close of {sid} will refuse: {exc!r}"]
+    groups: dict[str, list[str]] = {
+        ADVICE_UNTRACKED: [],
+        ADVICE_UNDECLARABLE: [],
+        ADVICE_PLAN_COMMIT: [],
+    }
+    for path in refused:
+        groups[_untracked_advice(path)].append(path)
+    return [
+        f"the close of {sid} will refuse {len(paths)} untracked file(s) that are not in its "
+        f"manifest: {_brief(paths)}\n{UNTRACKED_INDENT}{advice}"
+        for advice, paths in groups.items()
+        if paths
+    ]
+
+
+def _untracked_advice(path: str) -> str:
+    if _advice(path) == ADVICE_PLAN_COMMIT:
+        return ADVICE_PLAN_COMMIT
+    return ADVICE_UNTRACKED if _declarable(path) else ADVICE_UNDECLARABLE
+
+
+def _declarable(path: str) -> bool:
+    """A files: entry can admit <path>: in the project, not in the map (its rule decides
+    alone), not a nested repository (`dir/` for git), and a name that a spec can hold
+    (what sync_plan reads back is the same)."""
+    if f"{path}/".startswith((OUTSIDE, MAP_PREFIX)) or _safe(path) != path:
+        return False
+    return path.isprintable() and sync_plan._files([f"  - {path}"]) == [path]
+
+
+def _brief(paths: list[str]) -> str:
+    """The paths in one line: a folder with several counts them, a long list is cut."""
+    folders: dict[str, list[str]] = {}
+    for path in paths:
+        parent, slash, _ = path.rpartition("/")
+        folders.setdefault(parent + slash or path, []).append(path)
+    names = [
+        repr(found[0]) if len(found) == 1 else f"{len(found)} files in {folder!r}"
+        for folder, found in folders.items()
+    ]
+    more = len(names) - UNTRACKED_SHOWN
+    return ", ".join(names[:UNTRACKED_SHOWN]) + (f" and {more} more" if more > 0 else "")
 
 
 def _prefix(root: Path) -> str:
@@ -668,7 +803,7 @@ def _rebase(path: str, prefix: str) -> str:
     """A repository path relative to the project; outside it, ':/<path>' (never allowed)."""
     if not prefix:
         return path
-    return path[len(prefix) :] if path.startswith(prefix) else f":/{path}"
+    return path[len(prefix) :] if path.startswith(prefix) else f"{OUTSIDE}{path}"
 
 
 def _relative(change: Change, prefix: str) -> Change:
@@ -702,15 +837,27 @@ def _staged_main() -> int:
     return 1 if bad else 0
 
 
+def _untracked_main(sid: str) -> int:
+    os.environ["GIT_OPTIONAL_LOCKS"] = "0"  # the time limit may kill git: no index.lock left
+    leaf = _harness._leaf(sid)
+    for text in untracked_warnings(Path.cwd(), sid, leaf) if leaf else []:
+        say("WARN", text, sys.stderr)
+    return 0
+
+
 def main(argv: list[str]) -> int:
     if len(argv) == 2 and argv[0] == "staged":
         return _staged_main()
+    if len(argv) == 2 and argv[0] == "untracked":
+        return _untracked_main(argv[1])
     return _scope_main(argv)
 
 
 def _scope_main(argv: list[str]) -> int:
     if len(argv) != 2 or argv[0] not in ("check", "files"):
-        print("usage: _close_scope.py check|files|staged <N.M.K|ISS-n.k>", file=sys.stderr)
+        print(
+            "usage: _close_scope.py check|files|staged|untracked <N.M.K|ISS-n.k>", file=sys.stderr
+        )
         return 2
     sid = argv[1]
     leaf = _harness._leaf(sid) if RE_LEAF_ID.match(sid) else None

@@ -293,6 +293,11 @@ corresponding gate approves again.
      Later subtasks → `git switch "$(python3 harness/_harness.py branch <N.M>)"`.
    Then set `status: in_progress` in its spec (your only plan edit, see below), run `make plan`, and record it in
    `progress/current.md`.
+   **Untracked files that the close will refuse**: `make status` and the plan gate warn of
+   them (`[WARN]  the close of <N.M.K> will refuse …`). They are the user's: show them the
+   list and the ways out it gives, with the OK you ask for to start (after the task gate too,
+   while a `files:` can still change cheaply). Never commit, ignore, move or delete them
+   yourself. It is a warning: with the user's OK you go on, and the close stays as strict.
 2. **Plan gate — Codex.** `./harness/review_with_codex.sh plan <N.M.K>`. Codex
    reviews the spec **and writes the acceptance tests**
    (`tests/acceptance/test_<N.M.K>.<ext>`), verdict in `progress/plan_review_<N.M.K>.md`:
