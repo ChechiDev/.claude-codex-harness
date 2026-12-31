@@ -9,7 +9,8 @@ has one sanctioned path, enforced here:
   task gate      (issue #149) the same for the subtasks N.M.K of task N.M, in
                  progress/task_migrations_<N.M>.json (listed in the task seal),
                  written only when some spec of the task declares `migrates:` (or
-                 an earlier approval froze a list); a task re-gate whose lists
+                 an earlier approval froze a list), with their `reruns:` under the key
+                 `reruns` when some spec has one; a task re-gate whose lists
                  contradict a migration record fails closed (`stale_records`)
   plan gate      before Codex runs: every declared file exists, is sealed by at least
                  one manifest and still matches it, unless a rejected round of this gate
@@ -41,6 +42,7 @@ import _harness
 import _plan_seal
 
 Problems = list[str]
+RERUNS = "reruns"  # the key of a task snapshot that holds the `reruns:` lists; no leaf id
 
 
 def snapshot_path(root: Path, owner: str) -> Path:
@@ -94,7 +96,13 @@ def write_snapshot(root: Path, owner: str, lists: dict[str, list[str]] | None = 
     TASK_APPROVED seal); `lists` when the caller already read them."""
     if lists is None:
         lists = owner_lists(owner)
-    text = json.dumps(lists, indent=2, sort_keys=True) + "\n"
+    reruns = {
+        str(s["id"]): list(s["reruns"])
+        for s in _harness.leaves()
+        if s.get("reruns") and _harness.parse_id(str(s["id"])) == ("task", owner)
+    }
+    frozen = {**lists, RERUNS: reruns} if reruns else lists
+    text = json.dumps(frozen, indent=2, sort_keys=True) + "\n"
     _write_atomic(snapshot_path(root, owner), text)
 
 
@@ -125,8 +133,8 @@ def _owner_seal(root: Path, owner: str) -> Path:
     return _plan_seal.task_manifest(root, owner)
 
 
-def approved(root: Path, leaf: str) -> tuple[list[str] | None, Problems]:
-    """The frozen list of <leaf> (None when its issue or task has no snapshot). A
+def _snapshot(root: Path, leaf: str) -> tuple[dict[str, Any] | None, Problems]:
+    """The lists frozen for the issue or task of <leaf> (None when it has no snapshot). A
     snapshot counts only as its issue or task seal lists it (Codex review of #149)."""
     owner = _harness.parse_id(leaf)[1]
     path = snapshot_path(root, owner)
@@ -139,7 +147,23 @@ def approved(root: Path, leaf: str) -> tuple[list[str] | None, Problems]:
     lists = json.loads(text) if sealed == _plan_seal._digest(text) else None
     if not isinstance(lists, dict) or not isinstance(lists.get(leaf, []), list):
         return None, [f"{leaf}: {rel} does not match its seal (re-run its {owner} gate)"]
-    return [str(e) for e in lists.get(leaf, [])], []
+    return lists, []
+
+
+def approved(root: Path, leaf: str) -> tuple[list[str] | None, Problems]:
+    """The frozen `migrates:` of <leaf> (None when its issue or task has no snapshot)."""
+    lists, problems = _snapshot(root, leaf)
+    return None if lists is None else [str(e) for e in lists.get(leaf, [])], problems
+
+
+def _reruns_problems(root: Path, leaf: str, item: dict[str, Any] | None) -> Problems:
+    """The task gate left the `reruns:` of <leaf> out of its run because the code gate will
+    run them: a list changed since then, while the spec is open, would drop them."""
+    lists, _ = _snapshot(root, leaf)
+    frozen = (lists or {}).get(RERUNS, {}).get(leaf, [])
+    if sorted(item.get("reruns") or [] if item else []) == sorted(frozen):
+        return []
+    return [f"{leaf}: reruns: differs from the list approved at its task gate"]
 
 
 def _approved(root: Path, leaf: str) -> list[str] | None:
@@ -178,7 +202,9 @@ def _declared(root: Path, leaf: str) -> tuple[list[str], Problems]:
     if frozen is not None and sorted(declared) != sorted(frozen):
         gate = "the issue gate" if issue else "its task gate"
         return declared, [f"{leaf}: migrates: differs from the list approved at {gate}"]
-    return declared, [] if issue else _not_done_owners(root, leaf, declared)
+    if issue:
+        return declared, []
+    return declared, _reruns_problems(root, leaf, item) + _not_done_owners(root, leaf, declared)
 
 
 def _not_done_owners(root: Path, leaf: str, declared: list[str]) -> Problems:

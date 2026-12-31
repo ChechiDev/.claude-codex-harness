@@ -169,6 +169,7 @@ def _leaf_item(sub: Item, phase: str, issue: str) -> Item:
         "issue": issue,
         "spec": sub.get("spec", ""),
         "migrates": sub.get("migrates", []),
+        "reruns": sub.get("reruns", []),
     }
 
 

@@ -170,6 +170,24 @@ commits exactly those paths. Never edit the oracle or run `seal` on it by hand. 
 plan gate ends in `CHANGES_REQUESTED` with those files already rewritten, relaunch it as
 they are: the next round checks them and re-seals them only with the approval.
 
+**Repairing sealed tests that a done subtask broke.** If those tests are already red, the new
+subtask that repairs them lists them in `migrates:`, and the sealed tests that only run one of
+them in a child process in `reruns:`:
+
+```markdown
+- migrates:
+  - tests/acceptance/test_1.4.1.py
+- reruns:
+  - tests/acceptance/test_1.4.6.py
+- acceptance:
+```
+
+`./harness/review_with_codex.sh task 1.5` then runs the check a third time without exactly those
+files, and can approve if the rest is green and Codex ties each failure to the spec. They must be
+oracles of done subtasks, unchanged since their seals, and apart from the plan, the notes and the
+work of the subtask in progress the tree must be the last commit (no stray files either); the prompt says why a file was not left out. Once the subtask is built, its code
+gate and close run them again, `reruns:` included.
+
 Before calling Codex the gate (like `make check`) runs the
 [plan lint](architecture.md#plan-lint-and-spec-budget): fix what it reports in the
 specs.

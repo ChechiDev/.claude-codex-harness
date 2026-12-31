@@ -111,6 +111,24 @@ def test_the_oracle_of_the_subtask_in_progress_is_in(tiered: Plan) -> None:
     assert _files(tiered) == sorted([*BASE, _oracle("1.1.2")])
 
 
+def test_the_reruns_of_the_subtask_are_in_once_it_is_sealed(tiered: Plan) -> None:
+    """The task gate left them out, so the steps after its plan gate have to run them."""
+    spec = tiered.root / "docs/plan/phase-01-p01/1.1.2-s.md"
+    lists = (
+        "- migrates:\n  - tests/acceptance/test_1.1.1.py\n"
+        f"- reruns:\n  - {_oracle('1.2.1')}\n- acceptance:"
+    )
+    spec.write_text(spec.read_text().replace("- acceptance:", lists))
+    assert tiered.run_py("sync_plan.py").returncode == 0
+    assert _files(tiered) == BASE  # before its plan gate they are red
+    _put(tiered, _oracle("1.1.2"))
+    _put(tiered, "progress/acceptance_1.1.2.sha256", "")
+    assert _files(tiered) == sorted([*BASE, _oracle("1.1.2"), _oracle("1.2.1")])
+    assert _oracle("1.2.1") not in _files(tiered, "1.1.3")
+    (tiered.root / _oracle("1.2.1")).unlink()
+    _full(tiered)
+
+
 def test_touched_tests_of_any_zone_are_in(tiered: Plan) -> None:
     _put(tiered, "tests/unit/test_far.py", TEST + "# changed\n")
     _put(tiered, "tests/unit/deep/test_new.py")

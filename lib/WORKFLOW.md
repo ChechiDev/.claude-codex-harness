@@ -368,6 +368,17 @@ in-progress subtask's own oracle is left out, and a test configuration file that
 subtask declares in `files:` may differ from HEAD (never a conftest.py; Codex reads
 its diff). Its code gate and close still need that oracle green.
 
+**A done subtask broke sealed oracles, and the subtask that repairs them is new.** It cannot
+start before `TASK_APPROVED`, and the task re-gate is red because of those tests. So the third
+run of a **task** re-gate also leaves out the files that a **pending** subtask of that task declares in `migrates:`
+(it will rewrite them) and in `reruns:` (sealed tests that run one of those in a child process:
+they are red too and do not change; only next to a `migrates:`). Each one has to be sealed by
+done subtasks and unchanged since, and none is left out while anything but the plan, the notes
+and the in-progress subtask's own work differs from the last commit. The
+rest of the suite must be green and Codex ties each failure to the spec. Any other red test
+needs its own repair in a spec first. The approval freezes both lists; the code gate and the
+close of that subtask run its `reruns:` too. Never move, edit or skip those tests by hand to get past the gate.
+
 A defective sealed oracle of the in-progress subtask is fixed by its plan gate run
 again (a **re-plan**), last in that order: Codex rewrites the oracle from the spec,
 accounts for every changed test (one whose criterion the approved spec moved to

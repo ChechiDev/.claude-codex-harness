@@ -26,6 +26,14 @@ seal until that gate approves, after the re-gate above it. Such a subtask adds i
 T too, and the re-gate assumes that seal (`rewritten`), only while the oracle is byte for
 byte what that round left, as its record says (_oracle.py replan-record; fly-in 3.4.5).
 
+A task re-gate (`pending`; fly-in 3.4.17) also leaves out the sealed oracles a PENDING
+subtask of that task will repair: a done subtask turned them red, and the subtask that fixes
+them cannot start before this gate approves. Only the files its spec declares, in `migrates:`
+(it rewrites them) or in `reruns:` (they run one of those in a child process and do not
+change), only while each is sealed by done subtasks and byte for byte as sealed, and none
+at all while anything but the plan and the open subtask's own work differs from HEAD. A
+file that does not qualify stays in the run.
+
 This module also lets a changed test configuration file through when it is in the
 `files:` of an open subtask (never a conftest.py), and computes the cascade of the
 counterfactual run (_plan_seal.cascade).
@@ -36,6 +44,9 @@ Usage: _expect_red.py <ISS-n>   (cwd = project root)
           files and the oracles of its approved `migrates:`
        _expect_red.py rewritten <ISS-n>|leaf  the seals a re-gate assumes because a rejected
           re-plan rewrote that oracle: `oracle:<id>`, one per line (possibly none)
+       _expect_red.py pending <N.M>  what the pending subtasks of the task under review will
+          repair: `migrates:<path>` or `reruns:<path>`, one per line (possibly none), and on
+          stderr why any other declared file stays in the run
        _expect_red.py cascade <target>  the other pending re-gates, none above <target>,
           comma separated on one line (possibly empty); exit 2 for a malformed target
        _expect_red.py sealed <target>  exit 0 when <target> was sealed before (a
@@ -69,6 +80,13 @@ import _plan_seal
 # Paths the gate can pass to pytest/make exactly: no whitespace, quotes, globs or `$`.
 SAFE_PATH = re.compile(r"^[A-Za-z0-9._/+-]+$")
 # A subtask id: N.M.K or ISS-n.k.
+# What a plan change writes, which no test reads as configuration.
+NOTES = ("docs/", "progress/", "changelog.d/")
+NOTE_SUFFIXES = (".md", ".json", ".sha256", ".msg")  # never code: a plugin can be anywhere
+RE_TEST_FILE = re.compile(r"^tests/(?!(?:.*/)?(?:fixtures|support)/)(?:.*/)?test_[^/]+\.\w+$")
+# The lists of a spec that a task re-gate may leave out, in this order.
+REPAIRS = ("migrates", "reruns")
+TASK_ID = re.compile(r"^\d+\.\d+$")
 LEAF_ID = re.compile(r"^(?:\d+\.\d+\.\d+|ISS-\d+\.\d+)$")
 SEALS = "progress/acceptance_*.sha256"
 # An approved round of the plan gate in progress/review_history/<id>.md (_pr.py record).
@@ -186,8 +204,8 @@ def _ignored(root: Path, paths: list[Path]) -> set[Path]:
     return {root / line for line in res.stdout.splitlines() if line}
 
 
-def ineligible(root: Path, leaf: str, entries: list[str]) -> list[str]:
-    """Each entry that cannot be migrated now, with the reason."""
+def ineligible(root: Path, leaf: str, entries: list[str], key: str = "migrates") -> list[str]:
+    """Each entry of <key> that cannot be migrated now, with the reason."""
     manifests = _migrate._manifests(root)
     own = root / "progress" / f"acceptance_{leaf}.sha256"
     out = []
@@ -195,11 +213,11 @@ def ineligible(root: Path, leaf: str, entries: list[str]) -> list[str]:
         target = root / rel
         owners = [m for m in _migrate._owners(manifests, rel) if m != own]
         if not target.is_file():
-            out.append(f"{leaf}: migrates: entry {rel} does not exist")
+            out.append(f"{leaf}: {key}: entry {rel} does not exist")
         elif not owners:
-            out.append(f"{leaf}: migrates: entry {rel} is not sealed by another subtask")
+            out.append(f"{leaf}: {key}: entry {rel} is not sealed by another subtask")
         elif any(manifests[m][rel] != _migrate._sha256(target) for m in owners):
-            out.append(f"{leaf}: migrates: entry {rel} no longer matches its seal")
+            out.append(f"{leaf}: {key}: entry {rel} no longer matches its seal")
     return out
 
 
@@ -235,6 +253,109 @@ def tolerated(root: Path, iid: str | None) -> tuple[list[str], list[str]]:
     return sorted(files), []
 
 
+def _repairable(root: Path, sid: str, key: str, rel: str) -> list[str]:
+    """Why <rel>, in the <key> list of the pending <sid>, cannot be left out: none if it can."""
+    if not SAFE_PATH.match(rel):
+        return [f"{sid}: {key}: entry {rel}: path the gate cannot exclude exactly"]
+    problems = ineligible(root, sid, [rel], key) + _migrate._not_done_owners(root, sid, [rel])
+    if not problems and not _plain(root, root / rel):
+        problems = [f"{sid}: {key}: entry {rel} is a link, or under one"]
+    return problems
+
+
+def _names(res: subprocess.CompletedProcess[str]) -> set[str]:
+    if res.returncode != 0:
+        raise OSError(res.stderr.strip() or "git failed")
+    return {name for name in res.stdout.split("\0") if name}
+
+
+def _unexplained(root: Path) -> set[str]:
+    """Every path that differs from HEAD, or that git hides, and can change what a run of the
+    tests says: any but the plan and its notes, what the open subtask declares and, while there
+    is one, the tests it writes. A list of what is harmless, not of what could select tests:
+    plugins, included makefiles and helpers have no end. OSError when git cannot tell."""
+    diff = ("diff", "--name-only", "--no-renames", "--no-ext-diff", "--ignore-submodules=none",
+            "--relative", "-z")  # fmt: skip
+    others = ("ls-files", "-o", "--exclude-standard", "-z")
+    changed = _names(_git_out(root, *diff, "HEAD")) | _names(_git_out(root, *diff, "--cached"))
+    changed |= _names(_git_out(root, *others))
+    opened = [leaf for leaf in _harness.leaves() if _open(root, leaf)]
+    declared = {rel for leaf in opened for rel in _harness.leaf_files(str(leaf["id"])) or []}
+    harmless = {
+        rel
+        for rel in changed
+        if (rel.startswith(NOTES) and rel.endswith(NOTE_SUFFIXES))
+        or rel == _harness.FEATURES_FILE.as_posix()
+        or ("/" not in rel and rel.endswith(".md"))
+        or rel in declared
+        or (opened and RE_TEST_FILE.match(rel) and (root / rel).is_file())
+    }
+    flagged = {
+        line[2:]
+        for line in _names(_git_out(root, "ls-files", "-v", "-z"))
+        if line[0] == "S" or line[0].islower()
+    }
+    ignored = _names(_git_out(root, *others, "-i", "--", ":(glob)**/*.py", *NOT_CONFIG))
+    return (changed - harmless) | flagged | ignored
+
+
+def _drift(root: Path) -> list[str]:
+    """Why no pending repair may be left out: the tree is not the last commit plus the plan."""
+    config = changed_config(root)
+    try:
+        found = _unexplained(root)
+    except OSError as exc:
+        return [f"the tree cannot be compared with HEAD: {exc}"]
+    if config is None:
+        return ["git status failed: the test configuration cannot be compared with HEAD"]
+    return [f"{rel}: differs from the last commit, or git hides it" for rel in
+            sorted(found | set(config))]  # fmt: skip
+
+
+def _entries(leaf: dict[str, Any], key: str) -> list[str]:
+    return [str(e) for e in leaf.get(key) or []]
+
+
+def _in_both(leaves: list[dict[str, Any]]) -> set[str]:
+    """What one pending spec rewrites and another says does not change: which of the two
+    explains its failure, and when its code gate can be green, has no one answer."""
+    rewritten_, running = ({e for x in leaves for e in _entries(x, k)} for k in REPAIRS)
+    return rewritten_ & running
+
+
+def pending(root: Path, task: str) -> tuple[list[str], list[str], list[str]]:
+    """(migrated files, files that run one of those, reasons why any other one stays in), of
+    the pending subtasks of <task>. The second kind counts only when every `migrates:` of its
+    spec does: with one that cannot be repaired, its failure has another cause."""
+    leaves = [
+        leaf
+        for leaf in _harness.leaves()
+        if leaf["status"] == "pending" and _harness.parse_id(str(leaf["id"])) == ("task", task)
+    ]
+    if not any(_entries(leaf, key) for leaf in leaves for key in REPAIRS):
+        return [], [], []
+    problems = _drift(root)
+    if problems:
+        return [], [], problems
+    both = _in_both(leaves)
+    problems = [f"{rel} is in migrates: and in reruns: of pending subtasks" for rel in sorted(both)]
+    kept: dict[str, set[str]] = {key: set() for key in REPAIRS}
+    for leaf in leaves:
+        sid = str(leaf["id"])
+        for key in REPAIRS:
+            bad = [p for rel in _entries(leaf, key) for p in _repairable(root, sid, key, rel)]
+            problems += bad
+            kept[key].update(
+                rel for rel in _entries(leaf, key) if not _repairable(root, sid, key, rel)
+            )
+            if key == "migrates" and (bad or both.intersection(_entries(leaf, key))):
+                if _entries(leaf, "reruns"):
+                    problems.append(f"{sid}: reruns: stays in, a migrates: entry of it does")
+                break
+    migrated, running = (sorted(kept[key] - both) for key in REPAIRS)
+    return migrated, running, problems
+
+
 def own(root: Path, leaf: str) -> tuple[list[str], list[str]]:
     """(T, problems) of the plan gate's third run (fly-in 2.3.1, 2.7.3): the leaf's own
     oracle files and those of its approved `migrates:`, all rewritten to the behaviour it
@@ -255,7 +376,7 @@ def own(root: Path, leaf: str) -> tuple[list[str], list[str]]:
 # which the reviewer then reads). A conftest.py can run code in every test: never.
 CONFIG_PATHS = (
     "Makefile", "GNUmakefile", "makefile", "pyproject.toml", "setup.cfg", "tox.ini",
-    "pytest.ini", ":(glob)**/conftest.py",
+    "pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", ":(glob)**/conftest.py",
 )  # fmt: skip
 NOT_CONFIG = (":(exclude,glob)**/.venv/**", ":(exclude,glob)**/venv/**",
               ":(exclude,glob)**/node_modules/**")  # fmt: skip
@@ -400,6 +521,18 @@ def _cmd_rewritten(scope: str) -> int:
     return 0
 
 
+def _cmd_pending(task: str) -> int:
+    if not TASK_ID.match(task):
+        print(__doc__, file=sys.stderr)
+        return 2
+    migrated, running, problems = pending(Path.cwd(), task)
+    for line in (*(f"migrates:{rel}" for rel in migrated), *(f"reruns:{rel}" for rel in running)):
+        print(line)
+    for line in problems:
+        print(line, file=sys.stderr)
+    return 0
+
+
 def _cmd_config_ok() -> int:
     allowed, refused = config_ok(Path.cwd())
     for line in refused or allowed:
@@ -407,7 +540,12 @@ def _cmd_config_ok() -> int:
     return 1 if refused else 0
 
 
-COMMANDS = {"cascade": _cmd_cascade, "sealed": _cmd_sealed, "rewritten": _cmd_rewritten}
+COMMANDS = {
+    "cascade": _cmd_cascade,
+    "sealed": _cmd_sealed,
+    "rewritten": _cmd_rewritten,
+    "pending": _cmd_pending,
+}
 
 
 def main(argv: list[str]) -> int:

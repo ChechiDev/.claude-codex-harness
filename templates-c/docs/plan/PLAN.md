@@ -100,6 +100,12 @@ Pure function that splits an address at its single '@'…
 - `acceptance:` observable criteria, one test each, written
   `- ACn | <criterion> | <test file>[::<selector>]` (a project-relative test file;
   it need not exist yet). Codex writes those tests.
+- `migrates:` (optional, right before `- acceptance:`): the sealed acceptance tests of done
+  subtasks it must rewrite, one per line. `reruns:` (optional, right after it, in a task's
+  subtask only): the sealed acceptance tests of done subtasks that are red **now** only because
+  they run one of those in a child process; they do not change. The task gate can then approve the
+  repair with those tests red, and the subtask's code gate runs them. Say in `## Description`
+  which test runs which.
 - `changelog:` ∈ `added | changed | fixed | removed | security` (comma-separated)
   or `none: <why>`, and `incompatible:` ∈ `no | yes: <what breaks for users>`: what
   the subtask changes for the project's users (`CHANGELOG.md`). Required (the task
