@@ -185,8 +185,9 @@ them in a child process in `reruns:`:
 `./harness/review_with_codex.sh task 1.5` then runs the check a third time without exactly those
 files, and can approve if the rest is green and Codex ties each failure to the spec. They must be
 oracles of done subtasks, unchanged since their seals, and apart from the plan, the notes and the
-work of the subtask in progress the tree must be the last commit (no stray files either); the prompt says why a file was not left out. Once the subtask is built, its code
-gate and close run them again, `reruns:` included.
+work of the subtask in progress the tree must be the last commit (no stray files either, nor a `.py`, `.c` or `.h`
+that git ignores; build products such as `.o` do not matter); the prompt says why a file was not
+left out. Once the subtask is built, its code gate and close run them again, `reruns:` included.
 
 Before calling Codex the gate (like `make check`) runs the
 [plan lint](architecture.md#plan-lint-and-spec-budget): fix what it reports in the

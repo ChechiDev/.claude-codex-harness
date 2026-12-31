@@ -31,8 +31,9 @@ subtask of that task will repair: a done subtask turned them red, and the subtas
 them cannot start before this gate approves. Only the files its spec declares, in `migrates:`
 (it rewrites them) or in `reruns:` (they run one of those in a child process and do not
 change), only while each is sealed by done subtasks and byte for byte as sealed, and none
-at all while anything but the plan and the open subtask's own work differs from HEAD. A
-file that does not qualify stays in the run.
+at all while anything but the plan and the open subtask's own work differs from HEAD, or git
+ignores a source that the tests could import or compile (.py, .c, .h). A file that does not
+qualify stays in the run.
 
 This module also lets a changed test configuration file through when it is in the
 `files:` of an open subtask (never a conftest.py), and computes the cascade of the
@@ -86,6 +87,11 @@ NOTE_SUFFIXES = (".md", ".json", ".sha256", ".msg")  # never code: a plugin can 
 RE_TEST_FILE = re.compile(r"^tests/(?!(?:.*/)?(?:fixtures|support)/)(?:.*/)?test_[^/]+\.\w+$")
 # The lists of a spec that a task re-gate may leave out, in this order.
 REPAIRS = ("migrates", "reruns")
+# What a C build reads: sources, headers and the files they include. The directories are
+# those of templates-c/Makefile.
+C_SUFFIXES = (".c", ".h", ".inc", ".def", ".s", ".S")
+C_ROOTS = ("src", "include", "tests")
+TOOLKIT = Path(__file__).resolve().parents[1]
 TASK_ID = re.compile(r"^\d+\.\d+$")
 LEAF_ID = re.compile(r"^(?:\d+\.\d+\.\d+|ISS-\d+\.\d+)$")
 SEALS = "progress/acceptance_*.sha256"
@@ -269,6 +275,32 @@ def _names(res: subprocess.CompletedProcess[str]) -> set[str]:
     return {name for name in res.stdout.split("\0") if name}
 
 
+def _leads_out(path: Path) -> bool:
+    """A link to a directory, other than the harness's own (install.sh), into the toolkit."""
+    return path.is_symlink() and path.is_dir() and not path.resolve().is_relative_to(TOOLKIT)
+
+
+def _ignored_sources(root: Path) -> set[str]:
+    """The ignored files that a run of the tests can import or compile. Never what a build
+    leaves (objects, binaries, dependency files), nor what an installed environment brings. A
+    nested repository counts whole: git names it (`dir/`), never the sources in it."""
+    listed = ("ls-files", "-o", "-i", "--exclude-standard", "-z", "--")
+    sources = [f":(glob)**/*{suffix}" for suffix in (".py", *C_SUFFIXES)]
+    found = _names(_git_out(root, *listed, *sources, *NOT_CONFIG))
+    makefile = root / "Makefile"
+    if not makefile.is_file() or not c_makefile_ok(makefile.read_text(encoding="utf-8")):
+        return found  # no third run of a C project without it
+    # The C Makefile compiles every .c under C_ROOTS, an environment's too, and an #include
+    # can go through a link to a directory anywhere: git does not name what is behind it.
+    built = _names(_git_out(root, *listed, *C_ROOTS))
+    linked = built | _names(_git_out(root, *listed, ".", *NOT_CONFIG))
+    return (
+        found
+        | {rel for rel in built if rel.endswith((*C_SUFFIXES, "/"))}
+        | {rel for rel in linked if _leads_out(root / rel)}
+    )
+
+
 def _unexplained(root: Path) -> set[str]:
     """Every path that differs from HEAD, or that git hides, and can change what a run of the
     tests says: any but the plan and its notes, what the open subtask declares and, while there
@@ -295,8 +327,7 @@ def _unexplained(root: Path) -> set[str]:
         for line in _names(_git_out(root, "ls-files", "-v", "-z"))
         if line[0] == "S" or line[0].islower()
     }
-    ignored = _names(_git_out(root, *others, "-i", "--", ":(glob)**/*.py", *NOT_CONFIG))
-    return (changed - harmless) | flagged | ignored
+    return (changed - harmless) | flagged | _ignored_sources(root)
 
 
 def _drift(root: Path) -> list[str]:
