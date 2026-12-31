@@ -66,6 +66,7 @@ import _pywrites
 import _releases
 import _seal_required
 import _shell
+import _skill_links
 import _stack
 import _supersede
 import _upgrade
@@ -124,9 +125,11 @@ RE_CODEX_OWNED = re.compile(
 
 # Harness-owned entries (I3a): the links install.sh creates, the anchor every link goes
 # through (repointing it redirects them all) and the local settings, matched lexically
-# (links NOT followed). A fixed list: expected_links() raises in the per-skill shape,
-# so the guard never calls it.
+# (links NOT followed). A fixed list, whatever harness.toml chooses: .claude/skills covers
+# the links of a project with one per skill. The notices of its packs go by their name
+# (NOTICES, _skill_links.is_notice).
 HARNESS_ENTRIES = (*_upgrade.LINKS, _upgrade.ANCHOR, ".claude/settings.local.json")
+NOTICES = f"{_skill_links.RULES}/{_skill_links.NOTICE_PREFIX}"  # + <pack>.md
 HARNESS_GLOBAL = ("skills", "CLAUDE.md")  # machine-level links under $CLAUDE_HOME
 TOOLKIT = _upgrade.TOOLKIT  # the checkout that supplies the running guard
 # Codex-owned git-path entries, outside the root in a linked worktree: the verdict slots,
@@ -442,8 +445,13 @@ def _mentions_harness(command: str) -> bool:
     home = os.path.abspath(_upgrade._claude_home())
     globs = "|".join(re.escape(f"{home}/{g}") for g in HARNESS_GLOBAL)
     root = re.escape(f"{ROOT}/")
-    lexical = rf"(^|[\s'\"(=<>`]|\./|{root})({entries})($|[/\s'\")`])"
-    if re.search(lexical, command) or re.search(globs, command):
+    before = rf"(^|[\s'\"(=<>`]|\./|{root})"
+    lexical = rf"{before}({entries})($|[/\s'\")`])"
+    # With notices, their folder too: the name of the file may come from elsewhere.
+    rules = _skill_links.RULES if _skill_links.existing_notices(ROOT) else NOTICES
+    if re.search(lexical, command) or re.search(before + re.escape(rules), command):
+        return True
+    if re.search(globs, command):
         return True
     return not ROOT.is_relative_to(TOOLKIT) and str(TOOLKIT) in command
 
@@ -595,20 +603,23 @@ def _lstat_spellings(raw: str, cwd: Path) -> set[Path]:
 def _harness_bases() -> list[Path]:
     home = Path(os.path.abspath(_upgrade._claude_home()))
     homes = {home, Path(os.path.realpath(home))}
-    return [ROOT / e for e in HARNESS_ENTRIES] + [h / g for h in homes for g in HARNESS_GLOBAL]
+    entries = (*HARNESS_ENTRIES, *_skill_links.existing_notices(ROOT))
+    return [ROOT / e for e in entries] + [h / g for h in homes for g in HARNESS_GLOBAL]
 
 
 def harness_kind(raw: str, cwd: Path, destructive: bool = False) -> bool:
     """True when `raw` names a harness-owned path (I3a). Lexical: a harness entry or
     under one (links not followed), and destructive ops also on an ancestor (.claude/,
-    $CLAUDE_HOME). Resolved: the local settings through an alias, or anything inside
-    the toolkit unless the project itself lies inside it."""
+    $CLAUDE_HOME). Resolved: the local settings or a notice through an alias, or anything
+    inside the toolkit unless the project itself lies inside it."""
     spellings = _lstat_spellings(raw, cwd)
     for base in _harness_bases():
         for path in spellings:
             if path.is_relative_to(base) or (destructive and base.is_relative_to(path)):
                 return True
     real = resolve(raw, cwd)
+    if any(_skill_links.is_notice(project_rel(path) or "") for path in {*spellings, real}):
+        return True
     if real == resolve(".claude/settings.local.json", ROOT):
         return True
     return real.is_relative_to(TOOLKIT) and not ROOT.is_relative_to(TOOLKIT)
@@ -1610,7 +1621,7 @@ def _protected_templates() -> tuple[str, ...]:
 
 
 def _harness_templates() -> tuple[str, ...]:
-    return tuple(f"{e}/**" for e in HARNESS_ENTRIES)
+    return (*(f"{e}/**" for e in HARNESS_ENTRIES), f"{NOTICES}*/**")
 
 
 def _executed_harness(command: str, depth: int = 0) -> list[str]:
@@ -4083,17 +4094,17 @@ def check_verdict_receipts(warnings: list[str]) -> int:
 BASE_LINKS = frozenset({"harness", ".claude/agents", ".claude/codex"})
 
 
-def _link_warnings() -> list[str]:
-    """Link set vs what install.sh creates (I3a, the check_links() comparison)."""
-    skills = ROOT / ".claude/skills"
-    if skills.is_dir() and not skills.is_symlink():
-        return [
-            ".claude/skills is a real directory (per-skill shape): links not checkable until T2-S"
-        ]
+def _link_findings() -> tuple[list[str], list[str]]:
+    """(warnings, refusals): the link set vs what install.sh creates (I3a, the
+    check_links() comparison). Only a link of .claude/skills that leaves packs/ and
+    skills/ is refused, and only in a project that chooses its standards."""
     fix = f"run make harness-link (bash {TOOLKIT}/install.sh {ROOT} --link)"
-    found = _versioned_absolute_links()
-    for rel, target in _upgrade.expected_links(ROOT).items():
-        path = ROOT / rel
+    want, found = _skills_wanted()
+    found += _versioned_absolute_links(want)
+    for rel, entry in _upgrade.project_links(want).items():
+        if want is not None and rel in want.links:
+            continue  # one line for all of them, below
+        path, target = ROOT / rel, TOOLKIT / entry
         if rel in BASE_LINKS and not path.exists():
             continue  # already a FAIL elsewhere
         if not path.is_symlink():
@@ -4101,18 +4112,55 @@ def _link_warnings() -> list[str]:
             found.append(f"{rel}: {state} (expected a link to {target}); {fix}")
         elif path.resolve() != target.resolve():
             found.append(f"{rel}: points to {os.readlink(path)} (expected {target}); {fix}")
-    return found
+    if want is None:
+        return found + _unlinked_packs(), []
+    warnings, refusals = _skill_links.review(
+        ROOT, want, lambda rel: bool(_git_out("ls-files", "--", rel)), fix
+    )
+    if _chosen_packs() is None:
+        return found + warnings + refusals, []
+    return found + warnings, refusals
 
 
-def _versioned_absolute_links() -> list[str]:
+def _skills_wanted() -> tuple[_skill_links.Wanted | None, list[str]]:
+    """What .claude/skills must have (None: the single link), and why it is not known."""
+    try:
+        return _upgrade.skills_wanted(ROOT), []
+    except _upgrade.MigrationError as exc:
+        return _skill_links.Wanted({}, {}, unknown=(str(exc),)), [
+            f".claude/skills not checked: {exc}"
+        ]
+
+
+def _chosen_packs() -> tuple[str, ...] | None:
+    """The packs of [standards]; None without the section. What cannot be read is said by
+    the step of the standards."""
+    try:
+        return _config.load_standards(ROOT)
+    except ConfigError:
+        return ()
+
+
+def _unlinked_packs() -> list[str]:
+    """A project installed before it chose its packs: Claude does not get them."""
+    packs = _chosen_packs()
+    if not packs or not (ROOT / _skill_links.SKILLS).is_symlink():
+        return []
+    return [
+        f".claude/skills is one link to all of the toolkit's skills/: the chosen packs "
+        f"({', '.join(map(repr, packs))}) have no link nor notice here, so Claude does not get "
+        "them. The harness cannot convert an existing project yet"
+    ]
+
+
+def _versioned_absolute_links(want: _skill_links.Wanted | None) -> list[str]:
     """Links git tracks with an absolute target: one machine's path, broken in every
     other clone (portable links: relative, through .harness/toolkit)."""
-    tracked = set(
-        filter(None, (_git_out("ls-files", "-z", "--", *_upgrade.LINKS) or "").split("\0"))
-    )
+    links = _upgrade.project_links(want)
+    tracked = set(filter(None, (_git_out("ls-files", "-z", "--", *links) or "").split("\0")))
     absolute = [
         rel
-        for rel in _upgrade.LINKS
+        for rel in links
         if rel in tracked and (ROOT / rel).is_symlink() and os.path.isabs(os.readlink(ROOT / rel))
     ]
     if not absolute:
@@ -4156,10 +4204,14 @@ def _templates_record_warnings() -> list[str]:
 
 
 def check_harness_state() -> int:
-    """Links, local settings and templates record (I3a): WARN only (plan 0.5)."""
-    for msg in _link_warnings() + _local_settings_warnings() + _templates_record_warnings():
+    """Links, local settings and templates record (I3a): WARN only (plan 0.5), but for a
+    link that would give Claude instructions from outside the toolkit's skills."""
+    warnings, refusals = _link_findings()
+    for msg in warnings + _local_settings_warnings() + _templates_record_warnings():
         say("WARN", msg)
-    return 0
+    for msg in refusals:
+        say("FAIL", msg)
+    return 1 if refusals else 0
 
 
 # I8 outcome check: a close commit's subject ends with its leaf id, and the commit is

@@ -591,8 +591,9 @@ are **human-only**: run them from your own shell, never ask Claude to run them.
 - **Links are never touched.** The links (`.claude/agents`, `.claude/codex`,
   `.claude/skills`, `.claude/settings.json`, `harness`) must already point into
   the toolkit; a missing or wrong one stops the migration with the command to
-  fix it (`make harness-link`; their shape is `--migrate-links`'s, below). A project whose `.claude/skills` is a real directory (per-skill links)
-  is not supported until Track 2.
+  fix it (`make harness-link`; their shape is `--migrate-links`'s, below). In a project with one link per
+  skill ([standards](configuration.md#standards-harnesstoml-standards)) that
+  goes for each of them.
 - **Only harness-owned parts.** `docs/plan/issues/README.md` is the harness's
   whole file; in `Makefile`, `CLAUDE.md` and `AGENTS.md` only the harness
   fragment is managed (the `include harness/harness.mk` block, the
@@ -662,6 +663,10 @@ The five harness links are versioned **relative** to one machine-local anchor,
   then `make status`, `make check`… say `harness/ is not linked on this machine:
   run make harness-link`, and the guards and hooks are not loaded (no
   `.claude/settings.json`): link before opening Claude Code there.
+- **With packs chosen** in `harness.toml`, `.claude/skills` is a folder with one
+  link per skill and per pack, and `.claude/rules/` has a notice per pack:
+  [standards](configuration.md#standards-harnesstoml-standards). `make
+  harness-link` also updates them after a change of packs.
 - **A tracked link is never rewritten by `make harness-link`.** A project
   installed before this versions them with one machine's absolute paths
   (`/home/<login>/.claude-codex-harness/…`): broken in every other clone. `make
@@ -688,7 +693,7 @@ The five harness links are versioned **relative** to one machine-local anchor,
   undo before committing: `git checkout -- <the links> .gitignore`.
 - **CI** has no anchor: the harness targets fail as above and the project's own
   targets (`make verify`…) run, as before.
-- Claude cannot write the anchor nor the links, nor run `install.sh --link` or
+- Claude cannot write the anchor, the links nor the notices, nor run `install.sh --link` or
   `--migrate-links` (guards); `make harness-link` and the Python entry points
   also refuse an agent session. A fresh install (`install.sh <new project>`, as `py-init` runs
   it) may create the links, never retarget existing ones.

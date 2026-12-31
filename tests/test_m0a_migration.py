@@ -130,14 +130,14 @@ def test_migrate_stops_on_a_missing_link(tmp_path: Path) -> None:
 
 
 @pytest.mark.e2e
-def test_migrate_stops_on_the_per_skill_shape(tmp_path: Path) -> None:
+def test_migrate_stops_on_an_incomplete_per_skill_shape(tmp_path: Path) -> None:
     root = _project(tmp_path, {k: v for k, v in EXPECTED_LINKS.items() if k != ".claude/skills"})
     (root / ".claude/skills").mkdir()
     (root / ".claude/skills/py-style").symlink_to(TOOLKIT / "skills/py-style")
     before = _snapshot(root)
     res = _install(root, "--migrate", "--apply", "--yes")
     assert res.returncode != 0
-    assert "not supported" in res.stdout + res.stderr
+    assert ".claude/skills/docs: missing" in res.stdout + res.stderr
     assert _snapshot(root) == before
 
 

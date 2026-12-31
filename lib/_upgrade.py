@@ -11,6 +11,7 @@ Usage: python3 _upgrade.py migrate <project> [--apply [--yes]]
        python3 _upgrade.py link <project>
        python3 _upgrade.py migrate-links <project> [--apply [--yes]]
        python3 _upgrade.py sync-workflow <project>
+       python3 _upgrade.py local-entries | unshared <project>
        (install.sh <project> --migrate | --rollback <migration> [--apply] [--yes]
         | --link | --migrate-links [--apply] [--yes])
 
@@ -45,6 +46,13 @@ stays clean; a tracked link is never rewritten there. `migrate-links` moves a
 project whose links were versioned with one machine's absolute paths to the
 relative shape: a dry-run unless --apply (human-only; --yes skips the question);
 the human then commits it, and every other clone runs `make harness-link` once.
+
+A project that chooses packs (harness.toml [standards]) has one link per skill in a real
+.claude/skills/ and a notice per pack in .claude/rules/ (lib/_skill_links.py). `link` makes
+them, and removes those the selection no longer asks for, in git or out of it like the
+other links of the project; --installer only creates. An existing single link is not
+converted. For install.sh, `local-entries` prints what it keeps out of git, and `unshared`
+which of them an ignore rule left out of the root commit, or still shows.
 """
 
 from __future__ import annotations
@@ -68,14 +76,17 @@ if __name__ == "__main__":  # first: see lib/__pycache__
     sys.pycache_prefix = None
 
 import _changelog
+import _config
+import _skill_links
 import _templates
 import _workflow
 from _status import say
 
 TOOLKIT = Path(__file__).resolve().parents[1]
 HARNESS_MK = TOOLKIT / "lib" / "harness.mk"
-# Links install.sh creates (directory shape): link path -> toolkit entry. Versioned
-# relative to ANCHOR (see link_target()); the migration only verifies them.
+# Links install.sh creates: link path -> toolkit entry. Versioned relative to ANCHOR (see
+# link_target()); the migration only verifies them. With chosen packs, project_links()
+# has one per skill in place of .claude/skills.
 LINKS = {
     ".claude/agents": "agents",
     ".claude/codex": "codex",
@@ -84,7 +95,7 @@ LINKS = {
     "harness": "lib",
 }
 # The one machine-local entry: this clone's link to this machine's toolkit.
-ANCHOR = ".harness/toolkit"
+ANCHOR = _skill_links.ANCHOR
 RECORD = Path(".harness/templates.json")
 MIGRATIONS = Path(".harness/migrations")
 MIGRATION_LEVEL_RECORDED = 0  # level a migration by this toolkit leaves the project at
@@ -414,6 +425,12 @@ def _git(root: Path, *args: str) -> str | None:
     return res.stdout.strip() if res.returncode == 0 else None
 
 
+def _git_bytes(root: Path, *args: str) -> bytes:
+    """For the names and contents of the project's files, which may not be text."""
+    res = subprocess.run(["git", "-C", str(root), *args], capture_output=True, check=False)
+    return res.stdout if res.returncode == 0 else b""
+
+
 def exclude_target(root: Path) -> tuple[Path, str] | None:
     """(info/exclude file, anchored entry) for the repo holding root, None outside git."""
     top, git_path = (
@@ -633,15 +650,37 @@ def register(root: Path, tset: str) -> int:
 # ── links: verified, never written (plan 0.7, 0.11 d) ────────────────────────
 
 
-def expected_links(root: Path) -> dict[str, Path]:
-    """rel link path -> toolkit path it must resolve to. The single place the T2-S
-    resolver will extend to the per-skill shape (Track 2); today: directory shape."""
-    if (root / ".claude/skills").is_dir() and not (root / ".claude/skills").is_symlink():
+def skills_wanted(root: Path) -> _skill_links.Wanted | None:
+    """The links and notices of a project with one link per skill; None with the single
+    link, also while git tracks one that is not on disk."""
+    try:
+        if not _skill_links.per_skill(root):
+            return None
+        if not os.path.lexists(root / _skill_links.SKILLS) and _tracks_single_link(root):
+            return None
+        return _skill_links.wanted(root)
+    except _config.ConfigError as exc:
         raise MigrationError(
-            ".claude/skills is a real directory (per-skill shape): not supported until the "
-            "T2-S resolver exists; nothing was changed"
-        )
-    return {rel: TOOLKIT / target for rel, target in LINKS.items()}
+            f"{exc}; it decides the links of .claude/skills: correct it, then re-run "
+            "(nothing was changed)"
+        ) from exc
+
+
+def _tracks_single_link(root: Path) -> bool:
+    listed = _git_bytes(root, "ls-files", "-z", "--", _skill_links.SKILLS)
+    return listed.split(b"\0")[0] == _skill_links.SKILLS.encode()
+
+
+def project_links(want: _skill_links.Wanted | None) -> dict[str, str]:
+    """rel link path -> toolkit entry, in the shape of the project."""
+    if want is None:
+        return dict(LINKS)
+    return {rel: e for rel, e in LINKS.items() if rel != _skill_links.SKILLS} | want.links
+
+
+def expected_links(root: Path) -> dict[str, Path]:
+    """rel link path -> toolkit path it must resolve to."""
+    return {rel: TOOLKIT / e for rel, e in project_links(skills_wanted(root)).items()}
 
 
 def check_links(root: Path) -> None:
@@ -662,9 +701,9 @@ def check_links(root: Path) -> None:
 # ── portable links: one anchor per clone (fix/portable-links) ────────────────
 
 
-def link_target(rel: str) -> str:
+def link_target(rel: str, entry: str) -> str:
     """The target `rel` has in every clone: relative, through the anchor."""
-    return os.path.relpath(f"{ANCHOR}/{LINKS[rel]}", os.path.dirname(rel) or ".")
+    return os.path.relpath(f"{ANCHOR}/{entry}", os.path.dirname(rel) or ".")
 
 
 def _in_repo(root: Path) -> bool:
@@ -716,7 +755,6 @@ def _check_link_dirs(root: Path) -> None:
             f"{ANCHOR} is tracked by git (one machine's path, shared with every clone): "
             f"untrack it (git rm --cached {ANCHOR}) and commit, then re-run; nothing was changed"
         )
-    expected_links(root)  # the per-skill shape is refused there
 
 
 def _require_human(what: str) -> None:
@@ -800,12 +838,12 @@ def _visible(root: Path, rels: list[str]) -> list[str]:
     return [rel for rel in rels if not _ignored(root, rel)]
 
 
-def _stale_tracked(root: Path) -> list[str]:
+def _stale_tracked(root: Path, links: dict[str, str]) -> list[str]:
     """Tracked links whose target is not the portable one (an absolute path, mostly)."""
     return [
         rel
-        for rel in LINKS
-        if _tracked(root, rel) and not _is_link_to(root / rel, link_target(rel))
+        for rel, entry in links.items()
+        if _tracked(root, rel) and not _is_link_to(root / rel, link_target(rel, entry))
     ]
 
 
@@ -916,35 +954,188 @@ def _install_copy(root: Path) -> int:
     return 0
 
 
-def link(root: Path, installer: bool = False) -> int:
+def link(root: Path, installer: bool = False, only_links: bool = False) -> int:
     """Link this clone to this toolkit: the anchor plus every link git does not track.
-    installer: install.sh's own step, which writes the ignore entries itself."""
+    installer: install.sh's own step, which writes the ignore entries itself.
+    only_links: nothing else is written nor removed (what --migrate-links announces)."""
     what = "linking a clone to a toolkit (make harness-link)"
     if not installer:
         _require_human(what)
     _check_link_dirs(root)
-    stale = _stale_tracked(root)
-    local = [rel for rel in LINKS if rel not in stale and not _tracked(root, rel)]
+    want = skills_wanted(root)
+    links = project_links(want)
+    if want is not None:
+        _check_skills(root, want, notices=not installer and not only_links)
+    stale = _stale_tracked(root, links)
+    local = [rel for rel in links if rel not in stale and not _tracked(root, rel)]
     _not_links(root, [*local, ANCHOR])
-    changed = [rel for rel in local if not _is_link_to(root / rel, link_target(rel))]
+    changed = [rel for rel in local if not _is_link_to(root / rel, link_target(rel, links[rel]))]
     anchor = root / ANCHOR
     if any(os.path.lexists(root / rel) for rel in changed) or (
         anchor.is_symlink() and anchor.resolve() != TOOLKIT.resolve()
     ):
         _require_human(what)  # a fresh install only creates; retargeting is the human's
     for rel in changed:
-        _make_link(root / rel, link_target(rel))
+        _make_link(root / rel, link_target(rel, links[rel]))
     anchored = (root / ANCHOR).is_symlink() and (root / ANCHOR).resolve() == TOOLKIT.resolve()
     if not anchored:
         _make_link(root / ANCHOR, str(TOOLKIT))
         changed.append(ANCHOR)
+    if want is not None and not only_links:
+        _sync_skills(root, want, changed, installer)
     if installer:
         return 0
     _prepare_copy(root)
-    return _link_report(root, local, changed, stale)
+    code = _link_report(root, _local_only(root, local, want), changed, _broken(root, links, stale))
+    if want is not None and _versions_links(root):
+        _print_skills_commit(root, want, [rel for rel in changed if rel in want.notices])
+    return code
 
 
-def _link_report(root: Path, local: list[str], changed: list[str], stale: list[str]) -> int:
+def _check_skills(root: Path, want: _skill_links.Wanted, notices: bool = False) -> None:
+    """Refuse to write over what the project has of its own. notices: also those that are
+    already there (where only missing ones are made, they are not touched)."""
+    problem = _skill_links.folder_problem(root, want)
+    taken = _skill_links.taken_links(root, want)
+    if notices and not problem:
+        taken += _skill_links.taken_notices(root, want)
+    if taken:
+        problem = (
+            f"{', '.join(taken)}: not a link or notice made by the harness, whose own goes there"
+        )
+    if problem:
+        raise MigrationError(f"{problem}; move it away, then re-run. Nothing was changed")
+
+
+def _sync_skills(
+    root: Path, want: _skill_links.Wanted, changed: list[str], installer: bool
+) -> None:
+    """The notices, and what the selection no longer asks for; adds what it writes to
+    `changed`. The installer only creates: it also runs inside a session."""
+    for problem in (*want.unknown, *want.unusable):
+        say("WARN", problem)
+    states = _skill_links.notice_states(root, want)
+    wrong = states.get(_skill_links.MISSING, [])
+    if not installer:
+        wrong += states.get(_skill_links.OUTDATED, [])
+    for rel in _skill_links.taken_notices(root, want):  # only the installer gets here
+        say("WARN", f"{rel} is not made by the harness: kept, and its pack has no notice")
+    _skill_links.write_notices(root, {rel: want.notices[rel] for rel in wrong})
+    changed += wrong
+    for rel in _skill_links.outside(root):
+        say("WARN", f"{rel} leads outside packs/ and skills/ of the toolkit: delete it")
+    if not installer:
+        _remove_leftovers(root, want)
+
+
+def _remove_leftovers(root: Path, want: _skill_links.Wanted) -> None:
+    left = _skill_links.leftovers(root, want, lambda rel: _tracked(root, rel)).removable
+    for rel in left:
+        (root / rel).unlink()
+    if left:
+        say("OK", f"removed, no longer chosen: {', '.join(left)}")
+
+
+def _versions_links(root: Path) -> bool:
+    """The project shares its harness links in git (.claude/skills may hold its own)."""
+    return any(_tracked(root, rel) for rel in LINKS if rel != _skill_links.SKILLS)
+
+
+def _local_only(root: Path, local: list[str], want: _skill_links.Wanted | None) -> list[str]:
+    """What stays out of git: every link it does not track; the links and notices of the
+    skills only where the other links are not versioned either."""
+    if want is None:
+        return local
+    if _versions_links(root):
+        return [rel for rel in local if rel not in want.links]
+    ours = [rel for rel in _skill_links.made_here(root, want) if not _tracked(root, rel)]
+    return list(dict.fromkeys([*local, *ours]))
+
+
+def _removed_not_committed(root: Path, want: _skill_links.Wanted) -> list[str]:
+    """What the harness made, git still has and is no longer on disk nor asked for: removed
+    by this run or an earlier one. Never a file of the project's own."""
+    if not want.complete:
+        return []
+    folders = (_skill_links.SKILLS, _skill_links.RULES)
+    gone = set(_git_bytes(root, "ls-files", "-z", "--deleted", "--", *folders).split(b"\0"))
+    index = _git_bytes(root, "ls-files", "-z", "--stage", "--", *folders)  # deleted or not
+    found: list[str] = []
+    for entry in filter(None, index.split(b"\0")):
+        info, _, name = entry.partition(b"\t")
+        mode, blob, stage = info.decode().split()
+        rel, link = os.fsdecode(name), mode == "120000"
+        if name not in gone or stage != "0" or rel in want.links or rel in want.notices:
+            continue
+        if _skill_links.may_be_made(rel, link=link) and _skill_links.is_made_content(
+            rel, _git_bytes(root, "cat-file", "blob", blob), link=link
+        ):
+            found.append(rel)
+    return found
+
+
+def _print_skills_commit(root: Path, want: _skill_links.Wanted, written: list[str]) -> None:
+    """What the other clones still lack, or have and must lose: this project versions its
+    links."""
+    new = [rel for rel in _skill_links.made_here(root, want) if not _tracked(root, rel)]
+    pending = [*new, *(rel for rel in written if rel not in new)]
+    pending += _removed_not_committed(root, want)
+    if not pending:
+        return
+    ignored = [rel for rel in new if _ignored(root, rel)]
+    if ignored:
+        say(
+            "WARN",
+            f"git ignores {', '.join(ignored)}, and this project versions its links: drop that "
+            "ignore rule (.gitignore or .git/info/exclude), or the other clones do not get them",
+        )
+    print("this project versions its links: commit these together with harness.toml:")
+    force = " -f" if ignored else ""
+    print(f"  git add -A{force} -- {' '.join(shlex.quote(rel) for rel in pending)}")
+
+
+def unshared(root: Path) -> int:
+    """install.sh, once git knows of them: the links and notices an ignore rule left out of
+    a project that versions them, or shows in one that does not."""
+    want = skills_wanted(root)
+    if want is None:
+        return 0
+    if _versions_links(root):
+        _print_skills_commit(root, want, [])
+        return 0
+    ours = [rel for rel in _skill_links.made_here(root, want) if not _tracked(root, rel)]
+    return _report_visible(_visible(root, ours))
+
+
+def _report_visible(visible: list[str]) -> int:
+    if not visible:
+        return 0
+    say(
+        "FAIL",
+        f"git still shows {', '.join(visible)} (an ignore rule re-includes it): drop "
+        "that rule, then re-run",
+        sys.stderr,
+    )
+    return 1
+
+
+def local_entries(root: Path) -> int:
+    """What install.sh keeps out of a repository with history, one per line."""
+    want = skills_wanted(root)
+    entries = list(LINKS)
+    if want is not None:
+        entries = [rel for rel in entries if rel != _skill_links.SKILLS]
+        entries += [] if _versions_links(root) else _skill_links.made_here(root, want)
+    print("\n".join([*entries, ANCHOR]))
+    return 0
+
+
+def _broken(root: Path, links: dict[str, str], stale: list[str]) -> dict[str, bool]:
+    """Each stale link, and whether it leads elsewhere than its entry of this toolkit."""
+    return {rel: (root / rel).resolve() != (TOOLKIT / links[rel]).resolve() for rel in stale}
+
+
+def _link_report(root: Path, local: list[str], changed: list[str], stale: dict[str, bool]) -> int:
     excluded = _exclude_local(root, [*local, ANCHOR])
     if excluded:
         say("OK", f"kept out of git locally (info/exclude): {', '.join(excluded)}")
@@ -953,15 +1144,9 @@ def _link_report(root: Path, local: list[str], changed: list[str], stale: list[s
         f"linked to {TOOLKIT}: {', '.join(changed)}" if changed else f"already linked to {TOOLKIT}",
     )
     visible = _visible(root, [*local, ANCHOR])
-    if visible:
-        say(
-            "FAIL",
-            f"git still shows {', '.join(visible)} (an ignore rule re-includes it): drop "
-            "that rule, then re-run",
-            sys.stderr,
-        )
+    if _report_visible(visible):
         return 1
-    broken = [rel for rel in stale if (root / rel).resolve() != (TOOLKIT / LINKS[rel]).resolve()]
+    broken = [rel for rel, elsewhere in stale.items() if elsewhere]
     if broken:
         say(
             "FAIL",
@@ -1042,16 +1227,16 @@ def _undo_one(path: Path, old: str | bytes | None) -> bool:
     return True
 
 
-def _write_portable(root: Path, stale: list[str], gitignore: bool) -> None:
+def _write_portable(root: Path, stale: dict[str, str], gitignore: bool) -> None:
     """Retarget every stale link, ignore the anchor and create it; on any error put back
     exactly what was changed (all or nothing), naming anything that could not be."""
     undo: list[tuple[str, str | bytes | None]] = []
     ignore = root / ".gitignore"
     anchor = root / ANCHOR
     try:
-        for rel in stale:
+        for rel, target in stale.items():
             old_target = os.readlink(root / rel) if (root / rel).is_symlink() else None
-            _make_link(root / rel, link_target(rel))  # atomic: recorded once it is done
+            _make_link(root / rel, target)  # atomic: recorded once it is done
             undo.append((rel, old_target))
         if gitignore:
             old = ignore.read_bytes() if ignore.is_file() else None
@@ -1099,7 +1284,7 @@ def _guard_note(root: Path) -> str | None:
 
 
 class _LinksPlan(NamedTuple):  # a NamedTuple: tests load this module without sys.modules
-    stale: list[str]  # tracked links this run retargets
+    stale: dict[str, str]  # tracked links this run retargets, and their portable target
     gitignore: bool  # this run appends the anchor rule to .gitignore
     writes: list[str]  # what this run writes (checked clean first)
     files: list[str]  # what the commit must carry
@@ -1111,9 +1296,13 @@ def _links_plan(root: Path) -> _LinksPlan:
     ignore = root / ".gitignore"
     if ignore.is_symlink() or (os.path.lexists(ignore) and not ignore.is_file()):
         raise MigrationError(".gitignore is not a regular file; refusing (nothing was changed)")
-    stale = _stale_tracked(root)
-    _not_links(root, [*LINKS, ANCHOR])  # the untracked ones too: link() makes them after
-    tracked = any(_tracked(root, rel) for rel in LINKS)
+    want = skills_wanted(root)
+    if want is not None:
+        _check_skills(root, want)
+    links = project_links(want)
+    stale = {rel: link_target(rel, links[rel]) for rel in _stale_tracked(root, links)}
+    _not_links(root, [*links, ANCHOR])  # the untracked ones too: link() makes them after
+    tracked = any(_tracked(root, rel) for rel in links)
     in_tree = ignore.is_file() and _names_anchor(ignore.read_text("utf-8"))
     if tracked and in_tree and not _ignored(root, ANCHOR):
         raise MigrationError(
@@ -1125,7 +1314,11 @@ def _links_plan(root: Path) -> _LinksPlan:
     # run writes it, and any link already moved here but not committed.
     head_rule = _ignores_anchor(root)
     writes = [*stale, *([".gitignore"] if tracked and (gitignore or not head_rule) else [])]
-    moved = [rel for rel in LINKS if rel not in stale and _retargeted_since_head(root, rel)]
+    moved = [
+        rel
+        for rel, entry in links.items()
+        if rel not in stale and _retargeted_since_head(root, rel, link_target(rel, entry))
+    ]
     return _LinksPlan(stale, gitignore, writes, [*writes, *moved])
 
 
@@ -1135,7 +1328,9 @@ def migrate_links(root: Path, apply: bool = False, yes: bool = False) -> int:
     note = _guard_note(root)
     if not plan.stale and not plan.gitignore:
         return _nothing_to_write(root, plan.files, note, apply)
-    lines = [f"  {rel}: {_raw_target(root / rel)} -> {link_target(rel)}" for rel in plan.stale]
+    lines = [
+        f"  {rel}: {_raw_target(root / rel)} -> {target}" for rel, target in plan.stale.items()
+    ]
     if plan.gitignore:
         lines.append(f"  .gitignore: + {ANCHOR}")
     lines.append(f"  {ANCHOR} -> {TOOLKIT} (this clone only, ignored by git)")
@@ -1152,12 +1347,13 @@ def migrate_links(root: Path, apply: bool = False, yes: bool = False) -> int:
 
 def _link_untracked(root: Path) -> None:
     """This clone linked too (the anchor and the links git does not track): --migrate
-    checks all five, and they must resolve here."""
-    local = [rel for rel in LINKS if not _tracked(root, rel)]
+    checks them all, and they must resolve here."""
+    links = project_links(skills_wanted(root))
+    local = {rel: link_target(rel, e) for rel, e in links.items() if not _tracked(root, rel)}
     anchor = root / ANCHOR
     anchored = anchor.is_symlink() and anchor.resolve() == TOOLKIT.resolve()
-    if not anchored or any(not _is_link_to(root / rel, link_target(rel)) for rel in local):
-        link(root)
+    if not anchored or any(not _is_link_to(root / r, t) for r, t in local.items()):
+        link(root, only_links=True)
 
 
 def _with_migrate(root: Path) -> list[str]:
@@ -1252,11 +1448,10 @@ def _migrate_files(root: Path) -> list[str]:
         return []
 
 
-def _retargeted_since_head(root: Path, rel: str) -> bool:
+def _retargeted_since_head(root: Path, rel: str, portable: str) -> bool:
     """A link this migration moved and nobody committed yet: portable here, not in HEAD
     (a deletion or an untracking is the human's own change, never reported as ours)."""
     head = _git(root, "cat-file", "blob", f"HEAD:./{rel}")
-    portable = link_target(rel)
     return (
         head is not None
         and head != portable
@@ -1598,12 +1793,16 @@ def rollback(root: Path, name: str, apply: bool = False, yes: bool = False) -> i
 
 def _clone_command(args: list[str], apply: bool, yes: bool) -> int:
     """link <project> [--installer] | sync-workflow <project> [--installer] |
+    local-entries <project> | unshared <project> |
     migrate-links <project> [--apply [--yes]]; else the usage (exit 2)."""
     if args[:1] == ["migrate-links"] and len(args) == 2:
         return migrate_links(Path(args[1]).resolve(), apply, yes)
     installer = args[2:] == ["--installer"]
     if args[:1] == ["link"] and (len(args) == 2 or installer) and not (apply or yes):
         return link(Path(args[1]).resolve(), installer=installer)
+    for_installer = {"local-entries": local_entries, "unshared": unshared}
+    if len(args) == 2 and args[0] in for_installer and not (apply or yes):
+        return for_installer[args[0]](Path(args[1]).resolve())
     if args[:1] == ["sync-workflow"] and (len(args) == 2 or installer) and not (apply or yes):
         root = Path(args[1]).resolve()
         return _install_copy(root) if installer else sync_workflow(root)
