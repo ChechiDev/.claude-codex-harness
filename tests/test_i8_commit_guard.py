@@ -468,14 +468,23 @@ def test_commit_pushed_off_the_base_still_warns(project: Project, tmp_path: Path
     assert "WARN" in line and "pre-harness code" in line
 
 
+def _empty_commits(project: Project, count: int) -> None:
+    """`count` empty commits on the branch, in one git process."""
+    stream = "".join(
+        f"commit refs/heads/feat/1.1-users\ncommitter dev <dev@example.com> {n} +0000\n"
+        f"data <<END\nfiller {n}\nEND\n" + ("from refs/heads/feat/1.1-users^0\n" if n == 0 else "")
+        for n in range(count)
+    )
+    subprocess.run(
+        ["git", "fast-import", "--quiet"], cwd=project.root, input=stream, text=True, check=True
+    )
+
+
 def test_outcome_check_covers_a_long_branch(project: Project) -> None:
     _branch(project)
     project.write("notes.txt", "x\n")
     project.commit_all("old stray")
-    for n in range(210):
-        subprocess.run(
-            ["git", "commit", "--allow-empty", "-qm", f"filler {n}"], cwd=project.root, check=True
-        )
+    _empty_commits(project, 210)
     assert "'old stray'" in _integrity(project).stdout
 
 
