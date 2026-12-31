@@ -1228,7 +1228,9 @@ case "$PHASE" in
            if [ -f "progress/acceptance_$ID.sha256" ]; then  # a re-plan (issue #125)
              REPLAN_SNAP="$(python3 "$HARNESS_DIR/_oracle.py" replan-snapshot "$ID")" ||
                { printf '%s\n' "$REPLAN_SNAP" >&2; exit 1; }
-           fi ;;
+           fi
+           # Said now, not at the close with the work done. It never stops the gate.
+           python3 "$HARNESS_DIR/_close_scope.py" untracked "$ID" || true ;;
   issue-draft)
     [ -f progress/issue_draft.md ] || {
       fail "no progress/issue_draft.md: the leader writes the draft first" >&2; exit 1; } ;;

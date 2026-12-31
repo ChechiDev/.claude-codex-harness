@@ -373,6 +373,22 @@ Phase 02 — Generic core · …
 Issues: 1 open · 0 in progress → make status-issues
 ```
 
+Above `NEXT STEP`, a warning names the **untracked files that the close would refuse**: those
+outside the manifest of the subtask in progress, or of the one to start. The plan gate says
+the same. It uses the rule of the close, so you know before the work is done:
+
+```
+[WARN]  the close of 3.4.1 will refuse 12 untracked file(s) that are not in its manifest: 12 files in 'assets/drones/'
+        before the work goes on, the human commits them (outside Claude), ignores them in the file that …
+```
+
+Commit them on the task branch from your terminal; or ignore them, with a line such as
+`/assets/drones/` (from the top of the repository, not of a project inside it) in the file
+that `git rev-parse --git-path info/exclude` prints (this clone only; a `.gitignore` works
+once its change is committed); or move them out. A file that is part of the subtask goes in its `files:`, one exact path each (a
+folder admits nothing), and its gate runs again. It never blocks: only the close does, as
+before. Without such files the output does not change.
+
 While a pair of parallel lines is registered in origin, the state lines also show
 both, with their owner, branch and state (`active`, `reserved (not joined)`,
 `provisional`, `abandoned`, `paused by ISS-n`, `closed in origin/main`):

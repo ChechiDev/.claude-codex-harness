@@ -439,6 +439,12 @@ before the close of the in-progress subtask: `git add -- <those paths>`, check w
 then `close <id>` (reuses `progress/close_<id>.msg`; do not run `doc` again). The
 manifest stays strict: the FAIL message names this route for those paths.
 
+**Untracked files outside the manifest.** `make status` (the subtask in progress, or the one
+to start) and the plan gate warn, by the rule of the close, of the untracked files it would
+refuse. It only warns. The human commits them, ignores them in git's `info/exclude` (a changed
+`.gitignore` must be committed too) or moves them out; one that is part of the subtask goes
+in its `files:` by exact path, with its gate again. Claude never does it on its own.
+
 ### When the leader role does NOT apply
 
 - Conceptual questions / exploration (read-only) → answer directly yourself.

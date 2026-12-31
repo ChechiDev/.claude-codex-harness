@@ -6,7 +6,10 @@ Read-only and live: it reads feature_list.json (run `make plan` after editing
 docs/plan/) and the verdict files in progress/ as they are now.
 
 The NEXT STEP block (the step to take, from `next_step`) sits between the status
-lines (Stack, Changelog, Releases, Roadmap, Parallel) and the first phase.
+lines (Stack, Changelog, Releases, Roadmap, Parallel) and the first phase. Just above
+it, a [WARN] names the untracked files that the close of the subtask in progress, or of
+the one to start, would refuse (`_close_scope`, the rule of the close); without any, the
+output is the same.
 
 Parallel lines: while origin has a registered pair, `Parallel` shows both (owner, branch,
 state). It only reads; without a pair the output is the same. When origin cannot be
@@ -42,6 +45,7 @@ import argparse
 import json
 import os
 import posixpath
+import re
 import subprocess
 import sys
 import textwrap
@@ -54,6 +58,7 @@ if __name__ == "__main__":  # first: see lib/__pycache__
     sys.pycache_prefix = None
 
 import _changelog
+import _close_scope
 import _config
 import _gate_run
 import _harness
@@ -65,7 +70,7 @@ import _resume
 import _session_launch
 import _stack
 import _test_select
-from _status import Kind, colored, paint
+from _status import Kind, colored, paint, tag
 
 Item = dict[str, Any]
 OUT = sys.stdout
@@ -101,6 +106,7 @@ NEXT_INDENT = "  "
 NEXT_WIDTH = 80  # the wrapped step, indent included, fits an 80-column terminal
 NO_ISSUES = "No issues planned on this branch (docs/plan/issues/)."
 RULE = "─" * 60
+RE_START = re.compile(r"start subtask (\S+) \(")  # _start_step
 
 
 def _verdict(path: Path) -> str:
@@ -585,6 +591,23 @@ def _queue_lines(data: Item, queue: list[Item] | None) -> list[str]:
     return lines
 
 
+def _start_step(sid: str) -> str:
+    return f"start subtask {sid} (leader: in_progress + make plan)"
+
+
+def _untracked_lines(data: Item, step: str) -> list[str]:
+    """The warning of the untracked files that the close of the current subtask, or of the
+    one `step` starts, would refuse: said now, not when its work is done."""
+    leaves = _harness.leaves(data)
+    current = [leaf for leaf in leaves if leaf["status"] == "in_progress"]
+    if not current and (start := RE_START.match(step)):
+        current = [leaf for leaf in leaves if str(leaf["id"]) == start[1]]
+    if len(current) != 1:
+        return []
+    texts = _close_scope.untracked_warnings(Path.cwd(), str(current[0]["id"]), current[0])
+    return [tag("WARN", OUT) + text for text in texts]
+
+
 def _git_line(*args: str) -> str | None:
     try:
         res = subprocess.run(
@@ -636,7 +659,7 @@ def _issue_next(data: Item, issue: Item) -> str | None:
     finished = _complete_ids(data) | {s["id"] for s in subs if s["status"] == "done"}
     ready = [s for s in subs if s["status"] == "pending" and set(s["depends"]) <= finished]
     if ready:
-        return f"start subtask {ready[0]['id']} (leader: in_progress + make plan)"
+        return _start_step(str(ready[0]["id"]))
     return f"resolve blocked subtask(s) of issue {iid}"
 
 
@@ -968,7 +991,7 @@ def _phase_next(data: Item, pid: str) -> str:
     finished = _complete_ids(data)
     ready = [s for s in subs if s["status"] == "pending" and set(s["depends"]) <= finished]
     if ready:
-        return f"start subtask {ready[0]['id']} (leader: in_progress + make plan)"
+        return _start_step(str(ready[0]["id"]))
     blocked = [s["id"] for s in subs if s["status"] == "blocked"]
     return f"resolve blocked subtask(s): {', '.join(blocked) or 'see dependencies'}"
 
@@ -1114,15 +1137,17 @@ def _text(
     (`notes` last among them) and the first phase (or Area), the issues lane as one
     summary line."""
     status = [*_stack_lines(), *_release_lines()]
+    _, queue = _lane_queue()
+    step = next_step(data, queue)
+    notes = [*notes, *_untracked_lines(data, step)]
     pair = _parallel_lines()
     if not data["phases"]:
         status, body = [*status, *pair, *notes], ["No phases planned yet."]
     else:
         tree = _area_tree(data, areas, plan_areas(data, areas)) if by_area else _tree(data, areas)
         status, body = [*status, _roadmap_line(), *pair, *notes], [*tree, RULE, _summary(data)]
-    _, queue = _lane_queue()
     lines = [*status, *body, *_issues_summary(data)]
-    return _with_next(lines, len(status), next_step(data, queue))
+    return _with_next(lines, len(status), step)
 
 
 def _issues_text(data: Item, areas: tuple[_config.Area, ...]) -> list[str]:
@@ -1165,4 +1190,5 @@ def main(argv: list[str]) -> int:
 if __name__ == "__main__":
     # A partial clone would fetch what it lacks while reading, with no time limit.
     os.environ["GIT_NO_LAZY_FETCH"] = "1"
+    os.environ["GIT_OPTIONAL_LOCKS"] = "0"  # read-only: git status does not write the index
     raise SystemExit(main(sys.argv[1:]))
