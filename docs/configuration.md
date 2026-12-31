@@ -446,7 +446,9 @@ the card is as in other projects. Other projects are unchanged.
 
 claude-planner writes the three plain fields (one line each) when it plans new work in a
 project with `[project]`. They are optional, no check requires them, and a spec sealed
-without them is never edited for it. Links point to the web address of `origin` (no
+without them is never edited for it. The `docs/plan/PLAN.md` of a new project documents
+them (*Plain words for the GitHub Project*); one installed before keeps its own.
+Links point to the web address of `origin` (no
 credential in it is ever copied; a local path or an ssh host alias gives no links),
 pinned to the close commit, and only when this clone knows that `origin` has it: until
 the task's branch is pushed a closed subtask shows plain paths. A file of an open

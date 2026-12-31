@@ -129,5 +129,26 @@ Immutable value object that validates and normalizes an email address…
 - **Spec budget** (warning only): at most ~10 KB and 8 criteria (else split the
   subtask), and no decision or re-plan history headings in the spec.
 
+### Plain words for the GitHub Project (optional)
+
+Three optional fields, written only when `harness.toml` has `[project]`: the cards of
+the GitHub Project show them (`make project-sync`). They go in a task of the phase file
+right after its `- goal:`, and in an `N.M.K` spec right after `- depends:`.
+
+```markdown
+- plain: Checks an email address and always writes its domain the same way. You will not see it yet: it is a piece the rest will use.
+- done_when: An address without an "@" is refused; the domain of a good one ends up in lower case.
+- try_it: Not by hand yet. Once the program asks for an address, type one without an "@".
+```
+
+- `plain:` what it does and what for, `done_when:` the acceptance criteria and
+  `try_it:` how a person tries it by hand, in everyday words. One line each: the
+  card does not show a second line. They promise nothing the task or spec does not.
+- They never replace `goal:` or `acceptance:`, and no check requires them. Without them
+  the card uses the `goal:` or the first paragraph of `## Description`, the
+  acceptance criteria (subtasks) and the acceptance tests.
+- They are part of the sealed text: never edit an approved (sealed) phase or spec to
+  add them.
+
 <!-- plan:index:start -->
 <!-- plan:index:end -->
