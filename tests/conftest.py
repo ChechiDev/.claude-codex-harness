@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from xdist.remote import Producer  # type: ignore[import-untyped]
+from xdist.scheduler.loadscope import LoadScopeScheduling  # type: ignore[import-untyped]
 
 TOOLKIT = Path(__file__).resolve().parents[1]
 LEAF_ID = "1.1.1"
@@ -122,6 +124,48 @@ def pytest_runtest_protocol(item: pytest.Item) -> Generator[None, object, object
         return (yield)
     finally:
         _current["e2e"] = True
+
+
+# ── xdist distribution (#118) ────────────────────────────────────────────────
+
+# Each builds a legacy project in a module-scoped fixture (about 100 s): spread over
+# workers, every one of them builds it again.
+ONE_WORKER_MODULES = {
+    "tests/test_i0_legacy.py",
+    "tests/test_i1_legacy_and_discovery.py",
+    "tests/test_i1_seals_required.py",
+    "tests/test_i2_verdict_receipts.py",
+    "tests/test_m0b_inventory.py",
+}
+
+
+def distribution_scope(nodeid: str) -> str:
+    """The unit a worker gets: the module for ONE_WORKER_MODULES, else the test."""
+    module = nodeid.split("::", 1)[0]
+    return module if module in ONE_WORKER_MODULES else nodeid
+
+
+class _SharedModuleScheduling(LoadScopeScheduling):  # type: ignore[misc]
+    def _split_scope(self, nodeid: str) -> str:
+        return distribution_scope(nodeid)
+
+
+def _dist_chosen(config: pytest.Config) -> bool:
+    """--dist or -d given on the command line, in PYTEST_ADDOPTS or in addopts."""
+    args = [str(a) for a in config.invocation_params.args]
+    args += shlex.split(os.environ.get("PYTEST_ADDOPTS", "")) + list(config.getini("addopts"))
+    return any(a == "-d" or a.split("=")[0] == "--dist" for a in args)
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_xdist_make_scheduler(config: pytest.Config, log: Producer) -> LoadScopeScheduling | None:
+    """Replaces the default distribution only; a --dist chosen by hand is kept. Not with
+    --keep-duplicates: its work units are keyed by test id, so a test collected twice
+    would run once."""
+    default = config.getoption("dist") == "load" and not _dist_chosen(config)
+    if not default or config.getoption("keepduplicates"):
+        return None
+    return _SharedModuleScheduling(config, log)
 
 
 def _git(cwd: Path, *args: str) -> None:

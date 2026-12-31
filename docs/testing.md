@@ -45,6 +45,16 @@ Isolation does not change between tiers: every test gets its own temp copy;
 module- or session-scoped fixtures may build a project once, but each test copies
 it (`copytree`) and never mutates the shared one.
 
+## Distribution over workers (#118)
+
+A module that builds one legacy project in a module-scoped fixture (`build_legacy`, about
+100 s) goes to a single worker; every other test is still handed out one by one. The list
+is `ONE_WORKER_MODULES` in `tests/conftest.py`
+(`tests/test_suite_distribution.py` fails when a module is missing). No test id changes,
+and a `--dist` given by hand wins over it. Measured on 2026-12-30
+(`test_i1_legacy_and_discovery.py` + `test_i1_seals_required.py`, `-n 2`, load 1-3 on 8
+cores): 248 s before, 122 s after, two legacy builds instead of four.
+
 ## Session rule (orchestrated sessions, #117)
 
 CI owns the full suite; a session tests what it touches.
