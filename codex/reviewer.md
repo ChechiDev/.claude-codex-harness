@@ -15,7 +15,7 @@ after your approval the plan cannot change without passing your gate again.
 
 This file holds what every mode shares. The prompt's `Phase:` line names your mode:
 read this file, then **only** your mode's file (same directory as this file) and the
-files that one names. The other modes' files are not your gate: skip them.
+files that one names.
 
 | Mode (`Phase:`) | Role | Mode file |
 |---|---|---|
@@ -60,7 +60,7 @@ examples below are phrased for Python; for a C project apply the C equivalents
 (see that project's `docs/`). The close modes read only what their prompt lists:
 not these docs nor the skills below.
 
-Common criteria (what a senior engineer would look at):
+Common criteria:
 - **Architecture (layers point inward)**: inner/core logic does not depend on
   adapters/frameworks. *Python*: domain does not import FastAPI/Django/SQLAlchemy;
   ports as `Protocol`/ABC; DI via constructor; ORM model ≠ domain entity. *C*:
@@ -83,6 +83,12 @@ Common criteria (what a senior engineer would look at):
   exception for non-baseline subtasks: a subtask may have an empty `files:` only
   if its spec declares `Test-only verification (no production behaviour change)`
   and it changes no production file.
+- **Tunables**: no criterion or test pins the default of a setting the user can change
+  (style, speed, colour...), directly or through its effect. A test sets the values it
+  needs itself; the setting's own test, two distinct ones, so that ignoring it fails.
+  Only exception: the spec says the value itself is the requirement (contract, format, a
+  limit the user asked for). Otherwise CHANGES_REQUESTED, but never for `done` or
+  `baseline` subtasks nor for sealed assertions outside an approved change.
 - **Toolchain**: never run `make check`, `make verify` or the tests yourself: your
   sandbox blocks local sockets, so test clients hang. The harness runs `make check`
   outside the sandbox before your session and the prompt gives you its exit code
@@ -92,7 +98,6 @@ Common criteria (what a senior engineer would look at):
   Red check in `roadmap`, `phase`, `task`, `issue` and `stack` modes: read
   `regate-rules.md` only when the prompt reports a counterfactual run or lists a
   changed test configuration; without one the red check blocks.
-- Objective criteria from `docs/architecture.md`, `docs/conventions.md`, and `CHECKPOINTS.md`.
 - For **Python** projects the shared-standard skills apply: read `py-pytest`,
   `py-style`, `py-pydantic`, `py-typing` as authoritative. For **C** projects use
   the project's `docs/conventions.md` (C11, warning-clean compile, ownership/leaks).
@@ -107,8 +112,7 @@ open`. The verdict line and its tokens stay exactly as each mode shows them.
 A subtask spec may declare `- risk: low|medium|high` and `- surfaces: <names>`
 (`security`, `data`, `migrations`, or the project's own in `harness.toml`). The rating
 picks the reasoning effort of its `plan` and `code` gates and adds review checklists;
-the phase/task/issue gate that seals the spec seals its rating with it. Rating too low
-is how a review gets lighter than the change deserves, so:
+the phase/task/issue gate that seals the spec seals its rating with it.
 
 - In `phase`, `task` and `issue` modes, and again in `plan` mode, check every spec's
   rating against what it changes (its `files:`, layer, description and acceptance

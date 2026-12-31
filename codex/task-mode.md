@@ -11,9 +11,7 @@ and every subtask spec of this task in `docs/plan/phase-NN-<slug>/<N.M.K>-*.md`.
 Earlier tasks are already built: their specs and `progress/task_close_*.md` say
 what they delivered.
 
-Check, for every subtask of this task, the checks of `spec-checks.md` (micro-task
-scope, refactor and test-only claims, dependencies, acceptance, baseline, and the
-changelog declaration), plus:
+Check, for every subtask of this task, every check of `spec-checks.md`, plus:
 - **Task coverage**: the subtasks together deliver the task goal; nothing of a
   later task is pulled in.
 - **Fit**: the specs build on what the earlier tasks actually delivered.

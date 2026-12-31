@@ -67,6 +67,11 @@ closes (single commit). The `implementer` (Claude subagent) writes the code.
   subtask may have an empty `files:` only if its spec declares
   `Test-only verification (no production behaviour change)` and it changes no
   production file.
+- ✅ **Tunables**: no criterion or test pins the default of a setting the user can change
+  (style, effect, speed...): a test sets the values it needs itself, and the setting's own
+  test sets two distinct ones and checks each is obeyed. Only exception: the
+  value itself is the requirement (contract, format, a limit the user asked for) and the
+  spec says so; if the user says it, put it in the claude-planner's brief.
 - ✅ **Declared deletions** (issue #134): a production file the subtask must delete
   is declared in its `files:` like any other. While the subtask is `in_progress`
   with `PLAN_APPROVED`, the implementer removes it with `rm <path>` or `git rm

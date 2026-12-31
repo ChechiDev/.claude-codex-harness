@@ -68,6 +68,13 @@ user, never run a gate, never set or change a `status:` (except writing
    settled in the spec: list it under `## Assumptions` and name it to the
    leader in your reply, so the user approves it. You assign the
    ids. Never write the specs of a later task ahead of its kickoff.
+   **Tunables**: no criterion pins the default of a setting the user can change (style,
+   effect, speed, colour...), directly or through its effect. Write the behaviour and
+   that the setting is obeyed, with two distinct values the test sets ("with `speed` set
+   to 3 it moves 3 cells per tick, with 7 it moves 7", never "`speed` is 5 by default"),
+   so that ignoring the setting fails. Only when the value itself is the requirement
+   (a contract, a format, a limit the user asked for) does a criterion fix it, and the
+   `## Description` says so and why; in doubt, ask the leader.
    **Sealed oracle of a done subtask** whose criterion this task's approved change
    makes obsolete (issue #149): list its path in the spec that changes the
    behaviour, right before `- acceptance:`, as `- migrates:` (`  - tests/acceptance/test_<id>.<ext>`),
