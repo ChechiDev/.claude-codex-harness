@@ -51,8 +51,9 @@ A project that chooses packs (harness.toml [standards]) has one link per skill i
 .claude/skills/ and a notice per pack in .claude/rules/ (lib/_skill_links.py). `link` makes
 them, and removes those the selection no longer asks for, in git or out of it like the
 other links of the project; --installer only creates. An existing single link is not
-converted. For install.sh, `local-entries` prints what it keeps out of git, and `unshared`
-which of them an ignore rule left out of the root commit, or still shows.
+converted here: the human does it with lib/_migrate_skills.py. For install.sh,
+`local-entries` prints what it keeps out of git, and `unshared` which of them an ignore
+rule left out of the root commit, or still shows.
 """
 
 from __future__ import annotations
@@ -666,6 +667,23 @@ def skills_wanted(root: Path) -> _skill_links.Wanted | None:
         ) from exc
 
 
+def unlinked_packs(root: Path) -> str:
+    """A project installed before it chose its packs: Claude does not get them. Why, and
+    the command, or "". A harness.toml that cannot be read is said by the standards step."""
+    try:
+        packs = _config.load_standards(root)
+    except _config.ConfigError:
+        return ""
+    if not packs or not (root / _skill_links.SKILLS).is_symlink():
+        return ""
+    return (
+        "harness.toml chooses packs that do not reach Claude "
+        f"({', '.join(map(repr, packs))}): .claude/skills is one link to all of the toolkit's "
+        f"skills/. Run bash {TOOLKIT}/install.sh {root} --migrate-skills (dry-run), then with "
+        "--apply"
+    )
+
+
 def _tracks_single_link(root: Path) -> bool:
     listed = _git_bytes(root, "ls-files", "-z", "--", _skill_links.SKILLS)
     return listed.split(b"\0")[0] == _skill_links.SKILLS.encode()
@@ -989,6 +1007,9 @@ def link(root: Path, installer: bool = False, only_links: bool = False) -> int:
     code = _link_report(root, _local_only(root, local, want), changed, _broken(root, links, stale))
     if want is not None and _versions_links(root):
         _print_skills_commit(root, want, [rel for rel in changed if rel in want.notices])
+    unlinked = unlinked_packs(root)
+    if unlinked:
+        say("WARN", unlinked)
     return code
 
 
