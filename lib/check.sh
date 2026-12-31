@@ -79,6 +79,10 @@ echo "── 8. Migration level (copied harness files) ────────�
 # WARN only (plan 0.7): never changes EXIT. Fixed with install.sh --migrate.
 python3 "$HARNESS_DIR/_upgrade.py" level "$PROJECT_DIR" || true
 
+# Standards chosen in harness.toml [standards]: prints nothing, title included, without
+# the section. An unknown pack is a WARN; only a malformed section is a FAIL.
+if ! python3 "$HARNESS_DIR/_standards.py" check; then EXIT=1; fi
+
 echo ""
 echo "── 9. Summary ──────────────────────────────────────────"
 if [ $EXIT -eq 0 ]; then

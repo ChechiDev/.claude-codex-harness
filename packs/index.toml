@@ -1,0 +1,17 @@
+# Packs: coding standards a project can choose in its harness.toml:
+#
+#   [standards]
+#   packs = ["react"]
+#
+# One table per pack; each pack is packs/<name>/SKILL.md. Read by lib/_standards.py, which
+# refuses an unknown key. All keys are required but `formerly`:
+#
+#   [react]
+#   summary = "Components, hooks and state in React"   # one line
+#   globs = ["**/*.tsx", "**/*.jsx"]    # files it applies to (only * ? **, as in harness.toml)
+#   gates = ["plan", "code"]            # Codex gates that get it: plan, code
+#   size = 8123                         # bytes of its SKILL.md
+#   formerly = ["react-patterns"]       # names it had before: a project that still uses one
+#                                       # is told the new name
+#
+# A pack never takes the name of a skill of skills/. No packs yet.
