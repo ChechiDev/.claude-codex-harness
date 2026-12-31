@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -214,6 +215,102 @@ def test_an_ignored_python_file_leaves_nothing_out(plan: Plan, rel: str) -> None
     assert _pending(plan) == _m(BROKEN)
     (plan.root / rel).write_text("x = 1\n")
     _drifted(plan, rel)
+
+
+IGNORED = (
+    "local.*\nlocal\nbuild/\n*.o\n*.a\n*.d\n*.bin\n/tests/unit/test_x\n.venv/\nnode_modules/\n"
+)
+
+
+def _ignoring(plan: Plan, makefile: str = "templates-c/Makefile") -> Plan:
+    (plan.root / ".gitignore").write_text(IGNORED)
+    (plan.root / "Makefile").write_text((TOOLKIT / makefile).read_text())
+    return _stuck_plan(plan)
+
+
+def _new(plan: Plan, rel: str) -> None:
+    (plan.root / rel).parent.mkdir(parents=True, exist_ok=True)
+    (plan.root / rel).write_text("\n")
+
+
+@pytest.mark.parametrize(
+    "rel",
+    ["src/local.c", "include/local.h", "tests/local.c", "srcs/local.c", "local.h",
+     "src/build/version.h", "src/local.inc", "src/local.def", "src/local.s", "src/local.S",
+     "src/node_modules/x.c", "tests/.venv/test_x.c"],
+)  # fmt: skip
+def test_an_ignored_c_source_leaves_nothing_out(plan: Plan, rel: str) -> None:
+    """The C Makefile compiles every .c under src/ and tests/, whatever git ignores."""
+    _ignoring(plan)
+    assert _pending(plan) == _m(BROKEN)
+    _new(plan, rel)
+    _drifted(plan, rel)
+
+
+def test_the_products_of_a_c_build_are_not_a_change(plan: Plan) -> None:
+    """Nor are the headers that a virtual environment brings (greenlet.h, for one)."""
+    _ignoring(plan)
+    for rel in ("src/greet.o", "src/greet.d", "build/libdemo.a", "tests/unit/test_x.bin",
+                "tests/unit/test_x", ".venv/include/greenlet.h", "backend/.venv/include/x.h",
+                "node_modules/x/binding.c"):  # fmt: skip
+        _new(plan, rel)
+    assert _pending(plan) == _m(BROKEN)
+
+
+def test_an_environment_inside_the_tests_of_a_python_project_is_no_change(plan: Plan) -> None:
+    """Only the C Makefile compiles what is there."""
+    _ignoring(plan, "templates/Makefile")
+    _new(plan, "tests/.venv/include/greenlet.h")
+    (plan.root / "tests/.venv/lib64").symlink_to("include")
+    assert _pending(plan) == _m(BROKEN)
+
+
+@pytest.mark.parametrize("rel", ["src/local", "local", "vendor/local", "src/node_modules"])
+def test_an_ignored_nested_repository_leaves_nothing_out(plan: Plan, rel: str) -> None:
+    """git names the repository, never the sources in it."""
+    _ignoring(plan)
+    _new(plan, f"{rel}/x.h")
+    _git(plan.root / rel, "init", "-q")
+    _drifted(plan, f"{rel}/")
+
+
+@pytest.mark.parametrize(
+    "rel", ["include/local.d", "vendor/local", "local", "src/.venv/local", ".claude/local"]
+)
+def test_an_ignored_link_to_a_directory_leaves_nothing_out(plan: Plan, rel: str) -> None:
+    """Nor the headers behind a link, which any `#include "../vendor/local/x.h"` reads."""
+    _ignoring(plan)
+    (plan.root / rel).parent.mkdir(parents=True, exist_ok=True)
+    (plan.root / rel).symlink_to(plan.root / "docs")
+    _drifted(plan, rel)
+
+
+HARNESS_LINKS = {
+    ".harness/toolkit": ".", ".claude/agents": "agents", ".claude/codex": "codex",
+    ".claude/skills/docs": "skills/docs",
+}  # fmt: skip
+
+
+def _harness_links(plan: Plan, **swapped: Path) -> None:
+    """Machine-local (install.sh), or ignored by a project that does not commit them."""
+    _ignoring(plan)
+    (plan.root / ".git/info/exclude").write_text(".harness/\n.claude/\n")
+    for rel, target in HARNESS_LINKS.items():
+        link = plan.root / rel
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(swapped.get(link.name, TOOLKIT / target))
+
+
+def test_the_links_of_the_harness_are_no_change(plan: Plan) -> None:
+    _harness_links(plan)
+    (plan.root / ".venv").mkdir()
+    (plan.root / ".venv/lib64").symlink_to(plan.root / "docs")
+    assert _pending(plan) == _m(BROKEN)
+
+
+def test_a_harness_link_to_another_place_leaves_nothing_out(plan: Plan) -> None:
+    _harness_links(plan, agents=plan.root / "docs")
+    _drifted(plan, ".claude/agents")
 
 
 def test_a_task_with_no_repair_says_nothing_of_the_tree(plan: Plan) -> None:
@@ -551,3 +648,70 @@ def test_the_phase_gate_does_not_forgive_them(tmp_path: Path) -> None:
     project = _stuck(tmp_path)
     prompt = _prompt(project, tmp_path, "phase", "01")
     assert THIRD.search(prompt) is None, prompt
+
+
+# ── e2e: the same gate on a C project ────────────────────────────────────────
+
+C_STACK = STACK.replace("Python 3.12", "C11")
+C_BROKEN = "tests/acceptance/test_1.1.1.c"
+C_ORACLE = (
+    '#include <assert.h>\n#include <string.h>\n#include "greet.h"\n\n'
+    'int main(void)\n{{\n\tassert(strcmp(greet(), "{word}") == 0);\n\treturn (0);\n}}\n'
+)
+
+
+def _c_spec(sid: str, status: str, depends: str, extra: str = "") -> str:
+    return _spec(sid, status, depends, extra).replace(".py", ".c")
+
+
+def _c_stuck(tmp: Path) -> Installed:
+    """As _stuck, in a C project whose .gitignore also names local.c and local.h."""
+    project = install_project(tmp, "c")
+    ignore = project.root / ".gitignore"
+    ignore.write_text(ignore.read_text() + "local.c\nlocal.h\n")
+    _write(project, "docs/stack.md", C_STACK)
+    _approve(project, "stack_review.md", "STACK_APPROVED", "stack")
+    _write(project, "docs/plan/PLAN.md", "# Project plan\n\n## Vision\nA demo.\n")
+    _write(project, PHASE_FILE, PHASE_MD)
+    _sh(project, "make", "-s", "plan")
+    _approve(project, "roadmap_review.md", "ROADMAP_APPROVED", "roadmap")
+    _approve(project, "phase_review_01.md", "PHASE_APPROVED", "phase", "01")
+    _write(project, f"{PHASE_DIR}/1.1.1-a.md", _c_spec("1.1.1", "done", "none"))
+    _write(project, f"{PHASE_DIR}/1.1.2-b.md", _c_spec("1.1.2", "done", "1.1.1"))
+    _sh(project, "make", "-s", "plan")
+    _approve(project, "task_review_1.1.md", "TASK_APPROVED", "task", "1.1")
+    _sh(project, "git", "checkout", "-qb", "feat/1.1")
+    _write(project, "include/greet.h", "#ifndef GREET_H\n# define GREET_H\n\n"
+           "const char\t*greet(void);\n\n#endif\n")  # fmt: skip
+    _write(project, "src/greet.c", '#include "greet.h"\n\n'
+           'const char\t*greet(void)\n{\n\treturn ("hi");\n}\n')  # fmt: skip
+    _write(project, C_BROKEN, C_ORACLE.format(word="hello"))
+    _write(project, "tests/acceptance/test_1.1.2.c", C_ORACLE.format(word="hi"))
+    for sid in ("1.1.1", "1.1.2"):
+        _verdict(project, f"review_{sid}.md", "APPROVED")
+        _write(project, f"docs/reference/{sid}-s.md", REFERENCE.format(sid=sid))
+        _approve(project, f"plan_review_{sid}.md", "PLAN_APPROVED", sid)
+    _commit(project, "1.1.2 done")
+    migrates = f"- migrates:\n  - {C_BROKEN}\n"
+    _write(project, f"{PHASE_DIR}/1.1.3-c.md", _c_spec("1.1.3", "pending", "1.1.2", migrates))
+    _sh(project, "make", "-s", "plan")
+    return project
+
+
+@pytest.mark.e2e
+@pytest.mark.skipif(shutil.which("gcc") is None, reason="needs gcc")
+def test_a_c_project_forgives_only_without_ignored_sources(tmp_path: Path) -> None:
+    """What the build leaves (.o, .bin) is no change; a source git ignores is one."""
+    project = _c_stuck(tmp_path)
+    prompt = _prompt(project, tmp_path, "task", "1.1")
+    assert (project.root / "src/greet.o").is_file()  # precondition: the build left products
+    assert list((project.root / "tests").rglob("*.bin"))
+    tolerated, rc3, log3 = _third(prompt)
+    assert tolerated == {C_BROKEN}
+    assert rc3 == 0, log3
+
+    _write(project, "src/local.c", "int\tlocal(void);\n\nint\tlocal(void)\n{\n\treturn (1);\n}\n")
+    prompt = _prompt(project, tmp_path, "task", "1.1")
+    assert (project.root / "src/local.o").is_file()  # the Makefile did compile it
+    assert THIRD.search(prompt) is None, prompt
+    assert "src/local.c: differs from the last commit, or git hides it" in prompt

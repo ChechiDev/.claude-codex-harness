@@ -154,7 +154,14 @@ docs/plan/issues/
   every difference against a verified copy.
 - **Repairs of a pending subtask**: a task re-gate's third run leaves out the `migrates:` and the
   `reruns:` of its pending subtasks (`lib/_expect_red.py pending`); `reruns:` does not exist in
-  the issues lane.
+  the issues lane. Nothing is left out while the tree is not the last commit plus the plan and
+  the open subtask's work. A source that git ignores counts as a difference, because the tests
+  can import or compile it: `.py`, `.c`, `.h`, `.inc`, `.def`, `.s`, `.S` anywhere but in
+  `.venv/`, `venv/` and `node_modules/`. In a C project, two more count: a C source in one of
+  those directories under `src/`, `include/` or `tests/`, and an ignored link to a directory
+  (not the harness's own links into the toolkit, nor one inside those directories elsewhere).
+  Build products (`.o`, `.d`, `.a`, binaries) do not count, so a generated header that git
+  ignores blocks and a stale object file does not: run `make clean` if in doubt.
 - **Close**: one commit per `ISS-<n>.<k>`; the last one opens one PR with
   `Closes #<n>`; the claim is dropped once the PR is open.
 - **New issues**: a draft reviewed by Codex (`DRAFT_APPROVED`, sealed) is
