@@ -54,6 +54,13 @@ attempt ledger.
   attempts in a row the gate refuses to launch. Do not try another route around
   it; report the reason it prints and wait.
 
+## Waiting for a check
+
+Never write a wait loop over processes (`pgrep -f` matches its own command line), and never
+ask a subagent for one. A check queues behind a running one by itself; run a long check or
+gate with `run_in_background` and you are woken when it ends. Only to wait for a check that
+somebody else started: `make wait-check`, in the background too.
+
 ## Model routing
 
 Every actor has a default model:

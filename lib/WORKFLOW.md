@@ -150,7 +150,16 @@ authorized (the single `in_progress` leaf's cycle, a close/PR retry, a review ga
 `Wait for the human` = stop and ask, it never stands for the user's OK. A step with
 `[review] max_attempts` failed attempts in a row is refused until the human decides.
 
-### Model routing
+### Waiting for a check
+
+Never write a wait loop over processes: `pgrep -f` matches its own command line, so
+`while pgrep -f "make check"` only ends by timeout. No wait is needed to run a check: it
+queues behind a running one by itself. Run a long check or gate in the background
+(`run_in_background`) and you are woken when it ends. Only to wait for a check that somebody
+else started: `make wait-check`, in the background too (it ends when no check holds the lock, or
+fails after `HARNESS_CHECK_LOCK_TIMEOUT` seconds).
+
+## Model routing
 
 Every actor has a default model, set in its own file. Never change a model without
 asking the user first.

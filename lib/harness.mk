@@ -121,6 +121,16 @@ check:
 	fi; \
 	exit $$rc
 
+# Wait for a check that somebody else started: it ends when nothing holds the check lock.
+# Never a loop over processes: `pgrep -f` matches its own command line. It decides nothing.
+.PHONY: wait-check
+wait-check:
+	@lock="$$(git rev-parse --git-path harness-check.lock)" || exit 2; \
+	command -v flock >/dev/null 2>&1 || { echo "make wait-check: flock not found (install util-linux)" >&2; exit 2; }; \
+	flock -E 75 -w "$(HARNESS_CHECK_LOCK_TIMEOUT)" "$$lock" true; rc=$$?; \
+	if [ $$rc -eq 75 ]; then echo "make wait-check: a check still runs after $(HARNESS_CHECK_LOCK_TIMEOUT)s" >&2; fi; \
+	exit $$rc
+
 # Issues lane (GitHub): queue an issue, claim and start it, draft a new one.
 #   make issue N=14 [PRIORITY=now|next|backlog]   make issue-start N=14   make issue-new
 # N is ASCII digits and PRIORITY one of the three (empty: next). A value that is not
