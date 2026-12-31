@@ -49,6 +49,9 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+if __name__ == "__main__":  # first: see lib/__pycache__
+    sys.pycache_prefix = None
+
 import _config
 import _harness
 import _parallel_interrupt

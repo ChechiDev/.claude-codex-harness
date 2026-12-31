@@ -45,6 +45,9 @@ from collections.abc import Iterator
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
+if __name__ == "__main__":  # first: see lib/__pycache__
+    sys.pycache_prefix = None
+
 TOOLKIT = Path(__file__).resolve().parent.parent
 LOG_NAME = "harness-check.log"
 MAGIC = "harness-green-check-1"

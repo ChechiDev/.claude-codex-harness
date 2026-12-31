@@ -362,13 +362,7 @@ reusable() {
 
 before=""; before_env=""
 if [ "$RECORD" = 1 ]; then
-  # The fingerprint hashes the toolkit's bytecode too, and Python writes a missing .pyc
-  # on first import: one compiled during the check (a cold cache, the first run after a
-  # toolkit update) would void the record, or a later reader would no longer match it.
-  # Compile the toolkit up front so the cache is complete; best effort (read-only: then
-  # no import writes either). It covers this python3 at its default optimisation: the
-  # one the harness scripts run with; another interpreter or -O may still add a .pyc.
-  "${ENVCMD[@]}" python3 -E -s -m compileall -q -l "$HARNESS_DIR" >/dev/null 2>&1 || true
+  # An import during the check cannot move it: lib/ holds no bytecode (lib/__pycache__).
   before="$(fingerprint)" || before=""
   if reusable; then before_env="$(green_seal env)" || before_env=""; fi
 fi

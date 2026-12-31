@@ -1,0 +1,10 @@
+This is a file on purpose, not a directory. Do not delete it.
+
+Python keeps the bytecode of the modules of lib/ in a directory with this name. As it is a
+file, no Python can read or write a .pyc here, whichever way it is started: the harness
+always runs the sources that the fingerprint of a tree hashes, and an import never changes
+that fingerprint. Each script also drops, before it imports another module of lib/, the
+other place the environment may give for that cache (PYTHONPYCACHEPREFIX): it would hold
+code that runs and that no fingerprint sees.
+
+See "Working-tree fingerprint" in docs/architecture.md.

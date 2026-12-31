@@ -43,6 +43,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+if __name__ == "__main__":  # first: see lib/__pycache__
+    sys.pycache_prefix = None
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _harness  # noqa: E402
 import _migrate  # noqa: E402

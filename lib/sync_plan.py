@@ -85,6 +85,9 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+if __name__ == "__main__":  # first: see lib/__pycache__
+    sys.pycache_prefix = None
+
 import _plan_seal
 from _status import say
 
