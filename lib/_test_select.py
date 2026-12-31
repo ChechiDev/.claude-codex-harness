@@ -11,7 +11,9 @@ the PR and a manual commit need the full one.
 The list, file by file:
   - the test of every acceptance criterion of every subtask of the task;
   - the tests that the close commits of its done subtasks touched;
-  - the tests that differ from HEAD now, untracked ones included.
+  - the tests that differ from HEAD now, untracked ones included;
+  - once its own oracle is sealed, the `reruns:` of the subtask itself: the task gate left them
+    out because this subtask repairs them, so its code gate and its close have to run them.
 
 Any doubt means the full suite: a change that is not production code, a note or a plain
 test (configuration, conftest.py, fixtures, tests/support, a deleted test, a file nobody
@@ -471,6 +473,13 @@ def _declared_tests(root: Path, leaf: _harness.Item) -> set[str]:
     return tests
 
 
+def _repaired_tests(root: Path, leaf: _harness.Item) -> set[str]:
+    """Its `reruns:`, once sealed: before its plan gate rewrites the migrated ones, they are red."""
+    if not (root / f"progress/acceptance_{leaf['id']}.sha256").is_file():
+        return set()
+    return {_harness._normalize(str(rel)) for rel in leaf.get("reruns") or []}
+
+
 def _task_leaves(target: str) -> list[_harness.Item]:
     match = RE_SUBTASK.fullmatch(target)
     task = match[1] if match else target
@@ -513,6 +522,8 @@ def selection(root: Path, target: str, without: frozenset[str] = frozenset()) ->
     found = _touched(root, leaves) | _closed(root, leaves, target)
     for leaf in leaves:
         found |= _declared_tests(root, leaf)
+        if leaf["id"] == target:
+            found |= _repaired_tests(root, leaf)
     _check_plain(root, sorted(found))
     files = sorted(found - without)
     if not files:

@@ -152,6 +152,9 @@ docs/plan/issues/
   `PLAN_APPROVED` (`lib/_migrate.py`). A rejected round leaves them rewritten and unsealed:
   the next one checks them assuming only those seals (`migrates:<id>`) and accounts for
   every difference against a verified copy.
+- **Repairs of a pending subtask**: a task re-gate's third run leaves out the `migrates:` and the
+  `reruns:` of its pending subtasks (`lib/_expect_red.py pending`); `reruns:` does not exist in
+  the issues lane.
 - **Close**: one commit per `ISS-<n>.<k>`; the last one opens one PR with
   `Closes #<n>`; the claim is dropped once the PR is open.
 - **New issues**: a draft reviewed by Codex (`DRAFT_APPROVED`, sealed) is

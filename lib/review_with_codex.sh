@@ -261,7 +261,7 @@ run_check_tolerating() {
   local log="$1" target="$2" files="$3" task="${4:-}" label out origin keep=() t f skip args=()
   # The build and test configuration must be what the last approved close committed
   # (the leader cannot commit outside it): a changed or new Makefile, pyproject.toml,
-  # setup.cfg, tox.ini, pytest.ini or conftest.py (git-ignored ones too, and tracked
+  # setup.cfg, tox.ini, [.]pytest.ini, [.]pytest.toml or conftest.py (git-ignored ones too, and tracked
   # ones hidden by index flags) means no third run. Issue #125 (B1-config): except a
   # file in the `files:` of the in-progress subtask, never a conftest.py; the prompt
   # lists it for the reviewer (TOLERATED_CFG).
@@ -1368,9 +1368,37 @@ fi
 # filtered means no third run (fail-closed, the #27 rule applies).
 # Issue #125 (B1): every re-gate (stack, roadmap, phase, task) gets the third run too;
 # its T is the in-progress subtask's own oracle (`_expect_red.py leaf`).
+# A task re-gate adds what a pending subtask of that task will repair (fly-in 3.4.17): the
+# sealed oracles in the `migrates:` and `reruns:` of its spec (`_expect_red.py pending`).
 TOLERATED_CFG=""
+pending_repairs() { python3 "$HARNESS_DIR/_expect_red.py" pending "$ID" 2>/dev/null; }
+# $1 = the lines of pending_repairs, $2 = migrates|reruns: those paths, comma separated.
+repairs_of() { printf '%s\n' "$1" | sed -n "s/^$2://p" | paste -sd, -; }
+# $1 = the lines of pending_repairs. What the reviewer has to do with those files of T.
+pending_rule() {
+  local migrated reruns
+  migrated="$(repairs_of "$1" migrates)"; reruns="$(repairs_of "$1" reruns)"
+  printf '\n%s\n%s' \
+    "Files of T in the pending \`migrates:\` of task $ID: $migrated" \
+    "Files of T in its pending \`reruns:\`: ${reruns:-none}"
+  printf '\n%s' \
+    "They are sealed oracles of done subtasks, unchanged since their seals. The pending subtask" \
+    "that declares them repairs them, and it cannot start before this approval. For them this" \
+    "rule replaces the one above: account for each failure of those files in the counterfactual run," \
+    "and for each test of them that its log does not prove passed (a C test binary stops at its first" \
+    "failure, and make or pytest may stop before the rest: no run after that is no proof); one that" \
+    "passed needs no line. For a migrates: file, name" \
+    "the pending spec and quote what it says is wrong in that test and will change; for a reruns:" \
+    "file, show with file:line that the failing test runs, in a child process, a test of a" \
+    "migrates: file of the same spec, and with the log that this child test is what failed. A" \
+    "failure with any other cause (a defect of the code the spec does not say, a lint, type or" \
+    "import error, a file that does not need the change) blocks: request changes. So does any" \
+    "failure of the counterfactual run that neither this rule nor the one above explains, whatever" \
+    "the third run says: that one has no coverage threshold, so a coverage failure in the log of the" \
+    "counterfactual run blocks too."
+}
 third_run_step() {
-  local iid="$1" target="$2" files rc log mode="issue mode" why
+  local iid="$1" target="$2" files rc log mode="issue mode" why repairs="" stay=""
   why="a test of its own in-progress subtask's sealed oracle (red by design while it is built,
 or one its re-plan must fix (a defect of the test) or remove or move to another subtask (a
 criterion an approved spec changed or reassigned)), a migrated oracle,
@@ -1394,7 +1422,17 @@ rewrites it), or of the sealed one as its rejected re-plan left it"
       "(ineligible migrates: entries, or paths the gate cannot exclude exactly):" "$(printf '%s\n' "$files" | sed 's/^/  - /')"
     return 0
   fi
-  [ "$rc" -eq 0 ] && [ -n "$files" ] || return 0
+  [ "$rc" -eq 0 ] || return 0
+  if [ "$PHASE" = "task" ]; then
+    repairs="$(pending_repairs)" || repairs=""
+    stay="$(python3 "$HARNESS_DIR/_expect_red.py" pending "$ID" 2>&1 >/dev/null)" || stay=""
+    [ -z "$stay" ] || printf '\n%s\n%s' \
+      "Not all that the pending subtasks declare in migrates: or reruns: was left out, because:" \
+      "$(printf '%s\n' "$stay" | sed 's/^/  - /')"
+    files="$(printf '%s\n%s\n' "$files" "$(printf '%s\n' "$repairs" | sed 's/^[a-z]*://')" |
+      sed '/^$/d' | LC_ALL=C sort -u)"
+  fi
+  [ -n "$files" ] || return 0
   log="$(new_log "$PHASE-expect-red")"
   run_check_tolerating "$log" "$target" "$files" "$SUBSET"; rc=$?
   if [ "$rc" -eq 99 ]; then
@@ -1420,6 +1458,12 @@ rewrites it), or of the sealed one as its rejected re-plan left it"
     "(read each file and the subtask's changes; see your role's in-progress re-gate rule);" \
     "list T, the first run's FAIL lines and that per-file accounting." \
     "Each test of T may fail only as $why; anything else blocks."
+  [ -n "$repairs" ] || return 0
+  pending_rule "$repairs"
+  # The run vouches only for the sealed bytes: they must still be there at the end.
+  [ "$(pending_repairs)" = "$repairs" ] || printf '\n%s' \
+    "One of those files, or the tree around them, changed while the checks were running, so" \
+    "the third run does not count, whatever its exit code. The red check blocks: request changes."
 }
 # What a partial check is, for the reader of its log (tiered suite).
 PARTIAL_STEP=""

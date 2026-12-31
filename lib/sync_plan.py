@@ -57,7 +57,9 @@ is a floor. Without them the subtask reviews and launches exactly as before.
 
 Issue header (docs/plan/issues/ISS-14-parse-config-flags.md); its specs use the
 subtask format above with ids ISS-14.1, ISS-14.2… and an optional `migrates:` list
-of sealed acceptance tests they rewrite:
+of sealed acceptance tests they rewrite (a task's specs may have it too, and then an
+optional `reruns:` list: sealed acceptance tests of done subtasks that run one of those in
+a child process, are red because of it and do not change):
 
   # ISS-14 Replace parse_config bit mask
   - issue: https://github.com/<owner>/<repo>/issues/14
@@ -113,7 +115,7 @@ RE_AC = re.compile(r"^\s+-\s+(AC\d+)\s*\|\s*(.*?)\s*\|\s*(.*?)\s*$")
 RE_ITEM = re.compile(r"^\s+-\s+(\S.*)$")
 VALID_STATUS = ("pending", "in_progress", "done", "blocked", "baseline")
 COMPLETE = ("done", "baseline")
-LIST_KEYS = ("files", "acceptance", "migrates")
+LIST_KEYS = ("files", "acceptance", "migrates", "reruns")
 ISSUE_TYPES = ("fix", "refactor", "feat", "docs")
 PRIORITIES = ("now", "next", "backlog")
 
@@ -153,6 +155,25 @@ def _meta(body: Iterable[str]) -> Item:
         else:
             meta[block].append(raw)
     return meta
+
+
+def _reruns_errors(sid: str, reruns: list[str], migrates: list[str]) -> list[str]:
+    """What is wrong with the `reruns:` of a spec: nothing when it declares none."""
+    errors = [
+        f"{sid}: reruns '{rel}' is not an acceptance test path"
+        for rel in reruns
+        if not RE_ACCEPTANCE_PATH.match(rel)
+    ]
+    errors += [
+        f"{sid}: reruns '{rel}' is in migrates: too (a file is rewritten or only runs one that is)"
+        for rel in reruns
+        if rel in migrates
+    ]
+    if reruns and not migrates:
+        errors.append(f"{sid}: reruns: without migrates: (it lists what runs a migrated test)")
+    if reruns and sid.startswith("ISS-"):
+        errors.append(f"{sid}: reruns: is only for the subtasks of a task")
+    return errors
 
 
 def _files(lines: list[str]) -> list[str]:
@@ -300,6 +321,11 @@ class PlanParser:
             found = head.group(1) if head else "none"
             self.errors.append(f"{path.name}: heading id {found} does not match the file name")
             return None
+        metas = [m for m in map(RE_META.match, sections[0][1]) if m]
+        headers = [m[2] for m in metas if m[1].lower() == "reruns"]
+        if headers not in ([], [""]):  # else some of its paths would be lost in silence
+            self.errors.append(f"{sid}: reruns: goes once, with its paths in a list below it")
+            return None
         meta = _meta(sections[0][1])
         status = str(meta.get("status", "pending")).strip().lower().replace(" ", "_")
         if status not in VALID_STATUS:
@@ -320,6 +346,10 @@ class PlanParser:
                 self.errors.append(f"{sid}: migrates '{rel}' is not an acceptance test path")
         if migrates:  # only when declared: specs without it keep their previous output
             sub["migrates"] = migrates
+        reruns = _files(meta.get("reruns", []))
+        self.errors += _reruns_errors(sid, reruns, migrates)
+        if reruns:  # only when declared, as migrates:
+            sub["reruns"] = reruns
         return sub
 
     # ── issues lane ──────────────────────────────────────────────────────────
