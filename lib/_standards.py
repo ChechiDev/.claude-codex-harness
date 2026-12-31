@@ -79,6 +79,7 @@ def load_index(path: Path = INDEX) -> dict[str, Pack]:
         raise IndexFormatError(f"{path} is unreadable: {exc}") from exc
     index = {name: _pack(name, table) for name, table in data.items()}
     _unique_names(index)
+    _not_skills(index, path.parent.parent / "skills")
     return index
 
 
@@ -147,6 +148,12 @@ def _unique_names(index: Mapping[str, Pack]) -> None:
             if old in seen:
                 raise IndexFormatError(f"pack {pack.name!r}: the former name {old!r} is taken")
             seen.add(old)
+
+
+def _not_skills(index: Mapping[str, Pack], skills: Path) -> None:
+    """The user's skill always wins: both would be the same link in .claude/skills."""
+    if taken := [name for name in index if (skills / name).exists()]:
+        raise IndexFormatError(f"pack {taken[0]!r}: the toolkit's skills/ has that name")
 
 
 # ── the standards of a subtask ───────────────────────────────────────────────

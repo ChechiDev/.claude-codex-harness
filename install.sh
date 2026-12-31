@@ -20,6 +20,9 @@
 #   <target>/.claude/skills        -> ../.harness/toolkit/skills
 #   <target>/.claude/settings.json -> ../.harness/toolkit/settings.json
 #   <target>/harness               -> .harness/toolkit/lib
+# If the target's harness.toml already chooses packs ([standards]), .claude/skills is a
+# folder with one link per skill and per pack, and each pack has a generated notice in
+# .claude/rules/ (lib/_skill_links.py). An existing single link is not converted.
 # --link (make harness-link) links one clone on this machine: the anchor and any link
 # git does not track, kept out of git; nothing else (lib/_upgrade.py link). A project
 # whose links were versioned with absolute paths (installed before) moves to this
@@ -265,13 +268,15 @@ SETUP_BRANCH="chore/project-setup"
 GIT_KEPT=0
 INNER=0; [ "$TOP" = "$DEST_REAL" ] || INNER=1
 exclude_symlinks() {  # machine-local links: kept out of a shared repo, locally only
-  local rel="${DEST_REAL#"$TOP"}" file entry
+  local rel="${DEST_REAL#"$TOP"}" file entry entries
   file="$(git -C "$DEST" rev-parse --git-path info/exclude)"
   case "$file" in /*) ;; *) file="$DEST_REAL/$file" ;; esac
   mkdir -p "$(dirname "$file")"; touch "$file"
-  for entry in .claude/agents .claude/codex .claude/skills .claude/settings.json harness .harness/toolkit; do
+  entries="$(python3 "$TOOLKIT/lib/_upgrade.py" local-entries "$DEST")"
+  for entry in $entries; do
     grep -qxF -- "$rel/$entry" "$file" || printf '%s\n' "$rel/$entry" >> "$file"
   done
+  python3 "$TOOLKIT/lib/_upgrade.py" unshared "$DEST"
 }
 git_identity() {  # name + email from env or config; never guessed
   local name="${GIT_AUTHOR_NAME:-$(git -C "$DEST" config user.name || true)}"
@@ -298,6 +303,7 @@ else
   if git -C "$DEST" commit -q -m "chore: install harness"; then
     git -C "$DEST" switch -q -c "$SETUP_BRANCH"
     row "$GREEN" "[git]" "root commit on main · on $SETUP_BRANCH"
+    python3 "$TOOLKIT/lib/_upgrade.py" unshared "$DEST"
   else
     row "$ORANGE" "[git]" "git commit failed: root commit skipped"
   fi

@@ -122,13 +122,15 @@ def test_real_file_instead_of_link_warns(ready: Project, rel: str) -> None:
     assert res.returncode == rc
 
 
-def test_per_skill_shape_warns_not_checkable(ready: Project) -> None:
+def test_per_skill_shape_is_checked_without_failing(ready: Project) -> None:
     rc = _baseline_rc(ready)
     (ready.root / ".claude/skills").unlink()
     (ready.root / ".claude/skills/docs").mkdir(parents=True)
     res = _integrity(ready)
-    hits = _warns(res.stdout, "T2-S")
-    assert len(hits) == 1, res.stdout
+    hits = _warns(res.stdout, ".claude/skills")
+    assert len(hits) == 2, res.stdout
+    assert "not a link: docs; move it away" in hits[0]
+    assert "missing: github, implement, py-init" in hits[1]
     assert "Traceback" not in res.stderr
     assert res.returncode == rc
 
