@@ -3,14 +3,22 @@
 
 The toolkit's packs/index.toml describes each pack (format in its header). The
 selection is read by `_config.load_standards` alone; this module compares it with the
-index. Nothing here runs for a project without `[standards]`.
+index and is the only one that says which standards some files get (`resolve`).
+
+The py-* skills of PY_SKILLS go with every .py, in any project and without being chosen
+(D10): the packs only add to them.
 
 Usage: python3 _standards.py check
-  the `make check` rules. Without [standards] it prints nothing and the index is not
-  read. A name the index does not have is a WARN with its fix, and so is an index that
-  cannot be read (a fault of the toolkit, not of the project). Exit 1 only for a
-  malformed [standards]. A harness.toml that cannot be read at all is left to the
-  checks that already report it.
+         the `make check` rules. Without [standards] it prints nothing and the index is
+         not read. A name the index does not have is a WARN with its fix, and so is an
+         index that cannot be read (a fault of the toolkit, not of the project). Exit 1
+         only for a malformed [standards]. A harness.toml that cannot be read at all is
+         left to the checks that already report it.
+       python3 _standards.py for <N.M.K|ISS-n.k>
+         the names of the standards whose globs match the `files:` of the subtask, one
+         per line: the chosen packs in their order, then the py-* skills. Nothing when
+         none applies. It never prints a partial list: an unknown subtask, a chosen name
+         without a pack or a file it cannot read is a [FAIL] on stderr and exit 1.
 """
 
 from __future__ import annotations
@@ -18,7 +26,7 @@ from __future__ import annotations
 import difflib
 import sys
 import tomllib
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -27,16 +35,27 @@ if __name__ == "__main__":  # first: see lib/__pycache__
     sys.pycache_prefix = None
 
 import _config
+import _harness
+import _session_launch
 from _status import say
 
 INDEX = Path(__file__).resolve().parent.parent / "packs" / "index.toml"
 GATES = ("plan", "code")  # the gates whose reviewer can get a pack
 REQUIRED_KEYS = frozenset({"summary", "globs", "gates", "size"})
 PACK_KEYS = REQUIRED_KEYS | {"formerly"}
+# The user's skills that say how Python is written. All four go with any .py: its path does
+# not tell whether it needs types or validation, and its unit tests are not in `files:`.
+# Not py-init: it creates projects.
+PY_SKILLS = ("py-style", "py-typing", "py-pydantic", "py-pytest")
+PY_GLOBS = ("**/*.py",)
 
 
 class IndexFormatError(ValueError):
     """packs/index.toml is missing, unreadable or malformed."""
+
+
+class ResolveError(ValueError):
+    """The standards of a subtask cannot be known; the message says what to fix."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,6 +149,74 @@ def _unique_names(index: Mapping[str, Pack]) -> None:
             seen.add(old)
 
 
+# ── the standards of a subtask ───────────────────────────────────────────────
+
+
+def resolve(root: Path, files: Iterable[str], index_path: Path = INDEX) -> tuple[str, ...]:
+    """The names of the standards that apply to `files`: the chosen packs in their order,
+    then the py-* skills. The index is read only if the project chose some pack. Raises
+    ResolveError, IndexFormatError or ConfigError: never a partial list."""
+    paths = [_project_path(rel) for rel in files]
+    packs = [pack.name for pack in _chosen(root, index_path) if _applies(pack.globs, paths)]
+    return (*packs, *(PY_SKILLS if _applies(PY_GLOBS, paths) else ()))
+
+
+def _project_path(rel: str) -> str:
+    try:
+        return _session_launch._normalize(rel)
+    except ValueError as exc:
+        raise ResolveError(str(exc)) from exc
+
+
+def _chosen(root: Path, index_path: Path) -> list[Pack]:
+    names = _config.load_standards(root)
+    if not names:
+        return []
+    index = load_index(index_path)
+    if unknown := [unknown_warning(name, index) for name in names if name not in index]:
+        raise ResolveError("; ".join(unknown))
+    return [index[name] for name in names]
+
+
+def _applies(globs: Sequence[str], paths: Sequence[str]) -> bool:
+    """Some file matches some glob. The file itself, unlike `_session_launch.matches`: a
+    folder called next.js does not make its README JavaScript."""
+    regexes = [_session_launch._glob_regex(glob) for glob in globs]
+    return any(regex.fullmatch(path) for regex in regexes for path in paths)
+
+
+def subtask_files(item_id: str) -> list[str]:
+    """The `files:` of a subtask of either lane, from the feature_list.json of the cwd."""
+    leaf = next((leaf for leaf in _leaves() if leaf["id"] == item_id), None)
+    if leaf is None:
+        raise ResolveError(f"unknown subtask {item_id!r} (N.M.K or ISS-n.k of docs/plan/)")
+    files = leaf["files"]
+    if not isinstance(files, list) or not all(isinstance(rel, str) for rel in files):
+        raise ResolveError(f"its files: in {_harness.FEATURES_FILE} are not a list; run make plan")
+    return files
+
+
+def _leaves() -> list[_harness.Item]:
+    try:
+        return _harness.leaves()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        # The last three: valid JSON that is not a plan.
+        raise ResolveError(
+            f"{_harness.FEATURES_FILE} is unreadable ({exc!r}); run make plan"
+        ) from exc
+
+
+def print_for(root: Path, item_id: str) -> int:
+    try:
+        names = resolve(root, subtask_files(item_id))
+    except (ResolveError, IndexFormatError, _config.ConfigError) as exc:
+        say("FAIL", f"standards of {item_id}: {exc}", sys.stderr)
+        return 1
+    for name in names:
+        print(name)
+    return 0
+
+
 # ── make check ───────────────────────────────────────────────────────────────
 
 
@@ -191,10 +278,13 @@ def check(root: Path, index_path: Path = INDEX) -> int:
 
 
 def main(argv: list[str]) -> int:
-    if argv != ["check"]:
-        print("usage: _standards.py check", file=sys.stderr)
-        return 2
-    return check(Path.cwd())
+    match argv:
+        case ["check"]:
+            return check(Path.cwd())
+        case ["for", item_id]:
+            return print_for(Path.cwd(), item_id)
+    print("usage: _standards.py check | for <N.M.K|ISS-n.k>", file=sys.stderr)
+    return 2
 
 
 if __name__ == "__main__":

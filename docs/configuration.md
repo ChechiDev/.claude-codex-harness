@@ -415,6 +415,17 @@ With the section, `make check` prints a `Standards` block:
 If the toolkit's own index cannot be read, it is a `[WARN]`. An invalid `[standards]`
 does not stop the hooks. Without `[standards]` the output of `make check` does not change.
 
+`python3 harness/_standards.py for <N.M.K>` (or `ISS-<n>.<k>`) prints the standards of a
+subtask, one name per line:
+
+- the chosen packs whose globs match one of its `files:`;
+- with any `.py` in its `files:`, `py-style`, `py-typing`, `py-pydantic` and `py-pytest`,
+  chosen or not and also without `[standards]`.
+
+It prints nothing when none applies. If a chosen name has no pack, or `[standards]`, the
+index or the plan is wrong, it prints no list: `[FAIL]` with the reason and exit 1. **No
+agent or gate uses it yet.**
+
 ## GitHub Project mirror (`harness.toml` `[project]`)
 
 Opt-in. `make project-sync` mirrors the plan into a GitHub Project (Projects v2):
