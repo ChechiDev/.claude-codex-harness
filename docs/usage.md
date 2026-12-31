@@ -150,7 +150,7 @@ description, `## Context` with real paths), then runs:
 | Produces | Check before approving |
 |----------|------------------------|
 | `progress/task_review_1.1.md` (`TASK_APPROVED`) | every file the code needs is in `files:` (a missing one blocks the implementer later) |
-| `progress/plan_task_1.1.sha256` | acceptance criteria are concrete examples, not prose |
+| `progress/plan_task_1.1.sha256` | acceptance criteria are concrete examples, not prose, and none fixes the default value of a setting you can change (unless the spec says that value is the requirement) |
 | `progress/task_migrations_1.1.json` (only with `migrates:`) | each listed oracle is a done subtask's criterion this task must change, and the spec says why |
 
 **Changing a done subtask's oracle** (issue #149). When an approved change makes

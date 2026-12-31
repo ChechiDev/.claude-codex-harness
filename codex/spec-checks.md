@@ -1,7 +1,7 @@
 # Codex review: the checks of a subtask spec
 
-Read by the `phase` mode (when the phase has subtask specs), the `task` mode and the
-`issue` mode, for every subtask spec they review; their mode file adds its own checks.
+Read by the `phase` (when it has subtask specs), `task` and `issue` modes, for every
+subtask spec they review; their mode file adds its own checks.
 An issue subtask has the id `ISS-<n>.<k>` where these say `N.M.K`.
 
 ## Subtask checks
@@ -20,7 +20,7 @@ An issue subtask has the id `ISS-<n>.<k>` where these say `N.M.K`.
   `depends` form no cycles and follow the layers.
 - **Acceptance**: every subtask has observable criteria, one test path each
   (`tests/acceptance/test_<id>.<ext>`); no criterion that only an
-  implementation detail could check.
+  implementation detail could check, or that pins a default (Tunables in `reviewer.md`).
 - `plain:`, `done_when:`, `try_it:`: optional, but never false.
 - **Baseline** (`phase` and `task` modes; `status: baseline`: work that existed before the harness; it
   will skip the plan, code and doc gates, so this is its only review): read the

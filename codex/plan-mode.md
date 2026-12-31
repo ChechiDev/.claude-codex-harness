@@ -44,6 +44,8 @@ You do **two things**:
    observable behavior (the public API only, in C). These tests are the oracle;
    Claude cannot edit them. Leave them **red**. In Python they follow the code rules
    of `code-mode.md` (imports at the top of the module, one `try` per function).
+   Never pin a tunable's default (Tunables in `reviewer.md`); a criterion that asks for
+   it → `CHANGES_REQUESTED`, the spec changes first.
 
    Acceptance tests may already pass only when the spec declares
    `Structural refactor (no behaviour change)` or

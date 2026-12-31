@@ -29,6 +29,9 @@ leader owns the branch and `in_progress`; Codex sets `done` and commits at close
   READ-ONLY. Never edit it.** It is your external target: it must pass. If you
   think it is wrong, **stop** and report a blocker in `progress/current.md`.
 - `tests/unit/` — **yours**. Inner TDD: red unit test → implement → refactor.
+  Never pin the default of a setting the user can change: a test sets the
+  values it needs itself, and the setting's own test sets two distinct ones and checks
+  each is obeyed (unless the spec says the value itself is the requirement).
 
 ## Standards (always active)
 
