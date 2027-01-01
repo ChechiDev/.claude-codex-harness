@@ -1286,16 +1286,15 @@ esac
 # Standards (Track 2, _standards.py): the paths of the ones the files: of this subtask get.
 # The role already asks for the py-* in Python: the same ones, so they are read once. Fails
 # closed on a wrong selection; over a size limit it warns and hands them all.
-STANDARDS_STEP=""
+STANDARDS_STEP=""; STANDARDS_PATHS=""
 case "$PHASE" in plan|code)
-  _PATHS="$(python3 "$HARNESS_DIR/_standards.py" gate "$PHASE" "$ID")" || exit 1
-  [ -z "$_PATHS" ] || STANDARDS_STEP="
+  STANDARDS_PATHS="$(python3 "$HARNESS_DIR/_standards.py" gate "$PHASE" "$ID")" || exit 1
+  [ -z "$STANDARDS_PATHS" ] || STANDARDS_STEP="
 
 Standards of this subtask, chosen by its files: read each file once, at this exact path, and
 apply it as authoritative on top of your role. A py-* listed here is the skill of that name
 that your role asks for: do not look for it nor open another copy.
-$(printf '%s\n' "$_PATHS" | sed 's/^/  - /')"
-  unset _PATHS ;;
+$(printf '%s\n' "$STANDARDS_PATHS" | sed 's/^/  - /')" ;;
 esac
 
 # What this gate reviews, and where its verdict goes.
@@ -1370,6 +1369,19 @@ else
   [ "$PHASE" != "task-close" ] || close_red_note "$ID" "$CHECK_RC" "$CHECK_LOG" "$CLOSE_HEAD"
 fi
 [ "$PHASE" != "code" ] || code_gate_record "$ID" "$CHECK_RC" "$CHECK_LOG"
+# The record has the standards of now; the prompt, the ones of before the check. An approval
+# must not be bound to a list that Codex was not given.
+standards_unchanged() {
+  local now
+  now="$(python3 "$HARNESS_DIR/_standards.py" gate code "$ID" 2>/dev/null)" &&
+    [ "$now" = "$STANDARDS_PATHS" ]
+}
+if [ "$PHASE" = "code" ] && ! standards_unchanged; then
+  fail "the standards of $ID changed while the check ran: the code review was not launched." \
+    "Run the code gate again: ./harness/review_with_codex.sh code $ID" >&2
+  [ "$MODE_EXEC" != "auto" ] || attempt_end code "$ID" fail "the standards changed during the check"
+  exit 1
+fi
 # Red evidence (issue #65, I4b, WARN): the code gate needs the plan gate's record of the
 # oracle collected and failing, with the oracle and selection inputs unchanged since.
 [ "$PHASE" != "code" ] || python3 "$HARNESS_DIR/_oracle.py" red-check "$ID" || true
