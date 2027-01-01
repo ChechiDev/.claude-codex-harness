@@ -1,6 +1,6 @@
 ---
 name: implement
-description: "Claude only: Trigger: implement subtask, start implementation, code, subtask N.M.K. Implementation loop: read the subtask, test-first, code, verify, write the impl report."
+description: "Claude only: Trigger: implement subtask, start implementation, code, subtask N.M.K, ISS-n.k. Load it with the Skill tool BEFORE any other action on a subtask, also as the harness implementer agent: this is the loop its instructions tell it to follow. Implementation loop: read the subtask, load its standards, test-first, code, verify, write the impl report."
 license: Apache-2.0
 metadata:
   author: "chechidev"
@@ -11,14 +11,16 @@ metadata:
 
 > **Harness projects:** when the project has `harness/WORKFLOW.md`, the harness
 > `implementer` agent and `harness/WORKFLOW.md` rule; this skill only applies to
-> projects without the harness. On any conflict, the harness wins.
+> projects without the harness. On any conflict, the harness wins. Loading the standards
+> (step 2 of the loop) and naming them under `## Standards` of the report (step 6) are done
+> also in harness projects: the implementer always does both.
 
 Claude only. Load when receiving a subtask `N.M.K` to implement from the leader.
 An issue subtask `ISS-<n>.<k>` (issues lane) follows the same loop: read `N.M.K` as
 `ISS-<n>.<k>` and `docs/plan/phase-NN-<slug>/` as `docs/plan/issues/ISS-<n>-<slug>/`.
 
 Standards: the project's `docs/conventions.md` and `docs/architecture.md` (authoritative).
-Python projects also load `py-pytest`, `py-style`, `py-pydantic`, `py-typing`;
+The skills with the standards of the subtask's files are loaded in step 2 of the loop;
 C projects follow the C conventions (C11, warning-clean compile, explicit error/ownership).
 
 ## Hard Rules
@@ -41,10 +43,21 @@ C projects follow the C conventions (C11, warning-clean compile, explicit error/
 
 1. **Read the subtask spec** `docs/plan/phase-NN-<slug>/<N.M.K>-<slug>.md`: its `files:`,
    `depends`, `acceptance:` and `## Description`, plus `tests/acceptance/test_<N.M.K>.*`.
-2. **Write the unit test** in `tests/unit/` and run it: it must **fail**. If it already
+2. **Load the standards**: write no file, tests included, until this is done (the reason of a
+   `blocked` in `progress/current.md` is the exception). In a project
+   with `harness/` run `python3 harness/_standards.py for <N.M.K>` as a command of its own (in
+   a longer one its output gets lost): it prints the skills that apply to the subtask's
+   `files:`, one name per line. Load every one with the Skill tool, then follow them.
+   - It prints nothing → no standard applies: go on.
+   - It fails (`[FAIL]`) → stop, report `blocked` with its message, which says the fix.
+   - The Skill tool does not have one of the names → go on without it and say so in the report.
+
+   Without `harness/`: in a Python project load `py-pytest`, `py-style`, `py-pydantic`,
+   `py-typing`.
+3. **Write the unit test** in `tests/unit/` and run it: it must **fail**. If it already
    passes, the behavior exists → stop, report `blocked`.
-3. **Implement** in the declared `files:` only.
-4. **Verify**: `make verify` (lint + type + tests: acceptance and unit). Without `TEST_FILES`
+4. **Implement** in the declared `files:` only.
+5. **Verify**: `make verify` (lint + type + tests: acceptance and unit). Without `TEST_FILES`
    in the `Makefile` only; a tiered suite has the rule below. Fix until green; refactor while
    green.
 
@@ -52,9 +65,11 @@ C projects follow the C conventions (C11, warning-clean compile, explicit error/
    harness/run_check.sh --subset <N.M.K>` (lint and types whole, the tests of the task and the
    touched ones). You never run `make test`, `make verify`, `make check` or pytest without naming
    test files, whatever another document or the brief says.
-5. **Report**: write `progress/impl_<N.M.K>.md` with the files touched, the decisions
-   taken (non-obvious choices, discarded alternatives) and the real output of step 4.
-6. **Reply** to the leader with the Output Format and return control.
+6. **Report**: write `progress/impl_<N.M.K>.md` with the files touched, the decisions
+   taken (non-obvious choices, discarded alternatives) and the real output of step 5. Under
+   `## Standards`, name the skills loaded in step 2 (`none` if no one applied) and any that
+   could not be loaded.
+7. **Reply** to the leader with the Output Format and return control.
 
 ## Output Format
 
@@ -75,7 +90,7 @@ Never return the diff in chat.
 Write the reason in `progress/current.md` and reply `blocked` when:
 - The spec is ambiguous and cannot be resolved from the subtask text alone.
 - Implementing it requires files not listed in `files:`.
-- An acceptance test looks wrong, or the check of step 4 fails for an out-of-scope reason.
+- An acceptance test looks wrong, or the check of step 5 fails for an out-of-scope reason.
 - A dependency (another subtask) is not yet `done`.
 
 Never guess. Never expand scope.

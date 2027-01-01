@@ -40,6 +40,10 @@
 # (lib/workflow_sync.sh) keeps it equal to lib/WORKFLOW.md. Only where CLAUDE.md imports
 # it: a project installed before it changes nothing until --migrate.
 #
+# LOCAL SETTINGS (this machine only, out of git): .claude/settings.local.json gets two
+# Read(...) rules, this toolkit's skills/ and packs/, after what it has, and they are shown
+# (lib/_read_rules.py). --link adds them too.
+#
 # GENERATED (never copied): feature_list.json is produced from docs/plan/.
 #
 # CHANGELOG (docs/design/releases.md): a new install (the harness never installed
@@ -246,7 +250,8 @@ fi
 # A new install ignores the synced copy here; an existing project's .gitignore is not
 # edited for it (parallel-start refuses a worktree that changes): sync-workflow uses
 # .git/info/exclude there.
-[ "$FRESH" -eq 1 ] && IGNORES+=(.harness/WORKFLOW.md)
+# The local settings have this machine's path to the toolkit (below): the same.
+[ "$FRESH" -eq 1 ] && IGNORES+=(.harness/WORKFLOW.md .claude/settings.local.json)
 touch "$DEST/.gitignore"
 # A last line without its newline would swallow the first appended entry.
 [ -s "$DEST/.gitignore" ] && [ -n "$(tail -c 1 "$DEST/.gitignore")" ] && printf '\n' >> "$DEST/.gitignore"
@@ -303,6 +308,9 @@ if ! (cd "$DEST" && git check-ignore -q .harness/toolkit); then
   row "$RED" "[FAIL]" ".harness/toolkit is not ignored by git (an ignore rule re-includes it): drop that rule, then re-run"
   exit 1
 fi
+# Claude may read, never write, the toolkit's skills and packs. Once there is a repository,
+# and before the root commit: the file has this machine's path, and git must ignore it.
+python3 "$TOOLKIT/lib/_upgrade.py" allow-reading "$DEST"
 if git -C "$DEST" rev-parse -q --verify HEAD >/dev/null; then
   GIT_KEPT=1
   exclude_symlinks
@@ -314,7 +322,15 @@ elif ! git_identity; then
   row "$ORANGE" "[git]" "no git identity (user.name/user.email): root commit skipped"
 else
   git -C "$DEST" symbolic-ref HEAD refs/heads/main
-  git -C "$DEST" add -A
+  # Never the local settings nor what a killed write left of them, whatever the ignore rules
+  # say: this machine's path, and secrets. (git refuses to exclude what it already ignores.)
+  ADD=(.)
+  LOCAL_FILES=(.claude/settings.local.json .claude/.settings.local.json.tmp)
+  for f in "${LOCAL_FILES[@]}"; do
+    if [ -e "$DEST/$f" ] && ! git -C "$DEST" check-ignore -q -- "$f"; then ADD+=(":(exclude)$f"); fi
+  done
+  git -C "$DEST" add -A -- "${ADD[@]}"
+  git -C "$DEST" rm -qf --cached --ignore-unmatch -- "${LOCAL_FILES[@]}"  # staged before
   if git -C "$DEST" commit -q -m "chore: install harness"; then
     git -C "$DEST" switch -q -c "$SETUP_BRANCH"
     row "$GREEN" "[git]" "root commit on main · on $SETUP_BRANCH"

@@ -428,6 +428,20 @@ yet. The `py-*` skills are not packs and are not listed here.
 - **A skill added to the toolkit later** needs `make harness-link` once (with the single
   link it appeared by itself); `make check` says so.
 - Claude cannot write the links nor the notices (hooks and `settings.json`).
+- **In a subtask,** the implementer asks `harness/_standards.py for <id>` which standards
+  its `files:` get, loads them with the Skill tool before writing (the four `py-*` too, about
+  9k tokens, if it has a `.py`) and names them in `progress/impl_<id>.md`.
+
+**Reading their files.** Claude Code opens a file through a link only if the path asked for
+and the real one are both allowed. `settings.json` allows the first: `.claude/skills/` of the
+project and `~/.claude/skills/`, where Claude Code announces a skill that is in both. The second is this machine's path to the toolkit, so
+`install.sh` and `make harness-link` add it to `.claude/settings.local.json`: two `Read(...)`
+rules, for `skills/` and `packs/`, shown before they are written and after what the file has.
+They only allow reading. The file stays out of git; if git tracks it, or it cannot be
+understood, it is left as it is with a `[WARN]` that says the rules. A clone linked before
+this gets them with `make harness-link`; until then `make check` warns. Without them the
+skills load all the same: only their `assets/` cannot be read. Claude Code ignores the rules
+of `settings.json` in a folder you have not trusted.
 
 ### From the single link to one link each
 

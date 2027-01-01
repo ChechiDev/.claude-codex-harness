@@ -63,6 +63,7 @@ import _parallel_guard
 import _parallel_ledger
 import _plan_seal
 import _pywrites
+import _read_rules
 import _releases
 import _seal_required
 import _shell
@@ -128,7 +129,7 @@ RE_CODEX_OWNED = re.compile(
 # (links NOT followed). A fixed list, whatever harness.toml chooses: .claude/skills covers
 # the links of a project with one per skill. The notices of its packs go by their name
 # (NOTICES, _skill_links.is_notice).
-HARNESS_ENTRIES = (*_upgrade.LINKS, _upgrade.ANCHOR, ".claude/settings.local.json")
+HARNESS_ENTRIES = (*_upgrade.LINKS, _upgrade.ANCHOR, _read_rules.LOCAL)
 NOTICES = f"{_skill_links.RULES}/{_skill_links.NOTICE_PREFIX}"  # + <pack>.md
 HARNESS_GLOBAL = ("skills", "CLAUDE.md")  # machine-level links under $CLAUDE_HOME
 TOOLKIT = _upgrade.TOOLKIT  # the checkout that supplies the running guard
@@ -4184,6 +4185,29 @@ def _local_settings_warnings() -> list[str]:
     return []
 
 
+def _read_rules_warnings() -> list[str]:
+    """Claude needs this machine's path to read the files of the skills through their links.
+    Only where the harness is installed; Claude Code also reads the file of the main
+    checkout from a worktree."""
+    if not (ROOT / _skill_links.SKILLS).exists():
+        return []
+    common = _git_out("rev-parse", "--path-format=absolute", "--git-common-dir")
+    clones = [ROOT, *([Path(common.strip()).parent] if common else [])]
+    if any(_has_read_rules(clone) for clone in clones):
+        return []
+    return [
+        f"{_read_rules.LOCAL}: Claude cannot read the files of the toolkit's skills here: "
+        "run make harness-link"
+    ]
+
+
+def _has_read_rules(clone: Path) -> bool:
+    try:
+        return not _read_rules.missing(clone, TOOLKIT)
+    except _read_rules.LocalSettingsError:
+        return False
+
+
 def _templates_record_warnings() -> list[str]:
     path = ROOT / _upgrade.RECORD
     if not os.path.lexists(path):
@@ -4201,7 +4225,8 @@ def check_harness_state() -> int:
     """Links, local settings and templates record (I3a): WARN only (plan 0.5), but for a
     link that would give Claude instructions from outside the toolkit's skills."""
     warnings, refusals = _link_findings()
-    for msg in warnings + _local_settings_warnings() + _templates_record_warnings():
+    warnings += _local_settings_warnings() + _read_rules_warnings()
+    for msg in warnings + _templates_record_warnings():
         say("WARN", msg)
     for msg in refusals:
         say("FAIL", msg)
