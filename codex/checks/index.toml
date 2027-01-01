@@ -1,0 +1,30 @@
+# Checks: what Codex reviews or asks to be tested. A project gets the base ones without
+# doing anything and adjusts the rest in its harness.toml:
+#
+#   [checks]
+#   use = ["fuzz"]                      # on top of the base ones
+#   off = ["lint"]                      # a base one it does without
+#   [checks.not_applicable]
+#   "stability.timeouts" = "no network calls"
+#
+# One table per check; its text is a section of codex/checks/<file>.md. Read by
+# lib/_checks.py, which refuses an unknown key. Required: summary, globs, gates and size.
+#
+#   [stability]
+#   summary = "Errors, time limits and concurrency"   # one line
+#   file = "stability"                  # its .md, which several checks can share; by
+#                                       # default, the name of the check
+#   base = true                         # applies without being chosen; by default, false
+#   globs = ["**"]                      # files it applies to (only * ? **, as in
+#                                       # harness.toml); "**" is every subtask, also one
+#                                       # without files:
+#   gates = ["plan", "code"]            # where it runs: task, plan, code, security,
+#                                       # task-close, phase-close, releases. One that only
+#                                       # runs at releases is of no subtask
+#   size = 5120                         # bytes of its .md (the same in all that share it)
+#   formerly = ["resilience"]           # names it had before: a project that still uses one
+#                                       # is told the new name
+#   [stability.points]                  # its points, each with the kind of project it is for
+#   timeouts = "makes network calls: API, worker, scraper"
+#
+# No checks yet.
