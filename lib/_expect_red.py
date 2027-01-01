@@ -26,14 +26,15 @@ seal until that gate approves, after the re-gate above it. Such a subtask adds i
 T too, and the re-gate assumes that seal (`rewritten`), only while the oracle is byte for
 byte what that round left, as its record says (_oracle.py replan-record; fly-in 3.4.5).
 
-A task re-gate (`pending`; fly-in 3.4.17) also leaves out the sealed oracles a PENDING
-subtask of that task will repair: a done subtask turned them red, and the subtask that fixes
-them cannot start before this gate approves. Only the files its spec declares, in `migrates:`
-(it rewrites them) or in `reruns:` (they run one of those in a child process and do not
-change), only while each is sealed by done subtasks and byte for byte as sealed, and none
-at all while anything but the plan and the open subtask's own work differs from HEAD, or git
-ignores a source that the tests could import or compile (.py, .c, .h). A file that does not
-qualify stays in the run.
+A task re-gate (`pending`; fly-in 3.4.17, 3.5.7) also leaves out the sealed oracles that a
+pending or in-progress subtask of that task has yet to repair: a done subtask, or the code of
+the one in progress, turned them red, and neither the start of a pending one nor the plan gate
+that rewrites them can come before this gate approves. Only the files its spec declares, in
+`migrates:` (it rewrites them) or in `reruns:` (they run one of those in a child process and do
+not change), only while each is sealed by done subtasks and byte for byte as sealed, and none
+at all while anything but the plan and the in-progress subtask's own work (`_its_work`) differs
+from HEAD, or git ignores a source that the tests could import or compile (.py, .c, .h). A file
+that does not qualify stays in the run. An approved code gate ends it: that gate ran them.
 
 This module also lets a changed test configuration file through when it is in the
 `files:` of an open subtask (never a conftest.py), and computes the cascade of the
@@ -45,9 +46,9 @@ Usage: _expect_red.py <ISS-n>   (cwd = project root)
           files and the oracles of its approved `migrates:`
        _expect_red.py rewritten <ISS-n>|leaf  the seals a re-gate assumes because a rejected
           re-plan rewrote that oracle: `oracle:<id>`, one per line (possibly none)
-       _expect_red.py pending <N.M>  what the pending subtasks of the task under review will
-          repair: `migrates:<path>` or `reruns:<path>`, one per line (possibly none), and on
-          stderr why any other declared file stays in the run
+       _expect_red.py pending <N.M>  what the pending and in-progress subtasks of the task
+          under review have yet to repair: `migrates:<path>` or `reruns:<path>`, one per line
+          (possibly none), and on stderr why any other declared file stays in the run
        _expect_red.py cascade <target>  the other pending re-gates, none above <target>,
           comma separated on one line (possibly empty); exit 2 for a malformed target
        _expect_red.py sealed <target>  exit 0 when <target> was sealed before (a
@@ -84,7 +85,11 @@ SAFE_PATH = re.compile(r"^[A-Za-z0-9._/+-]+$")
 # What a plan change writes, which no test reads as configuration.
 NOTES = ("docs/", "progress/", "changelog.d/")
 NOTE_SUFFIXES = (".md", ".json", ".sha256", ".msg")  # never code: a plugin can be anywhere
-RE_TEST_FILE = re.compile(r"^tests/(?!(?:.*/)?(?:fixtures|support)/)(?:.*/)?test_[^/]+\.\w+$")
+# The tests an implementer writes, as its close admits them (_close_scope.py), in the two
+# languages with a third run; no helper, header or included file.
+RE_UNIT_TEST = re.compile(
+    r"^tests/unit/(?!(?:.*/)?(?:fixtures|support)/)(?:.*/)?(?:test_[^/]+\.(?:py|c)|[^/]+_test\.py)$"
+)
 # The lists of a spec that a task re-gate may leave out, in this order.
 REPAIRS = ("migrates", "reruns")
 # What a C build reads: sources, headers and the files they include. The directories are
@@ -260,7 +265,7 @@ def tolerated(root: Path, iid: str | None) -> tuple[list[str], list[str]]:
 
 
 def _repairable(root: Path, sid: str, key: str, rel: str) -> list[str]:
-    """Why <rel>, in the <key> list of the pending <sid>, cannot be left out: none if it can."""
+    """Why <rel>, in the <key> list of <sid>, cannot be left out: none if it can."""
     if not SAFE_PATH.match(rel):
         return [f"{sid}: {key}: entry {rel}: path the gate cannot exclude exactly"]
     problems = ineligible(root, sid, [rel], key) + _migrate._not_done_owners(root, sid, [rel])
@@ -301,26 +306,60 @@ def _ignored_sources(root: Path) -> set[str]:
     )
 
 
-def _unexplained(root: Path) -> set[str]:
+def _building(root: Path, leaf: dict[str, Any], task: str) -> bool:
+    """<leaf>, of <task>, is in progress and its code gate has not approved it, whatever its
+    last plan gate said: one that asks for a change of the spec leads to this re-gate again."""
+    return (
+        leaf["status"] == "in_progress"
+        and _harness.parse_id(str(leaf["id"])) == ("task", task)
+        and not _code_approved(root, leaf)
+    )
+
+
+def _sealed_once(root: Path, sid: str) -> bool:
+    """A plan gate of <sid> approved its oracle: its seal names every file of it, which an
+    empty or foreign manifest does not."""
+    seal = _migrate._manifests(root).get(root / "progress" / f"acceptance_{sid}.sha256", {})
+    files = _harness.acceptance_files(root, sid)
+    own = {p.relative_to(root).as_posix() for p in files if p not in _ignored(root, files)}
+    return bool(own) and own <= seal.keys()
+
+
+def _its_work(root: Path, leaf: dict[str, Any], rel: str) -> bool:
+    """<rel> is work of the in-progress <leaf>: its oracle and, once a plan gate approved it
+    (before that it writes no code), its `files:`, the unit tests and its `migrates:`, these
+    only as their seals have them: its plan gate re-sealed what it rewrote."""
+    sid = str(leaf["id"])
+    if not _plain(root, root / rel):
+        return False  # git says nothing of a change behind a link
+    if root / rel in _harness.acceptance_files(root, sid):
+        return True
+    if not _open(root, leaf) and not _sealed_once(root, sid):
+        return False
+    if rel in _entries(leaf, "migrates"):
+        return not ineligible(root, sid, [rel])
+    declared = _harness.leaf_files(sid) or []
+    return rel in declared or (RE_UNIT_TEST.match(rel) is not None and (root / rel).is_file())
+
+
+def _unexplained(root: Path, task: str) -> set[str]:
     """Every path that differs from HEAD, or that git hides, and can change what a run of the
-    tests says: any but the plan and its notes, what the open subtask declares and, while there
-    is one, the tests it writes. A list of what is harmless, not of what could select tests:
-    plugins, included makefiles and helpers have no end. OSError when git cannot tell."""
+    tests says: any but the plan and its notes and the work of the subtask in progress. A list
+    of what is harmless, not of what could select tests: plugins, included makefiles and
+    helpers have no end. OSError when git cannot tell."""
     diff = ("diff", "--name-only", "--no-renames", "--no-ext-diff", "--ignore-submodules=none",
             "--relative", "-z")  # fmt: skip
     others = ("ls-files", "-o", "--exclude-standard", "-z")
     changed = _names(_git_out(root, *diff, "HEAD")) | _names(_git_out(root, *diff, "--cached"))
     changed |= _names(_git_out(root, *others))
-    opened = [leaf for leaf in _harness.leaves() if _open(root, leaf)]
-    declared = {rel for leaf in opened for rel in _harness.leaf_files(str(leaf["id"])) or []}
+    working = [x for x in _harness.leaves() if _open(root, x) or _building(root, x, task)]
     harmless = {
         rel
         for rel in changed
         if (rel.startswith(NOTES) and rel.endswith(NOTE_SUFFIXES))
         or rel == _harness.FEATURES_FILE.as_posix()
         or ("/" not in rel and rel.endswith(".md"))
-        or rel in declared
-        or (opened and RE_TEST_FILE.match(rel) and (root / rel).is_file())
+        or any(_its_work(root, leaf, rel) for leaf in working)
     }
     flagged = {
         line[2:]
@@ -330,11 +369,12 @@ def _unexplained(root: Path) -> set[str]:
     return (changed - harmless) | flagged | _ignored_sources(root)
 
 
-def _drift(root: Path) -> list[str]:
-    """Why no pending repair may be left out: the tree is not the last commit plus the plan."""
+def _drift(root: Path, task: str) -> list[str]:
+    """Why no repair may be left out: the tree is not the last commit plus the plan and the
+    work of the subtask in progress."""
     config = changed_config(root)
     try:
-        found = _unexplained(root)
+        found = _unexplained(root, task)
     except OSError as exc:
         return [f"the tree cannot be compared with HEAD: {exc}"]
     if config is None:
@@ -348,7 +388,7 @@ def _entries(leaf: dict[str, Any], key: str) -> list[str]:
 
 
 def _in_both(leaves: list[dict[str, Any]]) -> set[str]:
-    """What one pending spec rewrites and another says does not change: which of the two
+    """What one spec rewrites and another says does not change: which of the two
     explains its failure, and when its code gate can be green, has no one answer."""
     rewritten_, running = ({e for x in leaves for e in _entries(x, k)} for k in REPAIRS)
     return rewritten_ & running
@@ -356,20 +396,22 @@ def _in_both(leaves: list[dict[str, Any]]) -> set[str]:
 
 def pending(root: Path, task: str) -> tuple[list[str], list[str], list[str]]:
     """(migrated files, files that run one of those, reasons why any other one stays in), of
-    the pending subtasks of <task>. The second kind counts only when every `migrates:` of its
-    spec does: with one that cannot be repaired, its failure has another cause."""
+    the pending and in-progress subtasks of <task>. The second kind counts only when every
+    `migrates:` of its spec does: with one that cannot be repaired, its failure has another
+    cause."""
     leaves = [
         leaf
         for leaf in _harness.leaves()
-        if leaf["status"] == "pending" and _harness.parse_id(str(leaf["id"])) == ("task", task)
+        if _building(root, leaf, task)
+        or (leaf["status"] == "pending" and _harness.parse_id(str(leaf["id"])) == ("task", task))
     ]
     if not any(_entries(leaf, key) for leaf in leaves for key in REPAIRS):
         return [], [], []
-    problems = _drift(root)
+    problems = _drift(root, task)
     if problems:
         return [], [], problems
     both = _in_both(leaves)
-    problems = [f"{rel} is in migrates: and in reruns: of pending subtasks" for rel in sorted(both)]
+    problems = [f"{rel} is in migrates: and in reruns: of two subtasks" for rel in sorted(both)]
     kept: dict[str, set[str]] = {key: set() for key in REPAIRS}
     for leaf in leaves:
         sid = str(leaf["id"])

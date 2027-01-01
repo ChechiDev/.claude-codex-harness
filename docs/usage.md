@@ -170,8 +170,8 @@ commits exactly those paths. Never edit the oracle or run `seal` on it by hand. 
 plan gate ends in `CHANGES_REQUESTED` with those files already rewritten, relaunch it as
 they are: the next round checks them and re-seals them only with the approval.
 
-**Repairing sealed tests that a done subtask broke.** If those tests are already red, the new
-subtask that repairs them lists them in `migrates:`, and the sealed tests that only run one of
+**Repairing sealed tests that are already red.** A done subtask broke them, or the code of the
+subtask in progress did. The pending or in-progress subtask that repairs them lists them in `migrates:`, and the sealed tests that only run one of
 them in a child process in `reruns:`:
 
 ```markdown
@@ -185,9 +185,10 @@ them in a child process in `reruns:`:
 `./harness/review_with_codex.sh task 1.5` then runs the check a third time without exactly those
 files, and can approve if the rest is green and Codex ties each failure to the spec. They must be
 oracles of done subtasks, unchanged since their seals, and apart from the plan, the notes and the
-work of the subtask in progress the tree must be the last commit (no stray files either, nor a `.py`, `.c` or `.h`
+work of the subtask in progress (its `files:` and its unit tests, uncommitted as they are) the tree must be the last commit (no stray files either, nor a `.py`, `.c` or `.h`
 that git ignores; build products such as `.o` do not matter); the prompt says why a file was not
-left out. Once the subtask is built, its code gate and close run them again, `reruns:` included.
+left out. With a subtask in progress, run its plan gate next: it rewrites the `migrates:`. Once
+the subtask is built, its code gate and close run them again, `reruns:` included.
 
 Before calling Codex the gate (like `make check`) runs the
 [plan lint](architecture.md#plan-lint-and-spec-budget): fix what it reports in the

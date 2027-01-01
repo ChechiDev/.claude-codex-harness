@@ -15,6 +15,6 @@ In-progress re-gate, in `roadmap`, `phase`, `task` and `issue` modes: with the c
 
 One more cause: a test of that subtask's unsealed oracle, only when its last plan gate requested changes before any seal; that gate, rerun after this one, rewrites it.
 
-In `task` mode T may also hold the pending `migrates:` and `reruns:` of this task: follow the prompt's rule.
+In `task` mode T may also hold the pending `migrates:` and `reruns:` of this task (of a pending or in-progress subtask): follow the prompt's rule.
 
 When the prompt lists a changed test configuration (a file in the in-progress subtask's `files:` that differs from HEAD), read each diff and confirm it changes no test collection or selection (addopts, testpaths, markers, plugins, ignored paths, coverage filters); a change you cannot confirm blocks approval. Name each file and finding in the verdict.
