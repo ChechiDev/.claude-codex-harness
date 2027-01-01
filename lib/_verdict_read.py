@@ -1,8 +1,8 @@
 """Reads a review file exactly as it is on disk: its bytes, and the verdict in them.
 
-For the gates (_verdict.py) and for who only reads what they left (_checks.py,
-_parallel_publish.py). It never writes, and it is not in _harness.py so that the sandbox
-contract (tests/test_i3c_sandbox.py) keeps watching that shared module for a writer.
+For the gates (_verdict.py) and for who only reads what they left. It never writes, and it is
+not in _harness.py so that the sandbox contract (tests/test_i3c_sandbox.py) keeps watching that
+shared module for a writer.
 """
 
 from __future__ import annotations
