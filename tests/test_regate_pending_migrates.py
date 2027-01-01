@@ -115,8 +115,8 @@ def test_the_specs_of_another_task_add_nothing(plan: Plan) -> None:
     assert _pending(plan, "1.2") == []
 
 
-@pytest.mark.parametrize("status", ["in_progress", "blocked", "done", "baseline"])
-def test_only_a_pending_subtask_counts(plan: Plan, status: str) -> None:
+@pytest.mark.parametrize("status", ["blocked", "done", "baseline"])
+def test_a_subtask_neither_pending_nor_in_progress_does_not_count(plan: Plan, status: str) -> None:
     assert _pending(_stuck_plan(plan, status=status)) == []
 
 
@@ -388,7 +388,7 @@ def test_a_file_two_pending_specs_declare_differently_stays_in(plan: Plan) -> No
     _ok(plan.run_py("sync_plan.py"))
     res = _ok(plan.run_py("_expect_red.py", "pending", "1.1"))
     assert res.stdout.split() == _m(BROKEN)
-    assert f"{OTHER} is in migrates: and in reruns: of pending subtasks" in res.stderr
+    assert f"{OTHER} is in migrates: and in reruns: of two subtasks" in res.stderr
 
 
 def test_reruns_need_every_migrates_of_their_spec(plan: Plan) -> None:
@@ -496,7 +496,7 @@ def test_the_regate_rules_name_the_exception() -> None:
 
 def test_the_workflow_documents_the_exception() -> None:
     text = _flat("lib/WORKFLOW.md")
-    assert "a **pending** subtask of that task declares in `migrates:`" in text
+    assert "a **pending or in-progress** subtask of that task declares in `migrates:`" in text
 
 
 # ── e2e: the real gate on an installed throwaway project ─────────────────────

@@ -152,10 +152,12 @@ docs/plan/issues/
   `PLAN_APPROVED` (`lib/_migrate.py`). A rejected round leaves them rewritten and unsealed:
   the next one checks them assuming only those seals (`migrates:<id>`) and accounts for
   every difference against a verified copy.
-- **Repairs of a pending subtask**: a task re-gate's third run leaves out the `migrates:` and the
-  `reruns:` of its pending subtasks (`lib/_expect_red.py pending`); `reruns:` does not exist in
+- **Repairs still to do**: a task re-gate's third run leaves out the `migrates:` and the
+  `reruns:` of each pending or in-progress subtask of that task (`lib/_expect_red.py pending`),
+  the latter until its code gate approves; `reruns:` does not exist in
   the issues lane. Nothing is left out while the tree is not the last commit plus the plan and
-  the open subtask's work. A source that git ignores counts as a difference, because the tests
+  the work of the subtask in progress: its oracle and, once its plan was approved, its `files:`,
+  the tests of `tests/unit/` and the `migrates:` its plan gate re-sealed. A source that git ignores counts as a difference, because the tests
   can import or compile it: `.py`, `.c`, `.h`, `.inc`, `.def`, `.s`, `.S` anywhere but in
   `.venv/`, `venv/` and `node_modules/`. In a C project, two more count: a C source in one of
   those directories under `src/`, `include/` or `tests/`, and an ignored link to a directory
