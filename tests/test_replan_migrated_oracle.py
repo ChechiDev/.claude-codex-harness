@@ -21,8 +21,9 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import _verdict
 import pytest
-from conftest import TOOLKIT, Plan
+from conftest import TOOLKIT, Plan, Project, bash_payload
 from i0_cycle import gate, git, hook
 from i0_projects import Installed
 from test_regate_deadlock import COUNTERFACTUAL
@@ -381,6 +382,28 @@ def test_the_history_keeps_the_superseded_version_and_drops_the_copies(plan: Pla
     assert "-def test_ac1_works(): assert stub()" in text
     assert "+def test_ac1_works(): assert real()" in text
     assert not (plan.root / STORE).exists()
+
+
+@pytest.mark.parametrize("refused", [True, False])
+def test_an_approval_the_harness_refused_puts_the_sealed_version_back(
+    plan: Plan, refused: bool
+) -> None:
+    """Only that one: what a rejection of the reviewer left is where the next round starts."""
+    _rejected(plan)
+    path = plan.root / VERDICT
+    if refused:
+        path.write_text(_verdict.LISTLESS.format(problem="no list", id=LEAF, below=""))
+    _ok(plan.run_py("_verdict.py", "receipt", "plan", LEAF), "receipt")
+    _ok(_cmd(plan, "put-back", LEAF), "put-back")
+    assert (plan.root / ORACLE).read_text() == (BEFORE if refused else REWRITTEN)
+    kept = list((plan.root / f".git/harness-replan/{LEAF}/refused").rglob(NAME))
+    assert [found.read_text() for found in kept] == ([REWRITTEN] if refused else [])
+
+
+def test_claude_cannot_put_an_oracle_back(project: Project) -> None:
+    command = f"python3 harness/_migrate_replan.py put-back {LEAF}"
+    res = project.run("guard_bash.sh", bash_payload(command))
+    assert res.returncode == 2, res.stdout + res.stderr
 
 
 # ── the roles and the workflow define it ─────────────────────────────────────

@@ -90,6 +90,9 @@ def record(gate: str, fid: str, verdict_file: str) -> int:
     if not source.is_file():
         say("FAIL", f"no verdict file to record: {verdict_file}", sys.stderr)
         return 1
+    if refused := _refused_plan(gate, fid, source):
+        say("FAIL", f"{verdict_file} is not recorded: {refused}", sys.stderr)
+        return 1
     text = source.read_text(encoding="utf-8")
     path = history_file(gate, fid)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -104,6 +107,14 @@ def record(gate: str, fid: str, verdict_file: str) -> int:
     data = (old.rstrip("\n") + "\n" + entry).encode("utf-8")
     _verdict.put_atomic(_verdict.OsFileSystem(), path, data, 0)  # 0: a retry reuses its leftover
     return 0
+
+
+def _refused_plan(gate: str, fid: str, source: Path) -> str:
+    """Why this approval of a plan is not one: `seal` refuses it too. Recorded, it would count
+    as sealed and end the streak of rejections."""
+    if gate != "plan" or _harness.read_verdict(source) != "PLAN_APPROVED":
+        return ""
+    return _verdict.plan_problem(Path.cwd(), fid, source.read_bytes())
 
 
 def rejected_rounds(gate: str, fid: str) -> int:

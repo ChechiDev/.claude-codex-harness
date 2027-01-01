@@ -22,6 +22,9 @@ replaced, a check that assumes only those seals, and every difference accounted 
                     seal would refuse it too, but only once the verdict is final.
   history <leaf>    after a re-plan's seal: append the superseded versions' diff to the
                     review history and drop the copies.
+  put-back <leaf>   after a re-plan whose approval the harness refused for its list of
+                    checks (_verdict.py): the sealed version of each declared oracle, and
+                    what the reviewer made of it kept apart. Nothing after any other verdict.
   drop <leaf>       after a first approval: drop the copies (git has those versions).
 
 Copies: git-path harness-replan/<leaf>/migrated/<file name>/<sha256>/<path>, guard-owned
@@ -326,6 +329,26 @@ def drop(leaf: str) -> int:
     return 0
 
 
+def put_back(leaf: str) -> int:
+    """As _oracle.py replan-record does with the own oracle, and for the same reason."""
+    if not _oracle.refused_approval(leaf):
+        return 0
+    drifted = [rel for rel in _declared(leaf) if _drifted(rel)]
+    sealed = {rel: _stored(leaf, _sealed_digest(rel) or "", rel) for rel in drifted}
+    current = {rel: _oracle._regular(ROOT, rel) for rel in drifted}
+    if missing := [rel for rel in drifted if sealed[rel] is None or current[rel] is None]:
+        say(
+            "FAIL", f"{leaf}: not put back, with no verified copy: {', '.join(missing)}", sys.stderr
+        )
+        return 1
+    if drifted:
+        _oracle.keep_refused(leaf, {rel: p.read_bytes() for rel, p in current.items() if p})
+    for rel, copy in sealed.items():
+        if copy is not None:
+            _migrate._write_bytes(ROOT / rel, copy.read_bytes())
+    return 0
+
+
 COMMANDS: dict[str, Callable[[str], int]] = {
     "ready": ready,
     "drift": drift,
@@ -333,6 +356,7 @@ COMMANDS: dict[str, Callable[[str], int]] = {
     "digest": digest,
     "history": history,
     "drop": drop,
+    "put-back": put_back,
 }
 
 

@@ -535,9 +535,9 @@ off = ["lint"]               # a base one this project does without
 "stability.timeouts" = "no network calls"   # point = reason
 ```
 
-**The toolkit has no checks yet, and no gate uses this section**: today it only changes what
-`make check` prints. The names above are examples. The checks that exist are the ones in the
-toolkit's `codex/checks/index.toml`, whose header explains the format.
+**The toolkit has no checks yet**, so today no gate or prompt changes; the names above are
+examples. The checks that exist are the ones in the toolkit's `codex/checks/index.toml`, whose
+header explains the format.
 
 - **The base checks always apply,** without listing them and without the section.
 - **Only you take one away.** Claude cannot write `harness.toml`. `off` removes a whole base
@@ -565,6 +565,48 @@ only runs at `releases` is of no subtask. The `files:` are those of `feature_lis
 changing the plan, run `make plan` first. If the subtask or a name is unknown, or the section,
 the index or `feature_list.json` cannot be read, it prints no list: `[FAIL]` with the reason
 and exit 1.
+
+### The short list of a plan
+
+Only Codex reads the text of a check. What Claude knows of them is a short list that Codex
+writes when it approves the plan of a subtask, in `progress/plan_review_<id>.md`:
+
+```markdown
+## Will be checked
+- stability.errors: an unknown product raises CartError, not KeyError
+- stability.timeouts: the price request gives up after its limit
+- contract.schema: the reply of GET /cart keeps its fields
+```
+
+| Gate | What its prompt says of the checks |
+|---|---|
+| `plan` | The path of each check of the subtask, whatever its `gates`, the names of its points and the request of the list. What you marked as not applicable goes with its reason, and is not listed |
+| `task`, `issue` | Only names and summaries, of the checks of any of its subtasks: the specs have to bring the criteria they will need |
+| The rest | Nothing |
+
+**Without a right list the approval is not valid.** The section has to be there once, with 3
+to 6 lines and nothing else, and each line starts with a point of this subtask, or with the
+check if it has no points; a name can be repeated. The harness
+turns an approval without it into a `CHANGES_REQUESTED` that says what is wrong and keeps what
+Codex wrote: the gate in auto mode, `_verdict.py receipt plan` in manual mode, where `seal`
+refuses it too. Until the plan gate runs again and approves, Claude cannot write the code. The
+spec does not have to change. In a re-plan the sealed tests are put back as they were, and what
+Codex made of them is kept in `.git/harness-replan/<id>/refused/` until the next approval. A
+rejection needs no list, and checks that cannot be known change no verdict: nothing is accepted
+until they are fixed.
+
+- **If no check applies, nothing changes:** same prompts, and no list is asked for.
+- **A wrong name in `[checks]` stops these three gates** before the suite, with its fix.
+- **A text over 6,000 bytes,** or texts that with the packs of the gate add up to more than
+  30,000, are a `[WARN]`; Codex gets them whole.
+- **The list follows the checks.** A subtask in progress whose approval has no list, or names
+  a point that is not there any more, has to repeat its plan gate before more code is written:
+  when its project gets its first checks, or when you change `[checks]` in the middle of it.
+  One that is done or `baseline` needs no list.
+- `docs/plan/` and `feature_list.json` have to say the same of the subtask: after changing a
+  spec, run `make plan`.
+
+`python3 harness/_checks.py gate <plan|task|issue> <id>` prints what the prompt gets.
 
 ## GitHub Project mirror (`harness.toml` `[project]`)
 

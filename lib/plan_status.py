@@ -70,6 +70,7 @@ import _resume
 import _session_launch
 import _stack
 import _test_select
+import _verdict as _verdicts
 from _status import Kind, colored, paint, tag
 
 Item = dict[str, Any]
@@ -202,6 +203,8 @@ def _sub_line(sub: Item, areas: Sequence[_config.Area] = (), indent: str = "    
     line = f"{indent}{tag}{_area_tag(sub, areas)}{sub['id']} {sub['title']}"
     if sub["status"] == "in_progress":
         plan = _verdict(Path(f"progress/plan_review_{sub['id']}.md")) or "—"
+        if plan == "PLAN_APPROVED" and _verdicts.plan_approval_problem(Path.cwd(), str(sub["id"])):
+            plan += " (not valid)"
         code = _verdict(Path(f"progress/review_{sub['id']}.md")) or "—"
         line += f" · plan: {plan} · code: {code}"
     return line
@@ -804,9 +807,13 @@ def _leaf_next(sid: str) -> str:
     plan = _verdict(Path(f"progress/plan_review_{sid}.md"))
     if plan != "PLAN_APPROVED":
         return _plan_next(sid, plan)
+    code = _verdict(Path(f"progress/review_{sid}.md"))
+    if _verdicts.plan_approval_problem(Path.cwd(), sid) and not (
+        code == "APPROVED" and _approval(sid) == "fresh"  # no more code is to be written
+    ):
+        return _plan_next(sid, "")  # as if its gate had not run
     if seal := _seal_next(sid):
         return seal
-    code = _verdict(Path(f"progress/review_{sid}.md"))
     if code != "APPROVED":
         return _code_next(sid, code)
     if error := _resume.ledger_error("code", sid):  # its history cannot be trusted

@@ -25,6 +25,8 @@
 # phase/task/issue gates by the strictest rating of their subtasks (issue #107).
 # The plan and code gates also hand Codex the paths of the standards that apply to the
 # files: of the subtask (Track 2, _standards.py); none applies, the prompt does not change.
+# The plan gate hands it the checks of the subtask too (_checks.py), and its approval is only
+# valid with their short list, `## Will be checked`; the task and issue gates, their summary.
 # Execution mode via harness.toml [codex] mode:
 #   auto   (default) → runs codex
 #   manual           → prints the command and prompt for you to launch it yourself
@@ -1297,6 +1299,15 @@ that your role asks for: do not look for it nor open another copy.
 $(printf '%s\n' "$STANDARDS_PATHS" | sed 's/^/  - /')" ;;
 esac
 
+# Checks (Track 2, _checks.py): in the plan gate, the paths of the ones of this subtask and the
+# request of the short list that _verdict.py and the seal demand; in the task and issue gates,
+# only names and summaries. Empty when none applies. Fails closed, as the standards.
+CHECKS_STEP=""
+case "$PHASE" in plan|task|issue)
+  CHECKS_STEP="$(python3 "$HARNESS_DIR/_checks.py" gate "$PHASE" "$ID")" || exit 1
+  [ -z "$CHECKS_STEP" ] || CHECKS_STEP=$'\n\n'"$CHECKS_STEP" ;;
+esac
+
 # What this gate reviews, and where its verdict goes.
 case "$PHASE" in
   roadmap)
@@ -1818,7 +1829,7 @@ Test suite: this sandbox cannot run it (local sockets are blocked).
 Do NOT run \`make check\`, \`make verify\`, the tests or anything that runs them.
 The harness ran \`$CHECK_CMD\` outside the sandbox just before this session:
 exit code $CHECK_RC, full output in $CHECK_LOG.
-That result is the one AGENTS.md step 1 asks for.$LEFT_OUT_STEP$PARTIAL_STEP$ASSUME_STEP$CLOSE_STEP$POLICY_STEP$STANDARDS_STEP$REPLAN_STEP$SKIPPED_STEP
+That result is the one AGENTS.md step 1 asks for.$LEFT_OUT_STEP$PARTIAL_STEP$ASSUME_STEP$CLOSE_STEP$POLICY_STEP$STANDARDS_STEP$CHECKS_STEP$REPLAN_STEP$SKIPPED_STEP
 
 Respect your role's output contract (write the verdict/result to the indicated
 progress/ file and return a single reference line).
@@ -1894,6 +1905,8 @@ if [ "$MODE_EXEC" = "manual" ]; then
     if [ -n "$REPLAN_SNAP" ]; then
       echo "--- if CHANGES_REQUESTED, record the oracle this round left (it prints the change and how to confirm it) ---"
       echo "python3 harness/_oracle.py replan-record $ID"
+      [ -z "${MIGRATED:-}" ] || [ -z "${CHECKS_STEP:-}" ] ||
+        echo "python3 harness/_migrate_replan.py put-back $ID"
     fi
     if [ "$PHASE" = "task-close" ]; then
       echo "--- if TASK_CLOSE_APPROVED, give back the claim of the task in origin ---"
@@ -2024,6 +2037,8 @@ if [ -n "$REPLAN_SNAP" ] && [ "$TOKEN" = "CHANGES_REQUESTED" ]; then
   python3 "$HARNESS_DIR/_oracle.py" replan-record "$ID" "$REPLAN_LEFT" ||
     warn "the oracle this round of $ID left is not recorded: a re-gate above it will block;" \
       "the human records it: python3 harness/_oracle.py replan-record $ID" >&2
+  python3 "$MIGRATE_PY" put-back "$ID" ||
+    warn "the migrated oracles this round of $ID rewrote are not back as sealed" >&2
 fi
 
 # A closed task gives its claim back (claim/task-N.M, written at its kickoff): it would

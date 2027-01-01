@@ -224,7 +224,12 @@ def _applies(globs: Sequence[str], paths: Sequence[str]) -> bool:
 
 def subtask_files(item_id: str) -> list[str]:
     """The `files:` of a subtask of either lane, from the feature_list.json of the cwd."""
-    leaf = next((leaf for leaf in _leaves() if leaf["id"] == item_id), None)
+    return files_of(item_id, _leaves())
+
+
+def files_of(item_id: str, leaves: Iterable[_harness.Item]) -> list[str]:
+    """The `files:` of a subtask among these. Raises ResolveError."""
+    leaf = next((leaf for leaf in leaves if leaf["id"] == item_id), None)
     if leaf is None:
         raise ResolveError(f"unknown subtask {item_id!r} (N.M.K or ISS-n.k of docs/plan/)")
     files = leaf["files"]
