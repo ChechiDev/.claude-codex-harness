@@ -1,0 +1,13 @@
+# Where catalog/ecc/ comes from. Untrusted text, kept as it was downloaded: never edit it.
+repo = "https://github.com/affaan-m/ECC"
+branch = "main"
+commit = "d2ea884e813acaef74362f09a53f4a5d6626ecdd"
+commit_date = 2027-01-01
+downloaded = 2027-01-01
+license = "MIT"
+# agents/ and skills/ only. sha256: of the lines "<sha256>  <path>", sorted by path.
+files = 751
+bytes = 6134464
+sha256 = "2f0ead221bbdce9c7975156e860cea0c9047061bb1ff63b0d249cb02ee08001a"
+# of the file names.toml
+names_sha256 = "20528443669a9383e403c0095735e6c6c6645c92d967e7006ee45c431cdc14a5"

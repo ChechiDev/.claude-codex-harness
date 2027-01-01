@@ -22,7 +22,7 @@ from test_i0_issue_cycle import CODE, CODE_BODY, IID, ORACLE, ORACLE_BODY, _gh_e
 
 pytestmark = pytest.mark.e2e  # real install.sh / make check (#68)
 
-SKIP = shutil.ignore_patterns(".git", ".venv", "*.pyc", "*_cache", "scratchpad")
+SKIP = shutil.ignore_patterns(".git", ".venv", "*.pyc", "*_cache", "scratchpad", "catalog")
 
 SID2 = f"{IID}.2"
 ORACLE2 = f"tests/acceptance/test_{SID2}.py"
