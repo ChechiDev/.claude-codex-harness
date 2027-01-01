@@ -26,7 +26,8 @@
 # The plan and code gates also hand Codex the paths of the standards that apply to the
 # files: of the subtask (Track 2, _standards.py); none applies, the prompt does not change.
 # The plan gate hands it the checks of the subtask too (_checks.py), and its approval is only
-# valid with their short list, `## Will be checked`; the task and issue gates, their summary.
+# valid with their short list, `## Will be checked`; the code gate, those for code review and
+# that list; the task and issue gates, their summary.
 # Execution mode via harness.toml [codex] mode:
 #   auto   (default) → runs codex
 #   manual           → prints the command and prompt for you to launch it yourself
@@ -1300,12 +1301,13 @@ $(printf '%s\n' "$STANDARDS_PATHS" | sed 's/^/  - /')" ;;
 esac
 
 # Checks (Track 2, _checks.py): in the plan gate, the paths of the ones of this subtask and the
-# request of the short list that _verdict.py and the seal demand; in the task and issue gates,
-# only names and summaries. Empty when none applies. Fails closed, as the standards.
-CHECKS_STEP=""
-case "$PHASE" in plan|task|issue)
-  CHECKS_STEP="$(python3 "$HARNESS_DIR/_checks.py" gate "$PHASE" "$ID")" || exit 1
-  [ -z "$CHECKS_STEP" ] || CHECKS_STEP=$'\n\n'"$CHECKS_STEP" ;;
+# request of the short list that _verdict.py and the seal demand; in the code gate, the paths of
+# those for code review and that list; in the task and issue gates, only names and summaries.
+# Empty when none applies. Fails closed, as the standards.
+CHECKS_GIVEN=""; CHECKS_STEP=""
+case "$PHASE" in plan|code|task|issue)
+  CHECKS_GIVEN="$(python3 "$HARNESS_DIR/_checks.py" gate "$PHASE" "$ID")" || exit 1
+  [ -z "$CHECKS_GIVEN" ] || CHECKS_STEP=$'\n\n'"$CHECKS_GIVEN" ;;
 esac
 
 # What this gate reviews, and where its verdict goes.
@@ -1380,17 +1382,27 @@ else
   [ "$PHASE" != "task-close" ] || close_red_note "$ID" "$CHECK_RC" "$CHECK_LOG" "$CLOSE_HEAD"
 fi
 [ "$PHASE" != "code" ] || code_gate_record "$ID" "$CHECK_RC" "$CHECK_LOG"
-# The record has the standards of now; the prompt, the ones of before the check. An approval
-# must not be bound to a list that Codex was not given.
+# The record has the standards and checks of now; the prompt, the ones of before the check. An
+# approval must not be bound to a list that Codex was not given.
 standards_unchanged() {
   local now
   now="$(python3 "$HARNESS_DIR/_standards.py" gate code "$ID" 2>/dev/null)" &&
     [ "$now" = "$STANDARDS_PATHS" ]
 }
-if [ "$PHASE" = "code" ] && ! standards_unchanged; then
-  fail "the standards of $ID changed while the check ran: the code review was not launched." \
+checks_unchanged() {
+  local now
+  now="$(python3 "$HARNESS_DIR/_checks.py" gate code "$ID" 2>/dev/null)" &&
+    [ "$now" = "$CHECKS_GIVEN" ]
+}
+CHANGED=""
+if [ "$PHASE" = "code" ]; then
+  checks_unchanged || CHANGED="checks"
+  standards_unchanged || CHANGED="standards"
+fi
+if [ -n "$CHANGED" ]; then
+  fail "the $CHANGED of $ID changed while the check ran: the code review was not launched." \
     "Run the code gate again: ./harness/review_with_codex.sh code $ID" >&2
-  [ "$MODE_EXEC" != "auto" ] || attempt_end code "$ID" fail "the standards changed during the check"
+  [ "$MODE_EXEC" != "auto" ] || attempt_end code "$ID" fail "the $CHANGED changed during the check"
   exit 1
 fi
 # Red evidence (issue #65, I4b, WARN): the code gate needs the plan gate's record of the
@@ -1949,7 +1961,21 @@ fi
 
 # Non-interactive execution via `codex exec`. The prompt goes in as a here-string,
 # not through a pipeline, so RC is the reviewer's own exit status.
-codex exec "${CODEX_ARGS[@]}" <<<"$PROMPT"
+# Codex prints its whole session, the prompt and the files it reads included. Claude runs this
+# gate and the text of the checks is only for Codex (Track 2): with their paths in the prompt,
+# the session goes to a file.
+CODEX_LOG=""
+case "$CHECKS_GIVEN" in *"/codex/checks/"*)
+  CODEX_LOG="$(mktemp "${TMPDIR:-/tmp}/harness-codex-$PHASE.XXXXXX")" ||
+    { attempt_end "$STEP" "$ID" fail "no file for the session of Codex"; exit 1; }
+  echo "Codex is reviewing; its session has the text of the checks, so it is not shown here." \
+    "Only for the human: $CODEX_LOG" ;;
+esac
+if [ -n "$CODEX_LOG" ]; then
+  codex exec "${CODEX_ARGS[@]}" <<<"$PROMPT" >"$CODEX_LOG" 2>&1
+else
+  codex exec "${CODEX_ARGS[@]}" <<<"$PROMPT"
+fi
 RC=$?
 # The oracle a re-plan leaves, taken as soon as the reviewer exits: only these bytes are its
 # work (replan-record below refuses any other).

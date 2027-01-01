@@ -61,6 +61,27 @@ def test_implement_applies_that_step_in_harness_projects() -> None:
     assert "`## Standards` of the report" in contract
 
 
+def test_implement_answers_what_the_plan_says_will_be_checked() -> None:
+    """Point by point, also in harness projects. It reads the list before it writes anything."""
+    text = IMPLEMENT.read_text()
+    contract = " ".join(text.split("## Hard Rules")[0].replace("> ", "").split())
+    assert "`## Will be checked`" in contract
+    loop = text.split("## Implementation Loop")[1].split("## Output Format")[0]
+    first, report = loop.split("**Load the standards**")[0], loop.split("**Report**")[1]
+    assert "`## Will be checked`" in first and "progress/plan_review_<N.M.K>.md" in first
+    assert "`## Will be checked`" in report and "- <name>: " in report
+
+
+def test_claude_gets_no_path_of_a_check() -> None:
+    """Their text is only for Codex: Claude knows the short list, and nothing leads to more."""
+    docs = [*(TOOLKIT / "agents").glob("*.md"), *(TOOLKIT / "skills").rglob("*.md")]
+    docs += [TOOLKIT / "settings.json", *(TOOLKIT / "templates").rglob("*.md")]
+    assert IMPLEMENT in docs
+    for doc in docs:
+        text = doc.read_text()
+        assert "codex/checks" not in text and "_checks.py" not in text, doc
+
+
 def test_the_implementer_is_told_to_load_the_implement_skill() -> None:
     """Its own file says to follow it, not to load it: in the list of skills it sees only
     this text (measured: without it, no run of five loaded it; with it, all of four)."""

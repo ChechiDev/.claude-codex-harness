@@ -287,7 +287,8 @@ def test_the_approval_says_that_the_standards_changed(toolkit: Path, approved: P
     (toolkit / "packs" / "react" / "SKILL.md").write_text("new rule")
     code, err = _gate(toolkit, approved, "fresh", "1.1.1")
     assert code == 1
-    assert "stale (its standards changed since)" in err and "run the code gate again" in err
+    assert "stale (its standards or checks changed since)" in err
+    assert "run the code gate again" in err
 
 
 @pytest.mark.parametrize(
@@ -331,7 +332,7 @@ def test_changing_a_used_pack_repeats_the_code_gate(
     (toolkit / "packs" / "react" / "SKILL.md").write_text("new rule")
     head = _head(reviewed)
     res = _close(reviewed, tmp_path)
-    assert res.returncode != 0 and "its standards changed since" in res.stderr
+    assert res.returncode != 0 and "its standards or checks changed since" in res.stderr
     assert not (tmp_path / "doc" / "codex-ran").exists() and _head(reviewed) == head
     assert _code(reviewed, tmp_path, "true").returncode == 0
     res = _close(reviewed, tmp_path)
@@ -357,7 +358,7 @@ def test_a_change_during_the_check_of_the_close_commits_nothing(
     env = {**_documenter(tmp_path / "doc"), "HARNESS_CHECK_CMD": f"echo rule >> '{skill}'"}
     head = _head(reviewed)
     res = reviewed.run("review_with_codex.sh", None, "doc", LEAF_ID, env=env)
-    assert res.returncode != 0 and "its standards changed since" in res.stderr
+    assert res.returncode != 0 and "its standards or checks changed since" in res.stderr
     assert _head(reviewed) == head
 
 
@@ -380,4 +381,4 @@ def test_a_selection_that_changes_during_the_check_of_the_code_gate_stops_it(
         capture_output=True,
         check=False,
     )
-    assert fresh.returncode == 1 and "its standards changed since" in fresh.stderr
+    assert fresh.returncode == 1 and "its standards or checks changed since" in fresh.stderr

@@ -44,7 +44,6 @@ import argparse
 import hashlib
 import os
 import re
-import stat
 import subprocess
 import sys
 import tempfile
@@ -61,6 +60,7 @@ import _checks
 from _harness import FEATURES_FILE as FEATURES
 from _harness import RE_VERDICT, missing_close_commits
 from _status import say
+from _verdict_read import has_two_verdicts, read_regular, verdict_token
 
 GATE_TOKENS: dict[str, str] = {
     "roadmap": "ROADMAP_APPROVED",
@@ -190,32 +190,10 @@ def _now() -> str:
     return datetime.now().strftime("%Y%m%dT%H%M%S")
 
 
-def _read_regular(path: Path) -> bytes | None:
-    """The bytes of a regular, non-symlink file; None for anything else or nothing."""
-    try:
-        if not stat.S_ISREG(os.lstat(path).st_mode):
-            return None
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    except OSError:
-        return None
-    with os.fdopen(fd, "rb") as handle:
-        return handle.read()
-
-
-def _token(data: bytes) -> str:
-    match = RE_VERDICT.search(data.decode("utf-8", errors="replace"))
-    return match.group(1) if match else ""
-
-
-def _has_two_verdicts(data: bytes) -> bool:
-    """The first one depends on the line endings: read_verdict normalises them."""
-    return _token(data) not in ("", _token(b"\n".join(data.splitlines())))
-
-
 def checked_token(gate: str, verdict: str, data: bytes) -> str:
     """The verdict token, if this gate accepts it; InvalidVerdict otherwise."""
-    token = _token(data)
-    if _has_two_verdicts(data):
+    token = verdict_token(data)
+    if has_two_verdicts(data):
         raise InvalidVerdict(f"{verdict} has {TWO_VERDICTS}")
     accepted = (GATE_TOKENS[gate], REJECTED)
     if token not in accepted:
@@ -242,11 +220,11 @@ def plan_approval_problem(root: Path, leaf: str) -> str:
     """Why the PLAN_APPROVED on disk of a subtask is not valid, or "": the rule of its receipt,
     for who reads the verdict itself. In manual mode one that `seal` refused is still there. A
     receipt is no shortcut: it does not say for which files and checks it was given."""
-    return plan_problem(root, leaf, _read_regular(root / verdict_path("plan", leaf)) or b"")
+    return plan_problem(root, leaf, read_regular(root / verdict_path("plan", leaf)) or b"")
 
 
 def plan_problem(root: Path, leaf: str, data: bytes) -> str:
-    if _has_two_verdicts(data):
+    if has_two_verdicts(data):
         return f"it has {TWO_VERDICTS}"
     return _checks.short_list_problem(root, leaf, data.decode("utf-8", errors="replace"))
 
@@ -257,8 +235,8 @@ def reject_without_list(root: Path, verdict: str) -> None:
     block every gate above it. What the reviewer wrote stays below. With two verdicts, or checks
     that cannot be known, it may be right: nothing is rewritten, and checked_token refuses it."""
     target = RE_PLAN_VERDICT.search(verdict)
-    data = _read_regular(root / verdict)
-    if target is None or data is None or _has_two_verdicts(data):
+    data = read_regular(root / verdict)
+    if target is None or data is None or has_two_verdicts(data):
         return
     text = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
     problem = _listless(root, target.group(1), text)
@@ -271,7 +249,7 @@ def reject_without_list(root: Path, verdict: str) -> None:
 
 
 def _listless(root: Path, leaf: str, text: str) -> str:
-    if _token(text.encode()) != GATE_TOKENS["plan"]:
+    if verdict_token(text.encode()) != GATE_TOKENS["plan"]:
         return ""
     try:
         return _checks.list_problem(root, leaf, text)
@@ -406,8 +384,8 @@ def verdict_files(root: Path) -> dict[str, tuple[str, str]]:
 def _receipt_matches(root: Path, receipt: Path, verdict: str, gate: str) -> bool:
     """Exactly the line the gate writes for the verdict's current bytes; a receipt that
     is not a regular file, or cannot be read, never matches."""
-    found = _read_regular(receipt)
-    data = _read_regular(root / verdict)
+    found = read_regular(receipt)
+    data = read_regular(root / verdict)
     if found is None or data is None:
         return False
     return found == receipt_line(hashlib.sha256(data).hexdigest(), verdict, gate)
@@ -568,7 +546,7 @@ class Slot:
             self._restore(self.previous())
             self._discard(self._slot)
         elif state == "committed" and len(phase) == 2:
-            data = _read_regular(self._path)
+            data = read_regular(self._path)
             if data is not None and hashlib.sha256(data).hexdigest() == phase[1]:
                 self._write_receipt(phase[1])
             self._discard(self._slot)
@@ -608,7 +586,7 @@ class Slot:
     def _set_aside(self) -> bool:
         if not os.path.lexists(self._path):
             return False
-        data = _read_regular(self._path)
+        data = read_regular(self._path)
         if data is None:
             raise OSError(f"{self.verdict} is not a regular file")
         self.fs.write(self._slot / PREV, data)
@@ -619,7 +597,7 @@ class Slot:
     def commit(self) -> str:
         """Validate the new verdict and make it final; returns its token."""
         self._require_active()
-        data = _read_regular(self._path)
+        data = read_regular(self._path)
         if data is None:
             what = "is not a regular file" if os.path.lexists(self._path) else "was not written"
             raise InvalidVerdict(f"{self.verdict} {what} by this run")
@@ -651,7 +629,7 @@ class Slot:
             partial = _unique(self._path.parent / f".{self._name}.rejected-{self.clock()}")
             self.fs.rename(self._path, partial)
             self.fs.fsync_dir(self._path.parent)
-        data = _read_regular(self._path)
+        data = read_regular(self._path)
         if data is not None and data != prev:
             self._ensure_dir(self.partial_root)
             partial = _unique(self.partial_root / f"{self._name}.{self.clock()}")
@@ -760,7 +738,7 @@ def _receipt(gate: str, item_id: str) -> int:
     verdict = verdict_path(gate, item_id)
     if gate == "plan":
         reject_without_list(root, verdict)
-    data = _read_regular(root / verdict)
+    data = read_regular(root / verdict)
     if data is None:
         raise InvalidVerdict(f"{verdict} is missing or not a regular file")
     token = checked_token(gate, verdict, data)

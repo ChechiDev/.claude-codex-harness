@@ -12,8 +12,9 @@ metadata:
 > **Harness projects:** when the project has `harness/WORKFLOW.md`, the harness
 > `implementer` agent and `harness/WORKFLOW.md` rule; this skill only applies to
 > projects without the harness. On any conflict, the harness wins. Loading the standards
-> (step 2 of the loop) and naming them under `## Standards` of the report (step 6) are done
-> also in harness projects: the implementer always does both.
+> (step 2 of the loop), naming them under `## Standards` of the report (step 6) and answering
+> the `## Will be checked` of the plan review in the report (steps 1 and 6) are done also in
+> harness projects: the implementer always does the three.
 
 Claude only. Load when receiving a subtask `N.M.K` to implement from the leader.
 An issue subtask `ISS-<n>.<k>` (issues lane) follows the same loop: read `N.M.K` as
@@ -43,6 +44,10 @@ C projects follow the C conventions (C11, warning-clean compile, explicit error/
 
 1. **Read the subtask spec** `docs/plan/phase-NN-<slug>/<N.M.K>-<slug>.md`: its `files:`,
    `depends`, `acceptance:` and `## Description`, plus `tests/acceptance/test_<N.M.K>.*`.
+   Read also the section `## Will be checked` of `progress/plan_review_<N.M.K>.md`, if it has
+   one: what Codex will look at in your code, one point per line. Build with it from the start.
+   It is all there is for you: the full text of those checks is only for Codex, do not look
+   for it. No section → nothing to answer.
 2. **Load the standards**: write no file, tests included, until this is done (the reason of a
    `blocked` in `progress/current.md` is the exception). In a project
    with `harness/` run `python3 harness/_standards.py for <N.M.K>` as a command of its own (in
@@ -69,6 +74,14 @@ C projects follow the C conventions (C11, warning-clean compile, explicit error/
    taken (non-obvious choices, discarded alternatives) and the real output of step 5. Under
    `## Standards`, name the skills loaded in step 2 (`none` if no one applied) and any that
    could not be loaded.
+   If the plan review has `## Will be checked`, the report has a section with that same title
+   that answers it point by point: one line per line of the list, in its order and with its
+   name, `- <name>: <how the code meets it> (<file:line>; <the test that proves it>)`. Without
+   a test say `no test` and why. Answer what the code does, never what it should do: Codex
+   compares each answer with the code, and a missing or untrue one is a rejection. A point you
+   cannot meet inside the subtask → stop, report `blocked`. After a rejection bring the
+   answers up to date; a finding marked `[not announced]` was not in the list: fix it as any
+   other.
 7. **Reply** to the leader with the Output Format and return control.
 
 ## Output Format

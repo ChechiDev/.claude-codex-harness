@@ -460,8 +460,8 @@ search. The other gates get none.
 - **A code approval holds only for the standards it was given with.** Its record keeps a
   digest of their names and of every file in their folders. If that changes before the close
   (you choose another pack for those files, or the toolkit updates one of them or a `py-*`),
-  the close refuses: `the code approval is stale (its standards changed since)`. Run the code
-  gate again. A pack the subtask does not use, or that only the `plan` gate gets, never
+  the close refuses: `the code approval is stale (its standards or checks changed since)`. Run
+  the code gate again. A pack the subtask does not use, or that only the `plan` gate gets, never
   matters, nor does the order of `packs`. If the list changes while the check of the code
   gate runs, that gate stops before the review. A file of those standards that cannot be
   read stops it before the check, with its path.
@@ -582,6 +582,7 @@ writes when it approves the plan of a subtask, in `progress/plan_review_<id>.md`
 |---|---|
 | `plan` | The path of each check of the subtask, whatever its `gates`, the names of its points and the request of the list. What you marked as not applicable goes with its reason, and is not listed |
 | `task`, `issue` | Only names and summaries, of the checks of any of its subtasks: the specs have to bring the criteria they will need |
+| `code` | The path of each check whose `gates` have `code`, with its points and what you marked as not applicable; and the approved list. See [below](#the-checks-in-the-code-gate) |
 | The rest | Nothing |
 
 **Without a right list the approval is not valid.** The section has to be there once, with 3
@@ -596,7 +597,7 @@ rejection needs no list, and checks that cannot be known change no verdict: noth
 until they are fixed.
 
 - **If no check applies, nothing changes:** same prompts, and no list is asked for.
-- **A wrong name in `[checks]` stops these three gates** before the suite, with its fix.
+- **A wrong name in `[checks]` stops these four gates** before the suite, with its fix.
 - **A text over 6,000 bytes,** or texts that with the packs of the gate add up to more than
   30,000, are a `[WARN]`; Codex gets them whole.
 - **The list follows the checks.** A subtask in progress whose approval has no list, or names
@@ -606,7 +607,36 @@ until they are fixed.
 - `docs/plan/` and `feature_list.json` have to say the same of the subtask: after changing a
   spec, run `make plan`.
 
-`python3 harness/_checks.py gate <plan|task|issue> <id>` prints what the prompt gets.
+`python3 harness/_checks.py gate <plan|code|task|issue> <id>` prints what the prompt gets.
+
+### The checks in the code gate
+
+Claude answers the list in its report, `progress/impl_<id>.md`, one line per line of the list
+(the `implement` skill asks for it):
+
+```markdown
+## Will be checked
+- stability.errors: find() turns KeyError into CartError (src/shop/cart.py:31; test_unknown_product)
+```
+
+Codex reads the texts of the checks for code review and compares each line of the list with the
+code. It requests changes when the code does not meet a line, when a line has no answer or an
+untrue one, and when it finds a serious failure that was not in the list. That last finding
+starts with `[not announced]` and the name of the point. Many of them mean that the lists of
+the plan gate have to get better: `grep -rF '[not announced]' progress/review_history/`.
+
+- **Without an approved list the code gate does not start:** it stops before the suite and asks
+  for the plan gate. A finished subtask is the exception: its plan gate never runs again, so
+  Codex reviews it without a list.
+- **A code approval holds only for the checks and the list it was given with.** If you change
+  `[checks]` (or the reason of a point), or the plan is approved again with another list,
+  before the close, the close refuses and the code gate has to run again. A check that is not
+  for the code review does not matter while the list stays right.
+- If they change while the check of the code gate runs, that gate stops before the review.
+- **Claude does not see the session of Codex.** Codex prints its prompt and the files it reads.
+  When the prompt of a `plan` or `code` gate has paths of checks, the gate writes that session
+  to a temporary file and prints only where it is: follow it with `tail -f` if you want to. In
+  manual mode the gate has to print the prompt, paths included, for you to launch it.
 
 ## GitHub Project mirror (`harness.toml` `[project]`)
 

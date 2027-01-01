@@ -13,6 +13,8 @@ Codex is the only one that reads the text of a check. In the plan gate it gets t
 subtask and writes in its approval what the implementer will know of them, `## Will be
 checked`: `short_list_problem` says what is wrong with that section, and the approval is not
 valid while it says something (_verdict.py and the seal of _guard.py, so in manual mode too).
+In the code gate it gets those for code review, and that list to judge the code and the report
+of the implementer with; `approval_entries` binds the approval to both.
 
 Usage: python3 _checks.py check
          the `make check` rules. Without [checks] it prints nothing and the index is not
@@ -25,10 +27,12 @@ Usage: python3 _checks.py check
          then the chosen ones in theirs, each followed by its points that apply, as
          <check>.<point>. It never prints a partial list: an unknown subtask, an unknown
          name or a file it cannot read is a [FAIL] on stderr and exit 1.
-       python3 _checks.py gate <plan|task|issue> <N.M.K|ISS-n.k|N.M|ISS-n>
-         for review_with_codex.sh: what the prompt of that gate says of the checks, whatever
-         the `gates` of the index. plan: the path of each one, its names and the request of
-         the section. task, issue: only the names and summaries of those of its subtasks.
+       python3 _checks.py gate <plan|code|task|issue> <N.M.K|ISS-n.k|N.M|ISS-n>
+         for review_with_codex.sh: what the prompt of that gate says of the checks. plan: the
+         path of each one, whatever its `gates` in the index, its names and the request of the
+         section. code: the path of those whose `gates` have code, and the approved section;
+         without it the gate cannot run, except for a finished subtask, whose plan gate never
+         runs again. task, issue: only the names and summaries of those of its subtasks.
          Nothing when none applies. Same errors as `for`, and a text that cannot be read is
          one. A text over MAX_TEXT_BYTES, or texts that with the packs of the gate add up to
          more than _standards.MAX_GATE_BYTES, are a [WARN] on stderr: never cut.
@@ -53,6 +57,7 @@ import _review_risk
 import _standards
 from _standards import IndexFormatError, ResolveError
 from _status import say
+from _verdict_read import has_two_verdicts, read_regular, verdict_token
 
 INDEX = Path(__file__).resolve().parent.parent / "codex" / "checks" / "index.toml"
 RELEASES = "releases"
@@ -60,12 +65,13 @@ GATES = ("task", "plan", "code", "security", "task-close", "phase-close", RELEAS
 CHECK_KEYS = _standards.PACK_KEYS | {"file", "base", "points"}
 EVERY_SUBTASK = "**"  # this glob also takes a subtask without files: (only tests)
 WHERE = f"{_config.CONFIG_FILE} [checks]"
-PLAN_GATE = "plan"
+PLAN_GATE, CODE_GATE = "plan", "code"
 OWNER_GATES = ("task", "issue")  # they approve the specs of their subtasks
 MAX_TEXT_BYTES = 6_000  # what a reviewer should read at most of each text
 LIST_TITLE = "## Will be checked"
 MIN_LINES, MAX_LINES = 3, 6
 LINE_FORMAT = "- <name>: <what will be checked, in this subtask>"
+NOT_ANNOUNCED = "[not announced]"  # in a code review: a failure that the list did not say
 # What reading docs/plan/ (or feature_list.json without it) raises: the last three, for valid
 # JSON that is not a plan.
 _PLAN_ERRORS = (_review_risk.RatingError, OSError, ValueError, KeyError, TypeError, AttributeError)
@@ -160,10 +166,13 @@ def _points(what: str, value: object) -> dict[str, str]:
 
 
 def _same_sizes(checks: Iterable[Check]) -> None:
-    sizes: dict[str, int] = {}
+    first: dict[str, Check] = {}
     for check in checks:
-        if sizes.setdefault(check.file, check.size) != check.size:
-            raise IndexFormatError(f"check {check.name!r}: another size for {check.file}.md")
+        other = first.setdefault(check.file, check)
+        if other.size != check.size:
+            raise IndexFormatError(
+                f"check {check.name!r}: not the size of {other.name!r}, with the same file"
+            )
 
 
 # ── the checks of a subtask ──────────────────────────────────────────────────
@@ -228,8 +237,18 @@ def _of_gate(root: Path, gate: str, item_id: str, index_path: Path = INDEX) -> t
     if not _selected(root, index_path)[1]:
         return ()
     files = _files(root, gate, item_id)
-    found = resolve(root, files, index_path) if files is not None else ()
+    return _with_points(resolve(root, files, index_path)) if files is not None else ()
+
+
+def _with_points(found: Iterable[Applied]) -> tuple[Applied, ...]:
     return tuple(applied for applied in found if applied.names)
+
+
+def _given(gate: str, found: Iterable[Applied]) -> list[Applied]:
+    """Those whose text that gate gives to Codex."""
+    if gate in OWNER_GATES:
+        return []
+    return [applied for applied in found if gate == PLAN_GATE or gate in applied.check.gates]
 
 
 def _files(root: Path, gate: str, item_id: str) -> list[str] | None:
@@ -277,8 +296,8 @@ def _text_of(check: Check) -> Path:
     path = INDEX.parent / f"{check.file}.md"
     if not _standards._readable_inside(path, INDEX.parent):
         raise ResolveError(
-            f"the check {check.name!r} has no readable {path.name} inside the toolkit's "
-            f"codex/checks/, a fault of the toolkit: update it"
+            f"the check {check.name!r} has no readable text inside the toolkit, a fault of the "
+            "toolkit: update it"
         )
     return path
 
@@ -292,14 +311,17 @@ def _plan_step(found: Sequence[Applied]) -> str:
     for applied in found:
         lines.append(f"  - {applied.check.name}: {_text_of(applied.check)}")
         lines.append(f"    to name: {', '.join(applied.names)}")
-    left_out = [
+    if left_out := _left_out(found):
+        lines += ["Left out by the human, with the reason; do not list them:", *left_out]
+    return "\n".join([*lines, *_request()])
+
+
+def _left_out(found: Iterable[Applied]) -> list[str]:
+    return [
         f"  - {applied.check.name}.{point}: {reason}"
         for applied in found
         for point, reason in applied.not_applicable.items()
     ]
-    if left_out:
-        lines += ["Left out by the human, with the reason; do not list them:", *left_out]
-    return "\n".join([*lines, *_request()])
 
 
 def _request() -> list[str]:
@@ -319,6 +341,76 @@ def _request() -> list[str]:
     ]
 
 
+def _code_step(root: Path, item_id: str, found: Sequence[Applied]) -> str:
+    lines = ["Checks of this subtask, on top of your role: nothing here lowers what it asks for."]
+    if given := _given(CODE_GATE, found):
+        lines += [
+            "Read each file once, at this exact path, and in it only the sections of the checks",
+            "named here, and apply them to the code under review:",
+        ]
+        for applied in given:
+            lines.append(f"  - {applied.check.name}: {_text_of(applied.check)}")
+            lines.append(f"    what applies: {', '.join(applied.names)}")
+    if left_out := _left_out(given):
+        lines += [
+            "Left out by the human, with the reason: do not ask for them, but say so in your",
+            "verdict if the code contradicts a reason:",
+            *left_out,
+        ]
+    return "\n".join([*lines, *_judge_list(item_id, _approved_list(root, item_id, found))])
+
+
+def _judge_list(item_id: str, announced: Sequence[str]) -> list[str]:
+    if announced:
+        lines = [
+            "The implementer cannot read those files. All they were told is this list, approved",
+            "with the plan:",
+            *(f"  - {line}" for line in announced),
+            f"progress/impl_{item_id}.md answers it line by line under `{LIST_TITLE}`. Check each",
+            "line in the code, not in the answer. One that the code does not meet, that has no",
+            "answer, or whose answer is not true, is a finding: CHANGES_REQUESTED.",
+            "A serious failure of these checks that no line of the list says is CHANGES_REQUESTED",
+        ]
+    else:
+        lines = [
+            "The plan of this finished subtask has no short list: the implementer was told nothing",
+            "of these checks. A serious failure of one of them is CHANGES_REQUESTED",
+        ]
+    return [
+        *lines,
+        f"too: start that finding with `{NOT_ANNOUNCED}` and the name of its point. In every",
+        "finding say what fails and what would be right, in your own words: never copy those files",
+        "nor give their path.",
+    ]
+
+
+def _approved_list(root: Path, item_id: str, found: Sequence[Applied]) -> list[str]:
+    """The lines of the short list that the implementer worked with. Raises ResolveError without
+    one that is right, except in a finished subtask: its plan gate never runs again."""
+    announced, problem = _list_of(root, item_id, found)
+    if problem and _leaf(root, item_id)["status"] not in FINISHED:
+        raise ResolveError(
+            "its code cannot be reviewed without the short list of its plan, and in "
+            f"progress/plan_review_{item_id}.md {problem}. Run its plan gate again: "
+            f"./harness/review_with_codex.sh plan {item_id}"
+        )
+    return announced
+
+
+def _list_of(root: Path, item_id: str, found: Sequence[Applied]) -> tuple[list[str], str]:
+    """The lines of the approved short list; without one that is right, none and why."""
+    path = root / "progress" / f"plan_review_{item_id}.md"
+    data = read_regular(path) or b""
+    if has_two_verdicts(data):  # the plan gate refuses it too (_verdict.py)
+        return [], "there are two verdicts, by its mixed line endings"
+    if verdict_token(b"\n".join(data.splitlines())) != "PLAN_APPROVED":
+        return [], "there is no PLAN_APPROVED"
+    verdict = data.decode("utf-8", errors="replace")
+    if problem := _list_problem(verdict, found):
+        return [], problem
+    return _list_lines(_sections_of(verdict)[0])[0], ""
+
+
 def _owner_step(found: Sequence[Applied]) -> str:
     return "\n".join(
         [
@@ -330,20 +422,24 @@ def _owner_step(found: Sequence[Applied]) -> str:
     )
 
 
-def _over_limits(root: Path, item_id: str, found: Sequence[Applied]) -> Iterator[str]:
-    """A warning for each text over its limit, and one for those past the limit of the gate."""
-    sizes = {path: path.stat().st_size for path in (_text_of(a.check) for a in found)}
-    for path, size in sizes.items():
+def _over_limits(root: Path, gate: str, item_id: str, given: Sequence[Applied]) -> Iterator[str]:
+    """A warning for each text over its limit, and one for those past the limit of the gate. By
+    the names of their checks: Claude runs the gate, and gets no path."""
+    sharing: dict[Path, list[str]] = {}
+    for applied in given:
+        sharing.setdefault(_text_of(applied.check), []).append(applied.check.name)
+    sizes = {", ".join(names): path.stat().st_size for path, names in sharing.items()}
+    for names, size in sizes.items():
         if size > MAX_TEXT_BYTES:
             yield (
-                f"{path.name} has {size:,} bytes, over the limit of {MAX_TEXT_BYTES:,} per text; "
-                "Codex gets it whole"
+                f"the text of {names} has {size:,} bytes, over the limit of "
+                f"{MAX_TEXT_BYTES:,} per text; Codex gets it whole"
             )
-    total, past = _pack_bytes(root, _files(root, PLAN_GATE, item_id) or []), []
-    for path, size in sizes.items():
+    total, past = _pack_bytes(root, gate, _files(root, gate, item_id) or []), []
+    for names, size in sizes.items():
         total += size
         if total > _standards.MAX_GATE_BYTES:
-            past.append(path.name)
+            past.append(names)
     if past:
         yield (
             f"with the packs they add up to {total:,} bytes, over the limit of "
@@ -352,8 +448,8 @@ def _over_limits(root: Path, item_id: str, found: Sequence[Applied]) -> Iterator
         )
 
 
-def _pack_bytes(root: Path, files: Iterable[str]) -> int:
-    names = _standards.resolve(root, files, gate=PLAN_GATE)
+def _pack_bytes(root: Path, gate: str, files: Iterable[str]) -> int:
+    names = _standards.resolve(root, files, gate=gate)
     packs, _ = _standards.skill_files(n for n in names if n not in _standards.PY_SKILLS)
     return sum(path.stat().st_size for path in packs.values())
 
@@ -361,17 +457,45 @@ def _pack_bytes(root: Path, files: Iterable[str]) -> int:
 def print_gate(root: Path, gate: str, item_id: str) -> int:
     try:
         found = _of_gate(root, gate, item_id)
-        in_plan = bool(found) and gate == PLAN_GATE
-        step = _plan_step(found) if in_plan else _owner_step(found)
-        warnings = list(_over_limits(root, item_id, found)) if in_plan else []
+        step = _step(root, gate, item_id, found) if found else ""
+        given = _given(gate, found)
+        warnings = list(_over_limits(root, gate, item_id, given)) if given else []
     except (ResolveError, IndexFormatError, _config.ConfigError, OSError) as exc:
         say("FAIL", f"checks of {item_id}: {exc}", sys.stderr)
         return 1
     for warning in warnings:
         say("WARN", f"checks of {item_id} ({gate} gate): {warning}", sys.stderr)
-    if found:
+    if step:
         print(step)
     return 0
+
+
+def _step(root: Path, gate: str, item_id: str, found: Sequence[Applied]) -> str:
+    if gate == PLAN_GATE:
+        return _plan_step(found)
+    return _code_step(root, item_id, found) if gate == CODE_GATE else _owner_step(found)
+
+
+# ── what a code approval was given with ──────────────────────────────────────
+
+
+def approval_entries(
+    root: Path, item_id: str, files: Iterable[str], index_path: Path = INDEX
+) -> list[tuple[object, ...]]:
+    """What the code gate of a subtask hands over of the checks, for _standards.fingerprint:
+    each check for code review with the decisions of the human about its points, and the short
+    list, none if it is not right. Nothing when no check applies. The status of the subtask does
+    not count: its close changes it. Their texts are not here: they are in codex/, which
+    the record covers whole (_gate_run.toolkit_fingerprint). Same errors as `resolve`."""
+    found = _with_points(resolve(root, files, index_path))
+    if not found:
+        return []
+    checks = [
+        ("check", a.check.name, sorted(a.points), sorted(a.not_applicable.items()))
+        for a in _given(CODE_GATE, found)
+    ]
+    announced, _ = _list_of(root, item_id, found)
+    return [*sorted(checks), ("short list", announced)]
 
 
 # ── the short list of an approved plan ───────────────────────────────────────
@@ -409,8 +533,7 @@ def _has_no_checks(root: Path, index_path: Path) -> bool:
 
 
 def _list_problem(verdict: str, found: Sequence[Applied]) -> str:
-    text = RE_COMMENT.sub("", verdict.replace("\r\n", "\n").replace("\r", "\n"))
-    sections = _sections(text.split("\n"))
+    sections = _sections_of(verdict)
     if len(sections) != 1:
         return f"{'more than one' if sections else 'no'} `{LIST_TITLE}` section"
     lines, stray = _list_lines(sections[0])
@@ -423,6 +546,11 @@ def _list_problem(verdict: str, found: Sequence[Applied]) -> str:
         count = f"{len(lines)} line{'' if len(lines) == 1 else 's'}"
         return f"`{LIST_TITLE}` has {count}, not {MIN_LINES} to {MAX_LINES}"
     return ""
+
+
+def _sections_of(verdict: str) -> list[list[str]]:
+    text = RE_COMMENT.sub("", verdict.replace("\r\n", "\n").replace("\r", "\n"))
+    return _sections(text.split("\n"))
 
 
 def _sections(lines: Iterable[str]) -> list[list[str]]:
@@ -575,10 +703,10 @@ def main(argv: list[str]) -> int:
             return check(Path.cwd())
         case ["for", item_id]:
             return print_for(Path.cwd(), item_id)
-        case ["gate", gate, item_id] if gate in (PLAN_GATE, *OWNER_GATES):
+        case ["gate", gate, item_id] if gate in (PLAN_GATE, CODE_GATE, *OWNER_GATES):
             return print_gate(Path.cwd(), gate, item_id)
     print(
-        "usage: _checks.py check | for <N.M.K|ISS-n.k> | gate <plan|task|issue> <id>",
+        "usage: _checks.py check | for <N.M.K|ISS-n.k> | gate <plan|code|task|issue> <id>",
         file=sys.stderr,
     )
     return 2

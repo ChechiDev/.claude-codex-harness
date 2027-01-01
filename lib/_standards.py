@@ -344,21 +344,28 @@ def print_gate(root: Path, gate: str, item_id: str) -> int:
 # ── what a code approval was given with ──────────────────────────────────────
 
 
-def fingerprint(root: Path, files: Iterable[str], index_path: Path = INDEX) -> str:
+def fingerprint(
+    root: Path,
+    files: Iterable[str],
+    index_path: Path = INDEX,
+    *,
+    extra: Iterable[tuple[object, ...]] = (),
+) -> str:
     """One digest of the standards the code gate hands over for `files`, for the record of its
     approval (_gate_run.py): their names, whatever their order, and the content of their
     folders. "" when there is none. Raises what `resolve` and `skill_files` raise, and
     ResolveError or OSError for a file of theirs that cannot be read.
 
-    What else an approval depends on for this subtask (exceptions, profile, short list)
-    goes here too, each as entries of its own kind."""
+    `extra` is what else the approval depends on for this subtask, each as entries of its own
+    kind: the checks and the short list (_checks.approval_entries)."""
     names = resolve(root, files, index_path, gate="code")
     found, _ = skill_files(names, index_path)
-    entries = [
+    entries: list[tuple[object, ...]] = [
         ("standard", *entry)
         for name in sorted(names)
         for entry in (_tree(name, found[name].parent) if name in found else [(name, "missing")])
     ]
+    entries += extra
     return hashlib.sha256(json.dumps(entries).encode()).hexdigest() if entries else ""
 
 
