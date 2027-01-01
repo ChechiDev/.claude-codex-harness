@@ -2,7 +2,8 @@
 
 One record per gate attempt: the `make check` result, the tail of its log, HEAD,
 a fingerprint of the implementation under review (production code + the subtask's
-unit tests only, never docs/verdicts/progress) and a fingerprint of the toolkit.
+unit tests only, never docs/verdicts/progress), a fingerprint of the toolkit and one of
+the standards the gate handed over for the subtask (_standards.py; empty without any).
 
 - `should_skip_review`: a red check in code mode means Codex is not launched. Plan
   mode (red is expected) and the counterfactual re-gate are never skipped.
@@ -33,13 +34,17 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, get_args
 
 if __name__ == "__main__":  # first: see lib/__pycache__
     sys.pycache_prefix = None
+
+import _config
+import _harness
+import _standards
 
 Mode = Literal["code", "plan", "regate"]
 MODES: tuple[str, ...] = get_args(Mode)
@@ -67,6 +72,7 @@ class GateAttempt:
     impl_fp: str
     toolkit_fp: str
     created_at: str
+    standards_fp: str = ""  # a record without it is older than the standards: it had none
 
     def __post_init__(self) -> None:
         if self.mode not in MODES:
@@ -141,7 +147,15 @@ def is_stale(approved: GateAttempt, current: GateAttempt) -> bool:
         or approved.subtask != current.subtask
         or approved.impl_fp != current.impl_fp
         or approved.toolkit_fp != current.toolkit_fp
+        or approved.standards_fp != current.standards_fp
     )
+
+
+def stale_why(approved: GateAttempt, current: GateAttempt) -> str:
+    """What changed since a stale approval, for its message."""
+    if is_stale(replace(approved, standards_fp=current.standards_fp), current):
+        return "the implementation, its unit tests or the toolkit changed since"
+    return "its standards changed since"
 
 
 # ── persistence ─────────────────────────────────────────────────────────────
@@ -166,6 +180,7 @@ def record_attempt(path: Path, attempt: GateAttempt) -> None:
 _TYPES: dict[str, type] = {
     f.name: (int if f.name == "check_rc" else str) for f in fields(GateAttempt)
 }
+_DEFAULTS: dict[str, object] = {"standards_fp": ""}
 
 
 def load_attempt(path: Path) -> GateAttempt:
@@ -177,7 +192,7 @@ def load_attempt(path: Path) -> GateAttempt:
         raise GateRunError(f"bad gate-run record {path}: wrong shape or schema")
     values: dict[str, object] = {}
     for name, typ in _TYPES.items():
-        val = raw.get(name)
+        val = raw.get(name, _DEFAULTS.get(name))
         if type(val) is not typ:
             raise GateRunError(f"bad gate-run record {path}: field {name!r}")
         values[name] = val
@@ -226,9 +241,6 @@ def _path(kind: str, sid: str) -> Path:
 
 
 def _declared(sid: str) -> list[str]:
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import _harness
-
     files = _harness.leaf_files(sid)
     if files is None:
         raise GateRunError(f"subtask {sid} does not exist in docs/plan/")
@@ -240,17 +252,26 @@ def _head() -> str:
     return res.stdout.strip() if res.returncode == 0 else ""
 
 
+def _standards_fp(root: Path, declared: list[str]) -> str:
+    try:
+        return _standards.fingerprint(root, declared)
+    except (_config.ConfigError, ValueError) as exc:
+        raise GateRunError(f"the standards of the subtask cannot be known: {exc}") from exc
+
+
 def current_attempt(sid: str, rc: int, log_tail: str) -> GateAttempt:
     root = Path.cwd()
+    declared = _declared(sid)
     return GateAttempt(
         mode="code",
         subtask=sid,
         check_rc=rc,
         log_tail=log_tail,
         head=_head(),
-        impl_fp=implementation_fingerprint(root, reviewed_files(root, _declared(sid))),
+        impl_fp=implementation_fingerprint(root, reviewed_files(root, declared)),
         toolkit_fp=toolkit_fingerprint(TOOLKIT_ROOT),
         created_at=datetime.now(UTC).isoformat(timespec="seconds"),
+        standards_fp=_standards_fp(root, declared),
     )
 
 
@@ -322,9 +343,6 @@ def rotate(runs: Path, sid: str, keep: Path, limit: int = KEEP_ATTEMPTS) -> list
 def _auto_mode() -> bool:
     """Manual mode: the human runs the printed Codex command later and binds this
     record with `approve <id> <tag>`, so no numbered record is ever rotated there."""
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import _config
-
     try:
         return _config.load(Path.cwd()).codex_mode == "auto"
     except _config.ConfigError:
@@ -345,9 +363,6 @@ def _cmd_record(sid: str, rc: str, log: str, tag: str) -> int:
 
 def _cmd_approve(sid: str, tag: str) -> int:
     """Bind this run's own attempt (never another run's) to an APPROVED review."""
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import _harness
-
     if _harness.read_verdict(Path(f"progress/review_{sid}.md")) != "APPROVED":
         raise GateRunError(f"progress/review_{sid}.md is not APPROVED: nothing to bind")
     src = _attempt_path(sid, tag)
@@ -370,10 +385,11 @@ def _cmd_fresh(sid: str) -> int:
         )
         return 1
     approved = load_attempt(path)
-    if is_stale(approved, current_attempt(sid, 0, "")):
+    current = current_attempt(sid, 0, "")
+    if is_stale(approved, current):
         print(
-            f"[FAIL] {sid}: the code approval is stale (the implementation, its unit tests "
-            "or the toolkit changed since): run the code gate again",
+            f"[FAIL] {sid}: the code approval is stale ({stale_why(approved, current)}): "
+            "run the code gate again",
             file=sys.stderr,
         )
         return 1

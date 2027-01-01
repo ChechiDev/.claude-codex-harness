@@ -25,16 +25,19 @@ Usage: python3 _standards.py check
          filtered by the `gates` of the index, the py-* go to both. A pack over
          MAX_PACK_BYTES, or packs that add up to more than MAX_GATE_BYTES, are a [WARN] on
          stderr that names them: they are printed all the same, never cut. A py-* that the
-         toolkit lacks is a [WARN] too, and the only thing left out.
+         toolkit lacks is a [WARN] too, and the only thing left out. For `code`, any file of
+         those standards that cannot be read is a [FAIL]: its approval is bound to them.
 """
 
 from __future__ import annotations
 
 import difflib
+import hashlib
+import json
 import os
 import sys
 import tomllib
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -307,8 +310,11 @@ def over_limits(files: Mapping[str, Path]) -> list[str]:
 
 def print_gate(root: Path, gate: str, item_id: str) -> int:
     try:
-        files, missing = skill_files(resolve(root, subtask_files(item_id), gate=gate))
+        declared = subtask_files(item_id)
+        files, missing = skill_files(resolve(root, declared, gate=gate))
         warnings = over_limits(files)
+        if gate == "code":  # its record needs it: what would fail then, fails now
+            fingerprint(root, declared)
     except (ResolveError, IndexFormatError, _config.ConfigError, OSError) as exc:
         say("FAIL", f"standards of {item_id}: {exc}", sys.stderr)
         return 1
@@ -320,6 +326,42 @@ def print_gate(root: Path, gate: str, item_id: str) -> int:
     for path in files.values():
         print(path)
     return 0
+
+
+# ── what a code approval was given with ──────────────────────────────────────
+
+
+def fingerprint(root: Path, files: Iterable[str], index_path: Path = INDEX) -> str:
+    """One digest of the standards the code gate hands over for `files`, for the record of its
+    approval (_gate_run.py): their names, whatever their order, and the content of their
+    folders. "" when there is none. Raises what `resolve` and `skill_files` raise, and
+    ResolveError or OSError for a file of theirs that cannot be read.
+
+    What else an approval depends on for this subtask (exceptions, profile, short list)
+    goes here too, each as entries of its own kind."""
+    names = resolve(root, files, index_path, gate="code")
+    found, _ = skill_files(names, index_path)
+    entries = [
+        ("standard", *entry)
+        for name in sorted(names)
+        for entry in (_tree(name, found[name].parent) if name in found else [(name, "missing")])
+    ]
+    return hashlib.sha256(json.dumps(entries).encode()).hexdigest() if entries else ""
+
+
+def _tree(name: str, path: Path, above: frozenset[str] = frozenset()) -> Iterator[tuple[str, str]]:
+    """(name, digest) of every file under `path`, through its links, none left out. Raises
+    for anything it cannot read: what changes there would not be seen."""
+    real = os.path.realpath(path)
+    if real in above:  # a link to a folder it is in
+        return
+    if os.path.isdir(path):
+        for entry in sorted(os.listdir(path)):
+            yield from _tree(f"{name}/{entry}", path / entry, above | {real})
+    elif os.path.isfile(path):
+        yield name, hashlib.sha256(path.read_bytes()).hexdigest()
+    else:
+        raise ResolveError(f"{path} is not a file that can be read, a fault of the toolkit")
 
 
 # ── make check ───────────────────────────────────────────────────────────────

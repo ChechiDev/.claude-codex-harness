@@ -457,6 +457,14 @@ search. The other gates get none.
   check runs, with the fix. Correct it in `harness.toml`. A `py-*` that the toolkit lacks
   only warns.
 - A subtask that gets no standard has the same prompt as before.
+- **A code approval holds only for the standards it was given with.** Its record keeps a
+  digest of their names and of every file in their folders. If that changes before the close
+  (you choose another pack for those files, or the toolkit updates one of them or a `py-*`),
+  the close refuses: `the code approval is stale (its standards changed since)`. Run the code
+  gate again. A pack the subtask does not use, or that only the `plan` gate gets, never
+  matters, nor does the order of `packs`. If the list changes while the check of the code
+  gate runs, that gate stops before the review. A file of those standards that cannot be
+  read stops it before the check, with its path.
 
 ### From the single link to one link each
 
