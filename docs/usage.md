@@ -666,7 +666,8 @@ The five harness links are versioned **relative** to one machine-local anchor,
 - **With packs chosen** in `harness.toml`, `.claude/skills` is a folder with one
   link per skill and per pack, and `.claude/rules/` has a notice per pack:
   [standards](configuration.md#standards-harnesstoml-standards). `make
-  harness-link` also updates them after a change of packs.
+  harness-link` also updates them after a change of packs. A project that has the single
+  link moves to that folder with [`--migrate-skills`](configuration.md#from-the-single-link-to-one-link-each).
 - **A tracked link is never rewritten by `make harness-link`.** A project
   installed before this versions them with one machine's absolute paths
   (`/home/<login>/.claude-codex-harness/…`): broken in every other clone. `make
@@ -693,8 +694,8 @@ The five harness links are versioned **relative** to one machine-local anchor,
   undo before committing: `git checkout -- <the links> .gitignore`.
 - **CI** has no anchor: the harness targets fail as above and the project's own
   targets (`make verify`…) run, as before.
-- Claude cannot write the anchor, the links nor the notices, nor run `install.sh --link` or
-  `--migrate-links` (guards); `make harness-link` and the Python entry points
+- Claude cannot write the anchor, the links nor the notices, nor run `install.sh --link`,
+  `--migrate-links` or `--migrate-skills` (guards); `make harness-link` and the Python entry points
   also refuse an agent session. A fresh install (`install.sh <new project>`, as `py-init` runs
   it) may create the links, never retarget existing ones.
 

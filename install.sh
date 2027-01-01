@@ -7,6 +7,7 @@
 #   install.sh <project-path> --changelog [--apply] [--yes]  (activate the changelog)
 #   install.sh <project-path> --link                         (link a clone: make harness-link)
 #   install.sh <project-path> --migrate-links [--apply] [--yes]  (portable links, once)
+#   install.sh <project-path> --migrate-skills [--undo] [--apply] [--yes]  (one link per skill)
 #
 # --python delegates to lib/scaffold_python.sh (minimal Python layer) so the
 # project runs `make check` green without manual pyproject editing. install.sh
@@ -22,7 +23,9 @@
 #   <target>/harness               -> .harness/toolkit/lib
 # If the target's harness.toml already chooses packs ([standards]), .claude/skills is a
 # folder with one link per skill and per pack, and each pack has a generated notice in
-# .claude/rules/ (lib/_skill_links.py). An existing single link is not converted.
+# .claude/rules/ (lib/_skill_links.py). An existing single link is not converted here:
+# --migrate-skills does it once the project chooses packs, and --undo puts the single link
+# back (lib/_migrate_skills.py): a dry-run unless --apply, human-only, whole or not at all.
 # --link (make harness-link) links one clone on this machine: the anchor and any link
 # git does not track, kept out of git; nothing else (lib/_upgrade.py link). A project
 # whose links were versioned with absolute paths (installed before) moves to this
@@ -73,6 +76,8 @@ MIGRATE=0
 CHANGELOG=0
 LINK=0
 MIGRATE_LINKS=0
+MIGRATE_SKILLS=0
+UNDO=0
 ROLLBACK=""
 APPLY=()          # --apply / --yes, passed to lib/_upgrade.py
 TPL_LANG="python"   # template set (python | c). Not LANG: that is the exported locale.
@@ -86,6 +91,8 @@ while [ $# -gt 0 ]; do
     --changelog) CHANGELOG=1 ;;
     --link) LINK=1 ;;
     --migrate-links) MIGRATE_LINKS=1 ;;
+    --migrate-skills) MIGRATE_SKILLS=1 ;;
+    --undo) UNDO=1 ;;
     --rollback) shift; ROLLBACK="${1:-}"
       [ -n "$ROLLBACK" ] || { echo "error: --rollback needs a migration id" >&2; exit 2; } ;;
     --apply|--yes) APPLY+=("$1") ;;
@@ -109,9 +116,13 @@ case "$TPL_LANG" in python|c) ;; *) echo "error: --lang must be python or c" >&2
 for v in "$PYPKG" "$CNAME"; do
   case "$v" in --*) echo "error: --python/--c needs a name argument" >&2; exit 2 ;; esac
 done
-# --link / --migrate-links act on a clone that exists: they never create the dir.
-if { [ "$LINK" -eq 1 ] || [ "$MIGRATE_LINKS" -eq 1 ]; } && [ ! -d "$DEST" ]; then
-  echo "error: $DEST is not a directory (--link / --migrate-links need the project's clone)" >&2; exit 2
+if [ "$UNDO" -eq 1 ] && [ "$MIGRATE_SKILLS" -eq 0 ]; then
+  echo "error: --undo only goes with --migrate-skills" >&2; exit 2
+fi
+# These act on a clone that exists: they never create the dir.
+CLONE_MODES=$((LINK + MIGRATE_LINKS + MIGRATE_SKILLS))
+if [ "$CLONE_MODES" -gt 0 ] && [ ! -d "$DEST" ]; then
+  echo "error: $DEST is not a directory (--link / --migrate-links / --migrate-skills need the project's clone)" >&2; exit 2
 fi
 # Template set: Python uses templates/, C uses templates-c/.
 TPLSUB="templates"; [ "$TPL_LANG" = "c" ] && TPLSUB="templates-c"
@@ -123,16 +134,16 @@ if [ "$TOOLKIT" = "$DEST" ]; then
 fi
 
 # --- Migration / rollback of an existing project: no link, copy or commit step runs ---
-MODES=$((MIGRATE + CHANGELOG + LINK + MIGRATE_LINKS))
+MODES=$((MIGRATE + CHANGELOG + CLONE_MODES))
 if [ "$MODES" -gt 1 ] || { [ -n "$ROLLBACK" ] && [ "$MODES" -gt 0 ]; }; then
-  echo "error: --migrate, --rollback, --changelog, --link and --migrate-links are exclusive" >&2; exit 2
+  echo "error: --migrate, --rollback, --changelog, --link, --migrate-links and --migrate-skills are exclusive" >&2; exit 2
 fi
-if [ "${#APPLY[@]}" -gt 0 ] && [ $((MIGRATE + CHANGELOG + MIGRATE_LINKS)) -eq 0 ] && [ -z "$ROLLBACK" ]; then
-  echo "error: --apply/--yes only go with --migrate, --rollback, --changelog or --migrate-links" >&2; exit 2
+if [ "${#APPLY[@]}" -gt 0 ] && [ $((MIGRATE + CHANGELOG + MIGRATE_LINKS + MIGRATE_SKILLS)) -eq 0 ] && [ -z "$ROLLBACK" ]; then
+  echo "error: --apply/--yes only go with --migrate, --rollback, --changelog, --migrate-links or --migrate-skills" >&2; exit 2
 fi
-if [ "$LINK" -eq 1 ] || [ "$MIGRATE_LINKS" -eq 1 ]; then
+if [ "$CLONE_MODES" -gt 0 ]; then
   if [ "$FORCE" -eq 1 ] || [ -n "$PYPKG$CNAME$SRC_DIRS" ] || [ "$TPL_LANG" != python ]; then
-    echo "error: --link and --migrate-links take no other option (but --apply/--yes)" >&2; exit 2
+    echo "error: --link, --migrate-links and --migrate-skills take no other option (but --apply/--yes)" >&2; exit 2
   fi
 fi
 if [ "$LINK" -eq 1 ]; then
@@ -140,6 +151,10 @@ if [ "$LINK" -eq 1 ]; then
 fi
 if [ "$MIGRATE_LINKS" -eq 1 ]; then
   exec python3 "$TOOLKIT/lib/_upgrade.py" migrate-links "$DEST" "${APPLY[@]}"
+fi
+if [ "$MIGRATE_SKILLS" -eq 1 ]; then
+  STEP=convert; [ "$UNDO" -eq 1 ] && STEP=undo
+  exec python3 "$TOOLKIT/lib/_migrate_skills.py" "$STEP" "$DEST" "${APPLY[@]}"
 fi
 if [ "$CHANGELOG" -eq 1 ]; then
   exec python3 "$TOOLKIT/lib/_changelog.py" activate "$DEST" "${APPLY[@]}"

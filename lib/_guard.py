@@ -199,8 +199,8 @@ MSG_SEAL = (
     "the legacy inventory or the attempt ledger) is done by the Codex gate itself (or by the "
     "human in manual mode), never by Claude. The changelog activation (install.sh "
     "--changelog), linking a clone to a toolkit (install.sh --link, make harness-link), the "
-    "links migration (install.sh --migrate-links) and `_changelog.py consolidate --apply` "
-    "are the human's too."
+    "links and skills migrations (install.sh --migrate-links, --migrate-skills) and "
+    "`_changelog.py consolidate --apply` are the human's too."
 )
 MSG_DELEGATED = (
     "BLOCKED: '{cmd}' runs work in another terminal, pane or agent session, where neither "
@@ -1329,20 +1329,25 @@ SEALERS: dict[str, frozenset[str]] = {
     "_changelog.py": frozenset({"activate", "install"}),
     "_releases.py": frozenset({"seal"}),
     # Only with a flag (SEAL_WITH_FLAG): the changelog activation, and --link /
-    # --migrate-links, which point every harness link (hooks included) at a toolkit.
+    # --migrate-links, which point every harness link (hooks included) at a toolkit, and
+    # --migrate-skills, which replaces .claude/skills.
     "install.sh": frozenset(),
+    "_migrate_skills.py": frozenset({"convert", "undo"}),
 }
 # A subcommand that seals only with one of these flags, anywhere after it ("" = no
 # subcommand).
 SEAL_WITH_FLAG: dict[str, tuple[str, frozenset[str]]] = {
     "_changelog.py": ("consolidate", frozenset({"--apply"})),
-    "install.sh": ("", frozenset({"--changelog", "--link", "--migrate-links"})),
+    "install.sh": (
+        "",
+        frozenset({"--changelog", "--link", "--migrate-links", "--migrate-skills"}),
+    ),
 }
 
 
 # Scripts whose sealing subcommand counts anywhere in the call, not only first (review
 # rel1rev #1): their main() is strict, but the guard stays fail-closed on the order.
-SEAL_ANYWHERE = frozenset({"_changelog.py"})
+SEAL_ANYWHERE = frozenset({"_changelog.py", "_migrate_skills.py"})
 
 
 def _seals(script: str, tail: list[str], unknown: frozenset[str] = frozenset()) -> bool:
@@ -4113,7 +4118,8 @@ def _link_findings() -> tuple[list[str], list[str]]:
         elif path.resolve() != target.resolve():
             found.append(f"{rel}: points to {os.readlink(path)} (expected {target}); {fix}")
     if want is None:
-        return found + _unlinked_packs(), []
+        unlinked = _upgrade.unlinked_packs(ROOT)
+        return found + ([unlinked] if unlinked else []), []
     warnings, refusals = _skill_links.review(
         ROOT, want, lambda rel: bool(_git_out("ls-files", "--", rel)), fix
     )
@@ -4139,18 +4145,6 @@ def _chosen_packs() -> tuple[str, ...] | None:
         return _config.load_standards(ROOT)
     except ConfigError:
         return ()
-
-
-def _unlinked_packs() -> list[str]:
-    """A project installed before it chose its packs: Claude does not get them."""
-    packs = _chosen_packs()
-    if not packs or not (ROOT / _skill_links.SKILLS).is_symlink():
-        return []
-    return [
-        f".claude/skills is one link to all of the toolkit's skills/: the chosen packs "
-        f"({', '.join(map(repr, packs))}) have no link nor notice here, so Claude does not get "
-        "them. The harness cannot convert an existing project yet"
-    ]
 
 
 def _versioned_absolute_links(want: _skill_links.Wanted | None) -> list[str]:
