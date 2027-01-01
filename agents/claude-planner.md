@@ -80,10 +80,10 @@ user, never run a gate, never set or change a `status:` (except writing
    behaviour, right before `- acceptance:`, as `- migrates:` (`  - tests/acceptance/test_<id>.<ext>`),
    and say in `## Description` which criterion changes and why. Only real sealed
    oracles, only the ones that must change; the task gate freezes the list.
-   **Sealed oracles already red** because of a done subtask: the subtask that repairs them
-   goes first and lists them in `migrates:`. A sealed oracle of a done subtask that is red only
-   because it runs one of those in a child process, and does not change, goes right after
-   it, as `- reruns:` (same format). `## Description` names each red test, what is wrong in it,
+   **Sealed oracles already red** because of a done subtask, or of the code of the subtask in
+   progress: the subtask that repairs them (that one in the second case) goes first and lists
+   them in `migrates:`. A sealed oracle of a done subtask that is red only because it runs
+   one of those in a child process, and does not change, goes right after it, as `- reruns:` (same format). `## Description` names each red test, what is wrong in it,
    and which one runs which. The task gate leaves out only those files; the code gate runs them.
    **Changelog declaration**: when the project's changelog is activated
    (`.harness/changelog.json` exists), every spec that is not `baseline` also

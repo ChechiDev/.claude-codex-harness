@@ -1368,8 +1368,9 @@ fi
 # filtered means no third run (fail-closed, the #27 rule applies).
 # Issue #125 (B1): every re-gate (stack, roadmap, phase, task) gets the third run too;
 # its T is the in-progress subtask's own oracle (`_expect_red.py leaf`).
-# A task re-gate adds what a pending subtask of that task will repair (fly-in 3.4.17): the
-# sealed oracles in the `migrates:` and `reruns:` of its spec (`_expect_red.py pending`).
+# A task re-gate adds what a pending or in-progress subtask of that task has yet to repair
+# (fly-in 3.4.17, 3.5.7): the sealed oracles in the `migrates:` and `reruns:` of its spec
+# (`_expect_red.py pending`).
 TOLERATED_CFG=""
 pending_repairs() { python3 "$HARNESS_DIR/_expect_red.py" pending "$ID" 2>/dev/null; }
 # $1 = the lines of pending_repairs, $2 = migrates|reruns: those paths, comma separated.
@@ -1382,20 +1383,26 @@ pending_rule() {
     "Files of T in the pending \`migrates:\` of task $ID: $migrated" \
     "Files of T in its pending \`reruns:\`: ${reruns:-none}"
   printf '\n%s' \
-    "They are sealed oracles of done subtasks, unchanged since their seals. The pending subtask" \
-    "that declares them repairs them, and it cannot start before this approval. For them this" \
+    "They are sealed oracles of done subtasks, unchanged since their seals. The subtask that" \
+    "declares them repairs them, and it cannot before this approval: a pending one cannot start," \
+    "and the plan gate of one in progress runs after this one. For them this" \
     "rule replaces the one above: account for each failure of those files in the counterfactual run," \
     "and for each test of them that its log does not prove passed (a C test binary stops at its first" \
     "failure, and make or pytest may stop before the rest: no run after that is no proof); one that" \
     "passed needs no line. For a migrates: file, name" \
-    "the pending spec and quote what it says is wrong in that test and will change; for a reruns:" \
+    "the spec that declares it and quote what it says is wrong in that test and will change (or," \
+    "when progress/oracle_migrations/ has the record of that subtask, its plan gate already rewrote" \
+    "it: say why it stays red until the subtask is built); for a reruns:" \
     "file, show with file:line that the failing test runs, in a child process, a test of a" \
     "migrates: file of the same spec, and with the log that this child test is what failed. A" \
     "failure with any other cause (a defect of the code the spec does not say, a lint, type or" \
     "import error, a file that does not need the change) blocks: request changes. So does any" \
     "failure of the counterfactual run that neither this rule nor the one above explains, whatever" \
     "the third run says: that one has no coverage threshold, so a coverage failure in the log of the" \
-    "counterfactual run blocks too."
+    "counterfactual run blocks too." \
+    "With a subtask in progress the tree also holds its uncommitted work. Read the diff of" \
+    "every changed, new or deleted file of tests/ outside T (git status lists them): one that is" \
+    "not work of that subtask, or that removes or weakens a test that would fail now, blocks."
 }
 third_run_step() {
   local iid="$1" target="$2" files rc log mode="issue mode" why repairs="" stay=""
@@ -1427,7 +1434,7 @@ rewrites it), or of the sealed one as its rejected re-plan left it"
     repairs="$(pending_repairs)" || repairs=""
     stay="$(python3 "$HARNESS_DIR/_expect_red.py" pending "$ID" 2>&1 >/dev/null)" || stay=""
     [ -z "$stay" ] || printf '\n%s\n%s' \
-      "Not all that the pending subtasks declare in migrates: or reruns: was left out, because:" \
+      "Not all that the pending or in-progress subtasks declare in migrates: or reruns: was left out, because:" \
       "$(printf '%s\n' "$stay" | sed 's/^/  - /')"
     files="$(printf '%s\n%s\n' "$files" "$(printf '%s\n' "$repairs" | sed 's/^[a-z]*://')" |
       sed '/^$/d' | LC_ALL=C sort -u)"
