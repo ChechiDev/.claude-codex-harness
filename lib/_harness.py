@@ -69,7 +69,6 @@ import glob
 import json
 import os
 import re
-import stat
 import subprocess
 import sys
 from collections.abc import Callable
@@ -301,28 +300,6 @@ def read_verdict(path: Path) -> str:
     except OSError:
         return ""
     return match.group(1) if match else ""
-
-
-def read_regular(path: Path) -> bytes | None:
-    """The bytes of a regular, non-symlink file; None for anything else or nothing."""
-    try:
-        if not stat.S_ISREG(os.lstat(path).st_mode):
-            return None
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    except OSError:
-        return None
-    with os.fdopen(fd, "rb") as handle:
-        return handle.read()
-
-
-def verdict_token(data: bytes) -> str:
-    match = RE_VERDICT.search(data.decode("utf-8", errors="replace"))
-    return match.group(1) if match else ""
-
-
-def has_two_verdicts(data: bytes) -> bool:
-    """The first one depends on the line endings: read_verdict normalises them."""
-    return verdict_token(data) not in ("", verdict_token(b"\n".join(data.splitlines())))
 
 
 # ── task flow (issue #62) ────────────────────────────────────────────────────

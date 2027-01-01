@@ -57,6 +57,7 @@ import _review_risk
 import _standards
 from _standards import IndexFormatError, ResolveError
 from _status import say
+from _verdict_read import has_two_verdicts, read_regular, verdict_token
 
 INDEX = Path(__file__).resolve().parent.parent / "codex" / "checks" / "index.toml"
 RELEASES = "releases"
@@ -399,10 +400,10 @@ def _approved_list(root: Path, item_id: str, found: Sequence[Applied]) -> list[s
 def _list_of(root: Path, item_id: str, found: Sequence[Applied]) -> tuple[list[str], str]:
     """The lines of the approved short list; without one that is right, none and why."""
     path = root / "progress" / f"plan_review_{item_id}.md"
-    data = _harness.read_regular(path) or b""
-    if _harness.has_two_verdicts(data):  # the plan gate refuses it too (_verdict.py)
+    data = read_regular(path) or b""
+    if has_two_verdicts(data):  # the plan gate refuses it too (_verdict.py)
         return [], "there are two verdicts, by its mixed line endings"
-    if _harness.verdict_token(b"\n".join(data.splitlines())) != "PLAN_APPROVED":
+    if verdict_token(b"\n".join(data.splitlines())) != "PLAN_APPROVED":
         return [], "there is no PLAN_APPROVED"
     verdict = data.decode("utf-8", errors="replace")
     if problem := _list_problem(verdict, found):

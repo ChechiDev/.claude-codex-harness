@@ -58,14 +58,9 @@ if __name__ == "__main__":  # first: see lib/__pycache__
 
 import _checks
 from _harness import FEATURES_FILE as FEATURES
-from _harness import (
-    RE_VERDICT,
-    has_two_verdicts,
-    missing_close_commits,
-    read_regular,
-    verdict_token,
-)
+from _harness import RE_VERDICT, missing_close_commits
 from _status import say
+from _verdict_read import has_two_verdicts, read_regular, verdict_token
 
 GATE_TOKENS: dict[str, str] = {
     "roadmap": "ROADMAP_APPROVED",

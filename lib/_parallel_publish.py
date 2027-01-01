@@ -67,6 +67,7 @@ from _parallel import Refusal, Refused
 from _parallel_lock import close_lock_problems, leaving_problems, paused_problems
 from _parallel_registry import Line, PullRequest, Registry, RegistryError
 from _status import say
+from _verdict_read import read_regular
 
 GATE = "task-close"
 APPROVED = _verdict.GATE_TOKENS[GATE]
@@ -206,7 +207,7 @@ def _require_committed(tid: str) -> None:
 
 
 def _verdict_file(rel: str) -> bytes | None:
-    return _harness.read_regular(Path(rel))
+    return read_regular(Path(rel))
 
 
 def _repeats(committed: bytes, now: bytes) -> bool:
