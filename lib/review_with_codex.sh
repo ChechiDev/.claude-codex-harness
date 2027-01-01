@@ -23,6 +23,8 @@
 # them to the codex CLI; a subtask's plan/code gates may raise the effort and add
 # checklists by its risk/surfaces rating (issue #44, _review_risk.py), and so may the
 # phase/task/issue gates by the strictest rating of their subtasks (issue #107).
+# The plan and code gates also hand Codex the paths of the standards that apply to the
+# files: of the subtask (Track 2, _standards.py); none applies, the prompt does not change.
 # Execution mode via harness.toml [codex] mode:
 #   auto   (default) → runs codex
 #   manual           → prints the command and prompt for you to launch it yourself
@@ -1281,6 +1283,21 @@ $_LISTS"
   unset _POLICY _WHY _LISTS _APPLY ;;
 esac
 
+# Standards (Track 2, _standards.py): the paths of the ones the files: of this subtask get.
+# The role already asks for the py-* in Python: the same ones, so they are read once. Fails
+# closed on a wrong selection; over a size limit it warns and hands them all.
+STANDARDS_STEP=""
+case "$PHASE" in plan|code)
+  _PATHS="$(python3 "$HARNESS_DIR/_standards.py" gate "$PHASE" "$ID")" || exit 1
+  [ -z "$_PATHS" ] || STANDARDS_STEP="
+
+Standards of this subtask, chosen by its files: read each file once, at this exact path, and
+apply it as authoritative on top of your role. A py-* listed here is the skill of that name
+that your role asks for: do not look for it nor open another copy.
+$(printf '%s\n' "$_PATHS" | sed 's/^/  - /')"
+  unset _PATHS ;;
+esac
+
 # What this gate reviews, and where its verdict goes.
 case "$PHASE" in
   roadmap)
@@ -1789,7 +1806,7 @@ Test suite: this sandbox cannot run it (local sockets are blocked).
 Do NOT run \`make check\`, \`make verify\`, the tests or anything that runs them.
 The harness ran \`$CHECK_CMD\` outside the sandbox just before this session:
 exit code $CHECK_RC, full output in $CHECK_LOG.
-That result is the one AGENTS.md step 1 asks for.$LEFT_OUT_STEP$PARTIAL_STEP$ASSUME_STEP$CLOSE_STEP$POLICY_STEP$REPLAN_STEP$SKIPPED_STEP
+That result is the one AGENTS.md step 1 asks for.$LEFT_OUT_STEP$PARTIAL_STEP$ASSUME_STEP$CLOSE_STEP$POLICY_STEP$STANDARDS_STEP$REPLAN_STEP$SKIPPED_STEP
 
 Respect your role's output contract (write the verdict/result to the indicated
 progress/ file and return a single reference line).

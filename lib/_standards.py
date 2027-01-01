@@ -19,11 +19,19 @@ Usage: python3 _standards.py check
          per line: the chosen packs in their order, then the py-* skills. Nothing when
          none applies. It never prints a partial list: an unknown subtask, a chosen name
          without a pack or a file it cannot read is a [FAIL] on stderr and exit 1.
+       python3 _standards.py gate <plan|code> <N.M.K|ISS-n.k>
+         for review_with_codex.sh: the path of the SKILL.md of each of those standards that
+         the gate gets, one per line. Same order and same errors as `for`; the packs are
+         filtered by the `gates` of the index, the py-* go to both. A pack over
+         MAX_PACK_BYTES, or packs that add up to more than MAX_GATE_BYTES, are a [WARN] on
+         stderr that names them: they are printed all the same, never cut. A py-* that the
+         toolkit lacks is a [WARN] too, and the only thing left out.
 """
 
 from __future__ import annotations
 
 import difflib
+import os
 import sys
 import tomllib
 from collections.abc import Iterable, Mapping, Sequence
@@ -41,6 +49,10 @@ from _status import say
 
 INDEX = Path(__file__).resolve().parent.parent / "packs" / "index.toml"
 GATES = ("plan", "code")  # the gates whose reviewer can get a pack
+# What a reviewer should read at most: of each pack, and of all of them in one gate (about
+# 3k and 7.5k tokens). The py-* do not count.
+MAX_PACK_BYTES = 12_000
+MAX_GATE_BYTES = 30_000
 REQUIRED_KEYS = frozenset({"summary", "globs", "gates", "size"})
 PACK_KEYS = REQUIRED_KEYS | {"formerly"}
 # The user's skills that say how Python is written. All four go with any .py: its path does
@@ -152,19 +164,26 @@ def _unique_names(index: Mapping[str, Pack]) -> None:
 
 def _not_skills(index: Mapping[str, Pack], skills: Path) -> None:
     """The user's skill always wins: both would be the same link in .claude/skills."""
-    if taken := [name for name in index if (skills / name).exists()]:
+    if taken := [name for name in index if os.path.exists(skills / name)]:
         raise IndexFormatError(f"pack {taken[0]!r}: the toolkit's skills/ has that name")
 
 
 # ── the standards of a subtask ───────────────────────────────────────────────
 
 
-def resolve(root: Path, files: Iterable[str], index_path: Path = INDEX) -> tuple[str, ...]:
+def resolve(
+    root: Path, files: Iterable[str], index_path: Path = INDEX, *, gate: str | None = None
+) -> tuple[str, ...]:
     """The names of the standards that apply to `files`: the chosen packs in their order,
-    then the py-* skills. The index is read only if the project chose some pack. Raises
-    ResolveError, IndexFormatError or ConfigError: never a partial list."""
+    then the py-* skills. With `gate`, only the packs that the index gives to that gate. The
+    index is read only if the project chose some pack. Raises ResolveError,
+    IndexFormatError or ConfigError: never a partial list."""
     paths = [_project_path(rel) for rel in files]
-    packs = [pack.name for pack in _chosen(root, index_path) if _applies(pack.globs, paths)]
+    packs = [
+        pack.name
+        for pack in _chosen(root, index_path)
+        if _applies(pack.globs, paths) and (gate is None or gate in pack.gates)
+    ]
     return (*packs, *(PY_SKILLS if _applies(PY_GLOBS, paths) else ()))
 
 
@@ -221,6 +240,85 @@ def print_for(root: Path, item_id: str) -> int:
         return 1
     for name in names:
         print(name)
+    return 0
+
+
+# ── what a Codex gate gets ───────────────────────────────────────────────────
+
+
+def skill_files(
+    names: Iterable[str], index_path: Path = INDEX
+) -> tuple[dict[str, Path], list[str]]:
+    """The SKILL.md of each standard, in the toolkit itself (the links of a project may be
+    missing or out of date), and the py-* it cannot give. Those only warn: no project chose
+    them, and the role of the reviewer asks for them by name all the same. A pack that
+    cannot be given raises ResolveError."""
+    toolkit = index_path.parent.parent
+    found: dict[str, Path] = {}
+    missing = []
+    for name in names:
+        folder = "skills" if name in PY_SKILLS else "packs"
+        path = toolkit / folder / name / "SKILL.md"
+        if _readable_inside(path, toolkit / folder):
+            found[name] = path
+        elif name in PY_SKILLS:
+            missing.append(name)
+        else:
+            raise ResolveError(
+                f"the pack {name!r} has no readable {name}/SKILL.md inside the toolkit's packs/, "
+                f"a fault of the toolkit: update it, or remove the pack from {_config.CONFIG_FILE}"
+            )
+    return found, missing
+
+
+def _readable_inside(path: Path, folder: Path) -> bool:
+    """This user can read it and no link, of it or of the folder, leads elsewhere (the rule of
+    the links of a project, _skill_links.py). False, never an error, in a closed folder."""
+    home = Path(os.path.realpath(folder.parent)) / folder.name
+    return (
+        os.path.isfile(path)
+        and os.access(path, os.R_OK)
+        and Path(os.path.realpath(path)).is_relative_to(home)
+    )
+
+
+def over_limits(files: Mapping[str, Path]) -> list[str]:
+    """A warning for each pack over its limit, and one for those past the limit of the gate."""
+    sizes = {name: path.stat().st_size for name, path in files.items() if name not in PY_SKILLS}
+    out = [
+        f"the pack {name!r} has {size:,} bytes, over the limit of {MAX_PACK_BYTES:,} per pack; "
+        "Codex gets it whole"
+        for name, size in sizes.items()
+        if size > MAX_PACK_BYTES
+    ]
+    total, past = 0, []
+    for name, size in sizes.items():
+        total += size
+        if total > MAX_GATE_BYTES:
+            past.append(name)
+    if past:
+        out.append(
+            f"its packs add up to {total:,} bytes, over the limit of {MAX_GATE_BYTES:,} per "
+            f"gate; past it: {', '.join(past)}. Codex gets them all; to spend less, remove "
+            f"from {_config.CONFIG_FILE} [standards] packs the ones it can do without"
+        )
+    return out
+
+
+def print_gate(root: Path, gate: str, item_id: str) -> int:
+    try:
+        files, missing = skill_files(resolve(root, subtask_files(item_id), gate=gate))
+        warnings = over_limits(files)
+    except (ResolveError, IndexFormatError, _config.ConfigError, OSError) as exc:
+        say("FAIL", f"standards of {item_id}: {exc}", sys.stderr)
+        return 1
+    for warning in warnings:
+        say("WARN", f"standards of {item_id} ({gate} gate): {warning}", sys.stderr)
+    if missing:
+        text = f"the toolkit has no readable {', '.join(missing)}: Codex does not get the path"
+        say("WARN", f"standards of {item_id} ({gate} gate): {text}", sys.stderr)
+    for path in files.values():
+        print(path)
     return 0
 
 
@@ -290,7 +388,12 @@ def main(argv: list[str]) -> int:
             return check(Path.cwd())
         case ["for", item_id]:
             return print_for(Path.cwd(), item_id)
-    print("usage: _standards.py check | for <N.M.K|ISS-n.k>", file=sys.stderr)
+        case ["gate", gate, item_id] if gate in GATES:
+            return print_gate(Path.cwd(), gate, item_id)
+    print(
+        "usage: _standards.py check | for <N.M.K|ISS-n.k> | gate <plan|code> <N.M.K|ISS-n.k>",
+        file=sys.stderr,
+    )
     return 2
 
 
