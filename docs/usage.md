@@ -521,7 +521,7 @@ Recoverable states it names (besides the usual gate steps):
 | last code gate stopped on a red check | `fix <id>: the check was red ...`, then the code gate |
 | last gate run crashed or was killed | `<plan\|code> gate again (last attempt: ...)` |
 | `PLAN_APPROVED`, no acceptance seal, gate stopped before sealing | `finish the seal ...` (plan gate again); manual mode: the human seals |
-| `APPROVED`, but the bound approval no longer covers the tree, the toolkit or the standards of the subtask | `the code approval of <id> ...: code gate again` |
+| `APPROVED`, but the bound approval no longer covers the tree, the toolkit, or the standards or checks of the subtask | `the code approval of <id> ...: code gate again` |
 | `progress/close_<id>.msg` waiting and the ledger says the close failed, or the code approval still covers the tree (`doc` would refuse); a stale approval with code-gate attempts in the ledger, or a used-up close budget, comes first | `retry the close of <id> (...): ... close <id>` |
 | close pending, its reference doc fails the doc gate (issue #133) or its changelog fragment is missing (activated) | `close: ... doc <id> (last attempt: ...)` (repair mode) |
 | a doc repair changed files outside the doc, or the repairs ran out | `needs human: the close of <id> failed ...` |

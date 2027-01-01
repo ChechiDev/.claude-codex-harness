@@ -206,7 +206,7 @@ def _require_committed(tid: str) -> None:
 
 
 def _verdict_file(rel: str) -> bytes | None:
-    return _verdict._read_regular(Path(rel))
+    return _harness.read_regular(Path(rel))
 
 
 def _repeats(committed: bytes, now: bytes) -> bool:

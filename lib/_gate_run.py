@@ -3,7 +3,8 @@
 One record per gate attempt: the `make check` result, the tail of its log, HEAD,
 a fingerprint of the implementation under review (production code + the subtask's
 unit tests only, never docs/verdicts/progress), a fingerprint of the toolkit and one of
-the standards the gate handed over for the subtask (_standards.py; empty without any).
+the standards and checks the gate handed over for the subtask, with the short list of its plan
+(_standards.py, _checks.py; empty without any).
 
 - `should_skip_review`: a red check in code mode means Codex is not launched. Plan
   mode (red is expected) and the counterfactual re-gate are never skipped.
@@ -42,6 +43,7 @@ from typing import Literal, get_args
 if __name__ == "__main__":  # first: see lib/__pycache__
     sys.pycache_prefix = None
 
+import _checks
 import _config
 import _harness
 import _standards
@@ -155,7 +157,7 @@ def stale_why(approved: GateAttempt, current: GateAttempt) -> str:
     """What changed since a stale approval, for its message."""
     if is_stale(replace(approved, standards_fp=current.standards_fp), current):
         return "the implementation, its unit tests or the toolkit changed since"
-    return "its standards changed since"
+    return "its standards or checks changed since"
 
 
 # ── persistence ─────────────────────────────────────────────────────────────
@@ -252,11 +254,14 @@ def _head() -> str:
     return res.stdout.strip() if res.returncode == 0 else ""
 
 
-def _standards_fp(root: Path, declared: list[str]) -> str:
+def _standards_fp(root: Path, sid: str, declared: list[str]) -> str:
     try:
-        return _standards.fingerprint(root, declared)
+        checks = _checks.approval_entries(root, sid, declared)
+        return _standards.fingerprint(root, declared, extra=checks)
     except (_config.ConfigError, ValueError) as exc:
-        raise GateRunError(f"the standards of the subtask cannot be known: {exc}") from exc
+        raise GateRunError(
+            f"the standards and checks of the subtask cannot be known: {exc}"
+        ) from exc
 
 
 def current_attempt(sid: str, rc: int, log_tail: str) -> GateAttempt:
@@ -271,7 +276,7 @@ def current_attempt(sid: str, rc: int, log_tail: str) -> GateAttempt:
         impl_fp=implementation_fingerprint(root, reviewed_files(root, declared)),
         toolkit_fp=toolkit_fingerprint(TOOLKIT_ROOT),
         created_at=datetime.now(UTC).isoformat(timespec="seconds"),
-        standards_fp=_standards_fp(root, declared),
+        standards_fp=_standards_fp(root, sid, declared),
     )
 
 

@@ -356,15 +356,14 @@ def test_a_check_without_its_text_stops_the_plan_gate(
         text.symlink_to(toolkit / "moved.md")
     code, out, err = _run_checks(toolkit, two_lanes, "gate", "plan", "1.1.1")
     assert (code, out) == (1, "")
-    assert "[FAIL]" in err and "'stability'" in err and "stability.md" in err
+    assert "[FAIL]" in err and "'stability'" in err and ".md" not in err
 
 
-@pytest.mark.parametrize("args", [("gate",), ("gate", "code", "1.1.1"), ("gate", "plan", "1", "x")])
-def test_only_three_gates_have_checks(toolkit: Path, plan: Plan, args: tuple[str, ...]) -> None:
-    """The code gate comes later (B3)."""
+@pytest.mark.parametrize("args", [("gate",), ("gate", "phase", "01"), ("gate", "plan", "1", "x")])
+def test_only_four_gates_have_checks(toolkit: Path, plan: Plan, args: tuple[str, ...]) -> None:
     code, out, err = _run_checks(toolkit, plan, *args)
     assert (code, out) == (2, "")
-    assert "gate <plan|task|issue>" in err
+    assert "gate <plan|code|task|issue>" in err
 
 
 # ── limits ───────────────────────────────────────────────────────────────────
@@ -380,7 +379,8 @@ def test_a_text_over_its_limit_warns_once_and_is_given_whole(
     (toolkit / "codex" / "checks" / "static.md").write_bytes(b"x" * 6_001)
     code, out, err = _run_checks(toolkit, two_lanes, "gate", "plan", "1.1.1")
     assert code == 0 and out.count("static.md") == 2
-    assert err.count("[WARN]") == 1 and "static.md has 6,001 bytes" in err and "6,000" in err
+    assert err.count("[WARN]") == 1 and ".md" not in err  # who runs the gate does not get it
+    assert "the text of lint, component has 6,001 bytes" in err and "6,000" in err
 
 
 def test_the_packs_count_for_the_limit_of_the_gate(toolkit: Path, two_lanes: Plan) -> None:
@@ -396,7 +396,7 @@ def test_the_packs_count_for_the_limit_of_the_gate(toolkit: Path, two_lanes: Pla
     code, out, err = _run_checks(toolkit, two_lanes, "gate", "plan", "1.1.1")
     assert code == 0 and "stability.md" in out
     assert err.count("[WARN]") == 1
-    assert "32,000 bytes" in err and "30,000" in err and "past it: stability.md" in err
+    assert "32,000 bytes" in err and "30,000" in err and "past it: stability." in err
 
 
 # ── the gates ────────────────────────────────────────────────────────────────
@@ -534,8 +534,9 @@ def _without_the_step(toolkit: Path) -> None:
     script = toolkit / "lib" / "review_with_codex.sh"
     before, rest = script.read_text().split('CHECKS_STEP=""\n', 1)
     _, after = rest.split("esac\n", 1)
-    assert after.count("$CHECKS_STEP") == 1
-    script.write_text(before + after.replace("$CHECKS_STEP", ""))
+    again = '  checks_unchanged || CHANGED="checks"\n'  # in the code gate, after its check
+    assert after.count("$CHECKS_STEP") == after.count(again) == 1
+    script.write_text(before + after.replace("$CHECKS_STEP", "").replace(again, ""))
 
 
 def _said(res: subprocess.CompletedProcess[str]) -> tuple[int, str, str]:
