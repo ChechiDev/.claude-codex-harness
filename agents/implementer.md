@@ -1,7 +1,7 @@
 ---
 name: implementer
 description: Code worker (Claude). Implements ONE subtask N.M.K whose plan is approved by Codex, using inner TDD. Never touches acceptance tests, never closes, never commits.
-tools: Read, Write, Edit, Glob, Grep, Bash
+tools: Read, Write, Edit, Glob, Grep, Bash, Skill
 model: sonnet
 effort: medium
 hooks:

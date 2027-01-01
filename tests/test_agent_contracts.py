@@ -30,6 +30,45 @@ def test_implement_skill_is_language_neutral() -> None:
     assert "progress/impl_" in text
 
 
+def _tools(agent: Path) -> list[str]:
+    (line,) = [x for x in agent.read_text().splitlines() if x.startswith("tools:")]
+    return line.removeprefix("tools:").replace(" ", "").split(",")
+
+
+def test_only_the_implementer_gets_the_skill_tool() -> None:
+    # Track 2 D14: without it no skill ever loads in the subagent.
+    assert _tools(IMPLEMENTER) == ["Read", "Write", "Edit", "Glob", "Grep", "Bash", "Skill"]
+    others = [path for path in IMPLEMENTER.parent.glob("*.md") if path != IMPLEMENTER]
+    assert others and not [path.name for path in others if "Skill" in _tools(path)]
+
+
+def test_implement_loads_the_standards_of_the_subtask_before_writing() -> None:
+    text = IMPLEMENT.read_text()
+    loop = text.split("## Implementation Loop")[1].split("## Output Format")[0]
+    command = "python3 harness/_standards.py for <N.M.K>"
+    assert loop.index(command) < loop.index("Skill tool") < loop.index("Write the unit test")
+    assert "`blocked` in `progress/current.md` is the exception" in " ".join(
+        loop.split()
+    )  # to say `blocked`
+    report = loop.split("**Report**")[1]
+    assert "## Standards" in report and "none" in report
+
+
+def test_implement_applies_that_step_in_harness_projects() -> None:
+    """The rest of the skill yields to the harness there; the implementer would skip it."""
+    contract = " ".join(IMPLEMENT.read_text().split("## Hard Rules")[0].replace("> ", "").split())
+    assert "step 2" in contract and "also in harness projects" in contract
+    assert "`## Standards` of the report" in contract
+
+
+def test_the_implementer_is_told_to_load_the_implement_skill() -> None:
+    """Its own file says to follow it, not to load it: in the list of skills it sees only
+    this text (measured: without it, no run of five loaded it; with it, all of four)."""
+    (description,) = [x for x in IMPLEMENT.read_text().splitlines() if x.startswith("description:")]
+    assert "with the Skill tool BEFORE any other action" in description
+    assert "harness implementer agent" in description
+
+
 def test_leader_creates_the_task_branch() -> None:
     # One branch per task N.M (skills/github/branch); one commit per subtask N.M.K.
     text = LEADER.read_text()
@@ -437,7 +476,7 @@ def test_tiered_implementer_runs_only_the_partial_check(doc: Path) -> None:
 @pytest.mark.parametrize("doc", [IMPLEMENTER, IMPLEMENT], ids=lambda p: p.stem)
 def test_full_verify_is_only_for_a_suite_that_is_not_tiered(doc: Path) -> None:
     for line in doc.read_text().splitlines():
-        if line.startswith(("4. Run `make verify`", "4. **Verify**")):
+        if line.startswith(("4. Run `make verify`", "5. **Verify**")):
             assert "Without `TEST_FILES`" in line, line
             return
     raise AssertionError("no verify step")

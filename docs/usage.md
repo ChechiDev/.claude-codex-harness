@@ -659,7 +659,9 @@ The five harness links are versioned **relative** to one machine-local anchor,
   at `~/.claude-codex-harness`; elsewhere `make harness-link HARNESS_HOME=<toolkit>`;
   the same as `install.sh <project> --link`). It creates the anchor and any link
   git does not track, keeps them out of git (`.gitignore` or
-  `.git/info/exclude`), and changes nothing else: the tree stays clean. Until
+  `.git/info/exclude`), and lets Claude read the toolkit's skills and packs
+  ([two rules](configuration.md#standards-harnesstoml-standards) in
+  `.claude/settings.local.json`, also out of git). It changes nothing else: the tree stays clean. Until
   then `make status`, `make check`… say `harness/ is not linked on this machine:
   run make harness-link`, and the guards and hooks are not loaded (no
   `.claude/settings.json`): link before opening Claude Code there.

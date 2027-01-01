@@ -11,7 +11,7 @@ Usage: python3 _upgrade.py migrate <project> [--apply [--yes]]
        python3 _upgrade.py link <project>
        python3 _upgrade.py migrate-links <project> [--apply [--yes]]
        python3 _upgrade.py sync-workflow <project>
-       python3 _upgrade.py local-entries | unshared <project>
+       python3 _upgrade.py local-entries | unshared | allow-reading <project>
        (install.sh <project> --migrate | --rollback <migration> [--apply] [--yes]
         | --link | --migrate-links [--apply] [--yes])
 
@@ -78,6 +78,7 @@ if __name__ == "__main__":  # first: see lib/__pycache__
 
 import _changelog
 import _config
+import _read_rules
 import _skill_links
 import _templates
 import _workflow
@@ -828,9 +829,10 @@ def _reincluded(root: Path, rel: str) -> bool:
     return re.match(r"(?!/)(.*/)?\.gitignore:\d+:!", rule) is not None
 
 
-def _exclude_local(root: Path, rels: list[str]) -> list[str]:
+def _exclude_local(root: Path, rels: list[str], always: bool = False) -> list[str]:
     """Keep each untracked `rel` out of git: info/exclude unless an ignore rule already
-    covers it. Returns the entries it added."""
+    covers it (always: even so, for the branches without that rule). Returns the entries it
+    added."""
     target = exclude_target(root)
     if target is None:
         return []
@@ -840,7 +842,7 @@ def _exclude_local(root: Path, rels: list[str]) -> list[str]:
     added = [
         f"{prefix}{rel}"
         for rel in rels
-        if not _ignored(root, rel) and f"{prefix}{rel}" not in text.splitlines()
+        if (always or not _ignored(root, rel)) and f"{prefix}{rel}" not in text.splitlines()
     ]
     if added:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -887,13 +889,24 @@ def _exclude_is_the_clones(root: Path) -> bool:
     return not exclude.exists() or exclude.stat().st_nlink == 1
 
 
-def _ignore_problem(root: Path) -> str:
-    """Why git would still show the workflow copy, or ""; it writes nothing."""
-    if _reincluded(root, _workflow.COPY):
+def _ignore_problem(root: Path, rel: str = _workflow.COPY) -> str:
+    """Why git would still show `rel`, a file of this clone only, or ""; it writes nothing."""
+    if _reincluded(root, rel):
         return "an ignore rule of the project re-includes it in git; drop that rule"
-    if not _ignored(root, _workflow.COPY) and not _exclude_is_the_clones(root):
+    if not _ignored(root, rel) and not _exclude_is_the_clones(root):
         return EXCLUDE_LINKED
     return ""
+
+
+def _keep_out(root: Path, rel: str) -> str:
+    """Keep `rel`, a file of this clone only, out of git; why it cannot be, or ""."""
+    if _tracked(root, rel):
+        return f"git tracks it; untrack it (git rm --cached {rel}) and commit"
+    problem = _ignore_problem(root, rel)
+    if not problem:
+        _exclude_local(root, [rel])
+        problem = "git still shows it" if _visible(root, [rel]) else ""
+    return problem
 
 
 def _copy_dir_problem(root: Path) -> str:
@@ -909,13 +922,7 @@ def _copy_problem(root: Path) -> str:
         return linked
     if (root / _workflow.COPY).is_dir():
         return "it is a directory; move it away"
-    if _tracked(root, _workflow.COPY):
-        return f"git tracks it; untrack it (git rm --cached {_workflow.COPY}) and commit"
-    problem = _ignore_problem(root)
-    if not problem:
-        _exclude_local(root, [_workflow.COPY])
-        problem = "git still shows it" if _visible(root, [_workflow.COPY]) else ""
-    return problem
+    return _keep_out(root, _workflow.COPY)
 
 
 def _sync_copy(root: Path) -> str:
@@ -972,6 +979,58 @@ def _install_copy(root: Path) -> int:
     return 0
 
 
+def _keep_out_always(root: Path, rel: str) -> str:
+    """The same in every branch, and for what a write that is killed leaves beside it."""
+    problem = _keep_out(root, rel)
+    if problem or not _exclude_is_the_clones(root):
+        return problem or EXCLUDE_LINKED
+    _exclude_local(root, [rel, _read_rules.TEMPORARY], always=True)
+    shown = _visible(root, [rel, _read_rules.TEMPORARY])
+    return f"an ignore rule re-includes {shown[0]} in git; drop that rule" if shown else ""
+
+
+NO_REPO = "there is no git repository to keep it out of; after git init, run make harness-link"
+
+
+def allow_reading(root: Path) -> int:
+    """Let Claude read the skills and packs of this toolkit from this clone: what it adds is
+    shown first. Never fails: without it only their auxiliary files cannot be read."""
+    try:
+        new = _read_rules.missing(root, TOOLKIT)
+        problem = _keep_out_always(root, _read_rules.LOCAL) if _in_repo(root) else NO_REPO
+        if new and not problem:
+            _show_rules(new)
+            _read_rules.add(root, new)
+    except (_read_rules.LocalSettingsError, MigrationError, OSError) as exc:
+        problem = str(exc)
+    if problem:
+        say("WARN", f"{_read_rules.LOCAL} not changed: {problem}. {_by_hand()}")
+    return 0
+
+
+def _show_rules(new: tuple[str, ...]) -> None:
+    say(
+        "OK",
+        f"{_read_rules.LOCAL} (this clone only, out of git): Claude may read, not write, the "
+        f"toolkit's skills and packs; permissions.allow {' '.join(f'+ {rule}' for rule in new)}",
+    )
+
+
+def _by_hand() -> str:
+    try:
+        wanted = ", ".join(_read_rules.rules(TOOLKIT))
+    except _read_rules.LocalSettingsError:
+        return "Claude cannot read the auxiliary files of the skills: move the toolkit"
+    return f"For Claude to read the files of the skills, its permissions.allow needs {wanted}"
+
+
+def _prepare_local_files(root: Path, only_links: bool) -> None:
+    """The files of this clone only that a link command also makes."""
+    if not only_links:
+        allow_reading(root)
+    _prepare_copy(root)
+
+
 def link(root: Path, installer: bool = False, only_links: bool = False) -> int:
     """Link this clone to this toolkit: the anchor plus every link git does not track.
     installer: install.sh's own step, which writes the ignore entries itself.
@@ -1003,7 +1062,7 @@ def link(root: Path, installer: bool = False, only_links: bool = False) -> int:
         _sync_skills(root, want, changed, installer)
     if installer:
         return 0
-    _prepare_copy(root)
+    _prepare_local_files(root, only_links)
     code = _link_report(root, _local_only(root, local, want), changed, _broken(root, links, stale))
     if want is not None and _versions_links(root):
         _print_skills_commit(root, want, [rel for rel in changed if rel in want.notices])
@@ -1814,14 +1873,18 @@ def rollback(root: Path, name: str, apply: bool = False, yes: bool = False) -> i
 
 def _clone_command(args: list[str], apply: bool, yes: bool) -> int:
     """link <project> [--installer] | sync-workflow <project> [--installer] |
-    local-entries <project> | unshared <project> |
+    local-entries <project> | unshared <project> | allow-reading <project> |
     migrate-links <project> [--apply [--yes]]; else the usage (exit 2)."""
     if args[:1] == ["migrate-links"] and len(args) == 2:
         return migrate_links(Path(args[1]).resolve(), apply, yes)
     installer = args[2:] == ["--installer"]
     if args[:1] == ["link"] and (len(args) == 2 or installer) and not (apply or yes):
         return link(Path(args[1]).resolve(), installer=installer)
-    for_installer = {"local-entries": local_entries, "unshared": unshared}
+    for_installer = {
+        "local-entries": local_entries,
+        "unshared": unshared,
+        "allow-reading": allow_reading,
+    }
     if len(args) == 2 and args[0] in for_installer and not (apply or yes):
         return for_installer[args[0]](Path(args[1]).resolve())
     if args[:1] == ["sync-workflow"] and (len(args) == 2 or installer) and not (apply or yes):

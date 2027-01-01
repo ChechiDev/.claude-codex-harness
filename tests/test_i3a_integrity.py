@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import sys
@@ -33,6 +34,11 @@ def _warns(out: str, needle: str) -> list[str]:
 
 @pytest.fixture
 def ready(project: Project, tmp_path: Path) -> Project:
+    """With the local settings that install.sh leaves too, out of git."""
+    allow = [f"Read(/{TOOLKIT}/{name}/**)" for name in ("skills", "packs")]
+    project.write(".claude/settings.local.json", json.dumps({"permissions": {"allow": allow}}))
+    with (project.root / ".git/info/exclude").open("a", encoding="utf-8") as fh:
+        fh.write("/.claude/settings.local.json\n")
     return installed(project, tmp_path)
 
 

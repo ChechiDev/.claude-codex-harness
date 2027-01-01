@@ -68,6 +68,8 @@
   "permissions": {
     "$comment": "allow: the harness targets and the Python toolchain run without a prompt; anything else (make -f, uv run <program>, …) asks. deny: what the Bash guard always blocks for Claude, with no escape valve (I8), and the Edit(...) rules for the paths Claude never writes with a file tool (I3c: Edit rules cover Edit, Write, MultiEdit and NotebookEdit; Write(...) rules are ignored by Claude Code).",
     "allow": [
+      "Read(/.claude/skills/**)",
+      "Read(~/.claude/skills/**)",
       "Bash(make check)",
       "Bash(make verify)",
       "Bash(make lint)",
@@ -85,7 +87,8 @@
       "Bash(uv run ruff:*)",
       "Bash(uv run mypy:*)",
       "Bash(./harness/review_with_codex.sh:*)",
-      "Bash(./harness/check.sh)"
+      "Bash(./harness/check.sh)",
+      "Bash(python3 harness/_standards.py for:*)"
     ],
     "deny": [
       "Bash(git am:*)",

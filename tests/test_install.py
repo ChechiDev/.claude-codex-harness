@@ -253,6 +253,7 @@ def test_output_is_one_line_per_step(tmp_path: Path) -> None:
         "[copy]",
         "[c]",
         "[gen]",
+        "[OK]",  # what Claude may read (.claude/settings.local.json)
         "[git]",
         "[OK]",
     ]
