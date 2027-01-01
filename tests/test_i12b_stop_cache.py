@@ -20,7 +20,7 @@ pytestmark = pytest.mark.e2e  # real install.sh / make check (#68)
 ALREADY_GREEN = "last green full check matches this exact state"
 NO_GREEN = "no green full check for this state"
 UNKNOWN = "unknown"
-SKIP = shutil.ignore_patterns(".git", ".venv", "*.pyc", "*_cache", "scratchpad")
+SKIP = shutil.ignore_patterns(".git", ".venv", "*.pyc", "*_cache", "scratchpad", "catalog")
 RED_GATE = '#!/usr/bin/env bash\necho "[FAIL]  gate broken by a toolkit update"\nexit 1\n'
 
 

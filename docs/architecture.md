@@ -65,6 +65,26 @@ extras written into `skills/` by the tooling (`.atl/`, `.claude/`, and
 in `skills/.gitignore`. Editing a skill edits the toolkit, so `commit` + `push`
 shares it with the team.
 
+### The ECC catalog (`catalog/ecc/`)
+
+A copy of the `skills/` and `agents/` folders of
+[affaan-m/ECC](https://github.com/affaan-m/ECC), kept to choose from. **Nothing loads it**:
+it is untrusted text, and a skill only reaches a project as an adapted, reviewed pack in
+`packs/`. Nobody edits it.
+
+| File | Has |
+|------|-----|
+| `SOURCE.toml` | The repository, the exact commit, its date, the number of files, and the digests of the copy and of `names.toml` |
+| `LICENSE` | ECC's MIT license |
+| `names.toml` | The names of its agents, commands, hooks and skills, to find references to them in a pack. It only grows |
+| `skills/`, `agents/` | The files, byte for byte, without execution permission |
+
+It is left out of agents and skills, the installers, ruff, mypy, pytest and the searches
+with ripgrep (to search it on purpose: `rg --no-ignore`).
+`tests/test_ecc_catalog.py` checks all of it, and that the catalog has no link, no
+executable and no file a tool loads by itself (`CLAUDE.md`, `AGENTS.md`, `.claude/`…).
+A scanner added to this repository has to leave `catalog/` out too.
+
 ## Planning model
 
 The leader talks to the user and runs every gate, the `claude-planner` subagent

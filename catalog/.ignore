@@ -1,0 +1,3 @@
+# ripgrep (the search of Claude Code and Codex): untrusted text, read only on purpose
+# (rg --no-ignore).
+ecc/**
