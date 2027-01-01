@@ -400,8 +400,8 @@ packs = ["typescript", "react"]
 
 The packs that exist are the ones in the toolkit's `packs/index.toml`: for each, a
 one-line summary, the globs of the files it applies to, the Codex gates that get it, its
-size and its former names. **The index has no packs yet.** Codex does not receive them
-yet. The `py-*` skills are not packs and are not listed here.
+size and its former names. **The index has no packs yet.** The `py-*` skills are not packs
+and are not listed here.
 
 **How Claude gets them.** A project that chooses packs has, instead of the single link
 `.claude/skills`:
@@ -442,6 +442,21 @@ understood, it is left as it is with a `[WARN]` that says the rules. A clone lin
 this gets them with `make harness-link`; until then `make check` warns. Without them the
 skills load all the same: only their `assets/` cannot be read. Claude Code ignores the rules
 of `settings.json` in a folder you have not trusted.
+
+**How Codex gets them.** The `plan` and `code` gates of a subtask, in auto and in manual
+mode, add to the prompt the exact path of each standard its `files:` get; Codex does not
+search. The other gates get none.
+
+- A chosen pack goes only to the gates its index entry lists. The four `py-*` go to both with
+  any `.py`, about 9k tokens per session. They are the ones the reviewer's role already asks
+  for, so the prompt says to read each file once.
+- **Size limits:** 12,000 bytes per pack and 30,000 per gate, adding up its packs; the `py-*`
+  do not count. Over a limit the gate prints a `[WARN]` with the names of the packs that are
+  over, and goes on: Codex gets them all, whole.
+- **A chosen name without a pack,** or an invalid `[standards]`, stops both gates before the
+  check runs, with the fix. Correct it in `harness.toml`. A `py-*` that the toolkit lacks
+  only warns.
+- A subtask that gets no standard has the same prompt as before.
 
 ### From the single link to one link each
 
@@ -494,9 +509,10 @@ subtask, one name per line:
   chosen or not and also without `[standards]`.
 
 It prints nothing when none applies. If a chosen name has no pack, or `[standards]`, the
-index or the plan is wrong, it prints no list: `[FAIL]` with the reason and exit 1. **No
-agent or gate uses it yet.** A pack with the name of a skill of `skills/` makes the index
-wrong: the skill wins.
+index or the plan is wrong, it prints no list: `[FAIL]` with the reason and exit 1. A pack
+with the name of a skill of `skills/` makes the index wrong: the skill wins.
+`python3 harness/_standards.py gate <plan|code> <id>` is the one the gates use: the paths
+that gate gets, with the size warnings.
 
 ## GitHub Project mirror (`harness.toml` `[project]`)
 
