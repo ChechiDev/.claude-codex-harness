@@ -93,75 +93,83 @@ def load_index(path: Path = INDEX) -> dict[str, Pack]:
     except (OSError, ValueError, RecursionError) as exc:
         raise IndexFormatError(f"{path} is unreadable: {exc}") from exc
     index = {name: _pack(name, table) for name, table in data.items()}
-    _unique_names(index)
+    _unique_names("pack", {name: pack.formerly for name, pack in index.items()})
     _not_skills(index, path.parent.parent / "skills")
     return index
 
 
-def _pack(name: str, table: object) -> Pack:
-    if not _is_name(name):
-        raise IndexFormatError(f"pack {name!r}: the name must be a-z, 0-9, -")
-    if not isinstance(table, dict):
-        raise IndexFormatError(f"pack {name!r} must be a table")
-    if wrong := (REQUIRED_KEYS - set(table)) | (set(table) - PACK_KEYS):
-        raise IndexFormatError(f"pack {name!r}: missing or unknown key(s) {sorted(wrong)}")
+def _pack(name: str, entry: object) -> Pack:
+    what = f"pack {name!r}"
+    table = _table(what, name, entry, PACK_KEYS)
     return Pack(
         name=name,
-        summary=_summary(name, table["summary"]),
-        globs=_globs(name, table["globs"]),
-        gates=_gates(name, table["gates"]),
-        size=_size(name, table["size"]),
-        formerly=_formerly(name, table),
+        summary=_summary(what, table["summary"]),
+        globs=_globs(what, table["globs"]),
+        gates=_gates(what, table["gates"], GATES),
+        size=_size(what, table["size"]),
+        formerly=_formerly(what, table),
     )
+
+
+def _table(what: str, name: str, entry: object, allowed: frozenset[str]) -> dict[str, Any]:
+    """The entry of an index, with its keys checked. `what` names it in every error: these
+    readers also serve codex/checks/index.toml (_checks.py)."""
+    if not _is_name(name):
+        raise IndexFormatError(f"{what}: the name must be a-z, 0-9, -")
+    if not isinstance(entry, dict):
+        raise IndexFormatError(f"{what} must be a table")
+    if wrong := (REQUIRED_KEYS - set(entry)) | (set(entry) - allowed):
+        raise IndexFormatError(f"{what}: missing or unknown key(s) {sorted(wrong)}")
+    return entry
 
 
 def _is_name(value: object) -> bool:
     return isinstance(value, str) and bool(_config.RE_RULE_NAME.fullmatch(value))
 
 
-def _summary(name: str, value: object) -> str:
+def _summary(what: str, value: object) -> str:
     if not isinstance(value, str) or not value.strip() or not value.isprintable():
-        raise IndexFormatError(f"pack {name!r}: summary must be one line of text")
+        raise IndexFormatError(f"{what}: summary must be one line of text")
     return value
 
 
-def _globs(name: str, value: object) -> tuple[str, ...]:
+def _globs(what: str, value: object) -> tuple[str, ...]:
     globs = [_config._risk_glob(glob) for glob in value] if isinstance(value, list) else []
     valid = tuple(glob for glob in globs if glob is not None)
     if not valid or len(valid) != len(globs):
         raise IndexFormatError(
-            f"pack {name!r}: globs must be a non-empty list of project-relative globs (* ? ** only)"
+            f"{what}: globs must be a non-empty list of project-relative globs (* ? ** only)"
         )
     return valid
 
 
-def _gates(name: str, value: object) -> tuple[str, ...]:
-    if not isinstance(value, list) or not value or any(gate not in GATES for gate in value):
-        raise IndexFormatError(f"pack {name!r}: gates must list some of {', '.join(GATES)}")
+def _gates(what: str, value: object, allowed: Sequence[str]) -> tuple[str, ...]:
+    if not isinstance(value, list) or not value or any(gate not in allowed for gate in value):
+        raise IndexFormatError(f"{what}: gates must list some of {', '.join(allowed)}")
     return tuple(value)
 
 
-def _size(name: str, value: object) -> int:
+def _size(what: str, value: object) -> int:
     # bool is an int subclass: `size = true` is a mistake, not 1.
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise IndexFormatError(f"pack {name!r}: size must be its bytes, an integer >= 1")
+        raise IndexFormatError(f"{what}: size must be its bytes, an integer >= 1")
     return value
 
 
-def _formerly(name: str, table: Mapping[str, Any]) -> tuple[str, ...]:
+def _formerly(what: str, table: Mapping[str, Any]) -> tuple[str, ...]:
     value = table.get("formerly", [])
     if not isinstance(value, list) or not all(_is_name(old) for old in value):
-        raise IndexFormatError(f"pack {name!r}: formerly must be a list of pack names")
+        raise IndexFormatError(f"{what}: formerly must be a list of names")
     return tuple(value)
 
 
-def _unique_names(index: Mapping[str, Pack]) -> None:
-    """A former name leads to one pack, and never hides one that exists."""
-    seen = set(index)
-    for pack in index.values():
-        for old in pack.formerly:
+def _unique_names(kind: str, formerly: Mapping[str, Sequence[str]]) -> None:
+    """A former name leads to one entry, and never hides one that exists."""
+    seen = set(formerly)
+    for name, olds in formerly.items():
+        for old in olds:
             if old in seen:
-                raise IndexFormatError(f"pack {pack.name!r}: the former name {old!r} is taken")
+                raise IndexFormatError(f"{kind} {name!r}: the former name {old!r} is taken")
             seen.add(old)
 
 

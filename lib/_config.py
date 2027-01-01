@@ -69,6 +69,16 @@
                                          a value that is not a list of strings, a FAIL.
                                          Without [standards] nothing changes (opt-in).
 
+  [checks]                               what Codex checks in this project (_checks.py):
+  use = ["contract", "fuzz"]             names of the toolkit's codex/checks/index.toml, on
+                                         top of its base ones, which apply without listing
+                                         them and without this section.
+  off = ["lint"]                         base checks the human takes away.
+  [checks.not_applicable]                points of a check that make no sense here, each
+  "stability.timeouts" = "no network"    with its reason: "<check>.<point>", in quotes. An
+                                         unknown name is a WARN of `make check`; an unknown
+                                         key, a wrong type or an empty reason, a FAIL.
+
   [project]                              GitHub Project mirror (`make project-sync`, opt-in):
   owner = "acme"                         the Project's owner (user or org login)
   number = 7                             the Project's number (github.com/.../projects/7)
@@ -127,6 +137,7 @@ GENERAL = "General"
 AREA_KEYS = frozenset({"name", "paths"})
 AREA_NAME_MAX = 50
 STANDARDS_KEYS = frozenset({"packs"})
+CHECKS_KEYS = frozenset({"use", "off", "not_applicable"})
 # GitHub Project mirror: a user or organization login, and the per-call gh timeout.
 RE_LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
 PROJECT_KEYS = frozenset({"owner", "number", "timeout"})
@@ -144,6 +155,10 @@ class AreasError(ConfigError):
 
 class StandardsError(ConfigError):
     """The [standards] of harness.toml is invalid (the rest of the file may be fine)."""
+
+
+class ChecksError(ConfigError):
+    """The [checks] of harness.toml is invalid (the rest of the file may be fine)."""
 
 
 @dataclass(frozen=True)
@@ -173,6 +188,15 @@ class Area:
 
     name: str
     paths: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ChecksChoice:
+    """[checks], as written: _checks.py knows which names exist."""
+
+    use: tuple[str, ...] = ()
+    off: tuple[str, ...] = ()
+    not_applicable: dict[str, str] = field(default_factory=dict)  # "<check>.<point>": reason
 
 
 @dataclass(frozen=True)
@@ -560,6 +584,48 @@ def load_standards(root: Path) -> tuple[str, ...] | None:
     if not isinstance(packs, list) or not all(isinstance(name, str) for name in packs):
         raise StandardsError(f"{CONFIG_FILE}: [standards] packs must be a list of pack names")
     return tuple(dict.fromkeys(packs))
+
+
+def load_checks(root: Path) -> ChecksChoice | None:
+    """The [checks] of the project, or None without the section. The only reader of the
+    section and, as `load_standards`, not part of `load`. Raises ChecksError for an invalid
+    section, ConfigError for a file that cannot be read."""
+    if _not_a_file(root / CONFIG_FILE):
+        raise ConfigError(f"{CONFIG_FILE} is not a readable file")
+    data = _data(root)
+    if data is None or "checks" not in data:
+        return None
+    section = data["checks"]
+    if not isinstance(section, dict):
+        raise ChecksError(f"{CONFIG_FILE}: [checks] must be a table")
+    unknown = set(section) - CHECKS_KEYS
+    if unknown:
+        raise ChecksError(f"{CONFIG_FILE}: [checks] unknown key(s) {sorted(unknown)}")
+    use, off = _check_names(section, "use"), _check_names(section, "off")
+    if both := [name for name in use if name in off]:
+        raise ChecksError(f"{CONFIG_FILE}: [checks] both in use and in off: {both[0]!r}")
+    return ChecksChoice(use, off, _not_applicable(section.get("not_applicable", {})))
+
+
+def _check_names(section: dict[str, Any], key: str) -> tuple[str, ...]:
+    names = section.get(key, [])
+    if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+        raise ChecksError(f"{CONFIG_FILE}: [checks] {key} must be a list of check names")
+    return tuple(dict.fromkeys(names))
+
+
+def _not_applicable(table: object) -> dict[str, str]:
+    where = f"{CONFIG_FILE}: [checks.not_applicable]"
+    if not isinstance(table, dict):
+        raise ChecksError(f"{CONFIG_FILE}: [checks] not_applicable must be a table")
+    for key, reason in table.items():
+        if "." not in key and isinstance(reason, dict):  # stability.timeouts = …, unquoted
+            raise ChecksError(f'{where} {key!r}: write the name in quotes, "<check>.<point>"')
+        if key.count(".") != 1 or not all(key.split(".")):
+            raise ChecksError(f'{where} {key!r} must be "<check>.<point>"')
+        if not isinstance(reason, str) or not reason.strip() or not reason.isprintable():
+            raise ChecksError(f"{where} {key!r}: say the reason, in one line of text")
+    return dict(table)
 
 
 def _positive(section: dict[str, Any], key: str, top: int, default: int | None) -> int:

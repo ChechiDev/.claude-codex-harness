@@ -522,6 +522,50 @@ with the name of a skill of `skills/` makes the index wrong: the skill wins.
 `python3 harness/_standards.py gate <plan|code> <id>` is the one the gates use: the paths
 that gate gets, with the size warnings.
 
+## Checks (`harness.toml` `[checks]`)
+
+What Codex has to check in this project (stability, contract, fuzz…), by name:
+
+```toml
+[checks]
+use = ["contract", "fuzz"]   # on top of the base ones
+off = ["lint"]               # a base one this project does without
+
+[checks.not_applicable]
+"stability.timeouts" = "no network calls"   # point = reason
+```
+
+**The toolkit has no checks yet, and no gate uses this section**: today it only changes what
+`make check` prints. The names above are examples. The checks that exist are the ones in the
+toolkit's `codex/checks/index.toml`, whose header explains the format.
+
+- **The base checks always apply,** without listing them and without the section.
+- **Only you take one away.** Claude cannot write `harness.toml`. `off` removes a whole base
+  check; `[checks.not_applicable]` only one point of a check, and needs the reason. A point
+  nobody decided on applies.
+- The quotes of `"<check>.<point>"` are needed: without them TOML reads another table.
+
+With the section, `make check` prints a `Checks` block:
+
+| In `[checks]` | `make check` |
+|---|---|
+| Names in the index | `[OK]` with the base and the chosen ones, then what is off and what does not apply, with its reason |
+| A check or a point the index does not have | `[WARN]` with the available names, and the closest one if it looks like a typo; a renamed check, with its new name. It never fails the check |
+| In `off`, a check that is not a base one | `[WARN]`: it is not in use, there is nothing to take away |
+| A wrong type, another key, an empty reason, or the same check in `use` and in `off` | `[FAIL]` |
+
+If the toolkit's own index cannot be read, it is a `[WARN]`. An invalid `[checks]` does not
+stop the hooks. Without `[checks]` the output of `make check` does not change.
+
+`python3 harness/_checks.py for <N.M.K>` (or `ISS-<n>.<k>`) prints the checks of a subtask,
+one per line: the base ones, then the chosen ones, each followed by its points that apply
+(`stability`, `stability.errors`…). The globs of each check are compared with the `files:` of
+the subtask; a check for `**` applies to every subtask, also to one without `files:`. One that
+only runs at `releases` is of no subtask. The `files:` are those of `feature_list.json`: after
+changing the plan, run `make plan` first. If the subtask or a name is unknown, or the section,
+the index or `feature_list.json` cannot be read, it prints no list: `[FAIL]` with the reason
+and exit 1.
+
 ## GitHub Project mirror (`harness.toml` `[project]`)
 
 Opt-in. `make project-sync` mirrors the plan into a GitHub Project (Projects v2):
