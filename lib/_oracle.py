@@ -1200,6 +1200,8 @@ def replan_history(args: list[str]) -> int:
             say("FAIL", f"re-plan of {leaf}: could not record the superseded oracle: {exc}")
             return 1
     shutil.rmtree(snap, ignore_errors=True)
+    if not refused_dir(leaf).is_symlink():
+        shutil.rmtree(refused_dir(leaf), ignore_errors=True)
     return 0
 
 
@@ -1267,6 +1269,47 @@ def _rejection(leaf: str) -> str | None:
     return _sha_file(path) if _verdict._receipt_matches(ROOT, receipt, rel, "plan") else None
 
 
+def refused_approval(leaf: str) -> bool:
+    """The rejection on disk is an approval that the harness refused for its list of checks."""
+    text = _read(ROOT / f"progress/plan_review_{leaf}.md")
+    return text is not None and _rejection(leaf) is not None and _verdict.is_listless(text)
+
+
+def refused_dir(leaf: str) -> Path:
+    return _git_path(REPLAN_DIR) / leaf / "refused"
+
+
+def keep_refused(leaf: str, files: dict[str, bytes]) -> None:
+    """Keep what a refused approval left, before the sealed version takes its place."""
+    digest = _files_digest({rel: _sha_bytes(data) for rel, data in files.items()})
+    folder = refused_dir(leaf) / _sha_bytes(digest.encode("utf-8"))[:16]
+    if folder.parent.is_symlink() or folder.is_symlink() or not _guard_owned(folder):
+        raise OSError(f"{folder} is not protected by the guard")
+    shutil.rmtree(folder, ignore_errors=True)
+    for rel, data in files.items():
+        (folder / rel).parent.mkdir(parents=True, exist_ok=True)
+        (folder / rel).write_bytes(data)
+
+
+def _put_back(leaf: str, state: _ReplanState) -> str:
+    """After a refused approval, the next round starts from the sealed oracle: a drifted one
+    would ask for a green run, which a changed test configuration does not let happen. Returns
+    why it could not be done, or ""."""
+    try:
+        keep_refused(leaf, state.current)
+        for rel in state.sealed:
+            (ROOT / rel).parent.mkdir(parents=True, exist_ok=True)
+            _verdict.put_atomic(
+                _verdict.OsFileSystem(), ROOT / rel,
+                (state.snap / "oracle" / rel).read_bytes(), os.getpid(),
+            )  # fmt: skip
+        for rel in state.current.keys() - state.sealed.keys():
+            (ROOT / rel).unlink()
+    except OSError as exc:
+        return f"the sealed oracle could not be put back: {exc}"
+    return ""
+
+
 class _ReplanState(NamedTuple):
     """One moment of a rejected re-plan; everything said about its oracle comes from
     `current`, one read of the files (a second one could find other bytes)."""
@@ -1324,7 +1367,8 @@ def rejected_rewrite(leaf: str) -> bool | None:
 
 
 def replan_record(args: list[str]) -> int:
-    """Record the oracle a rejected round of the re-plan left. The gate calls it with the
+    """Record the oracle a rejected round of the re-plan left (the sealed one, put back here,
+    after an approval that the harness refused for its list of checks). The gate calls it with the
     digest of the oracle right after its verdict is final; a human (manual mode, or a round
     of an older toolkit) reads the change first and then confirms its digest."""
     if len(args) not in (1, 2) or not RE_LEAF.match(args[0]):
@@ -1348,6 +1392,13 @@ def replan_record(args: list[str]) -> int:
     if args[1] != digest or _current_oracle(leaf) != state.current:
         say("FAIL", f"replan-record {leaf}: nothing recorded: the oracle is not {args[1]}")
         return 1
+    if refused_approval(leaf) and state.oracle != state.sealed:
+        problem = _put_back(leaf, state)
+        state = problem or _replan_state(leaf)
+        if isinstance(state, str):
+            say("FAIL", f"replan-record {leaf}: nothing recorded: {state}")
+            return 1
+        say("OK", f"the sealed oracle of {leaf} is back; the refused one is in {refused_dir(leaf)}")
     _verdict.put_atomic(
         _verdict.OsFileSystem(), state.snap / REJECTED_RECORD,
         (json.dumps(state.record(), indent=2, sort_keys=True) + "\n").encode(), os.getpid(),

@@ -173,6 +173,10 @@ MSG_NO_PLAN = (
     "BLOCKED: feature {id} has no plan approved by Codex ({review} = PLAN_APPROVED). The leader "
     "must pass the plan gate before the implementer touches src/."
 )
+MSG_BAD_PLAN = (
+    "BLOCKED: the approval of the plan of {id} ({review}) is not valid: {problem}. Its plan gate "
+    "has to run again: ./harness/review_with_codex.sh plan {id}"
+)
 MSG_NO_FILES = (
     "BLOCKED: subtask {id} declares no 'files:' in docs/plan/. Micro-task rule: the leader must "
     "list the exact files (1-3) this subtask will create/modify, run 'make plan', and re-pass "
@@ -763,6 +767,8 @@ def _check_leaf_scope(rel: str) -> None:
     review = f"progress/plan_review_{leaf}.md"
     if _harness.read_verdict(ROOT / review) != "PLAN_APPROVED":
         raise Blocked(MSG_NO_PLAN.format(id=leaf, review=review))
+    if problem := _verdict.plan_approval_problem(ROOT, leaf):
+        raise Blocked(MSG_BAD_PLAN.format(id=leaf, review=review, problem=problem))
     files = _harness.leaf_files(leaf) or []
     if not files:
         raise Blocked(MSG_NO_FILES.format(id=leaf))
@@ -1315,6 +1321,7 @@ SEALERS: dict[str, frozenset[str]] = {
             "replan-record",
         }
     ),
+    "_migrate_replan.py": frozenset({"put-back"}),
     # I5 (issue #66): the verification contract baseline and its reseal.
     "_contract.py": frozenset(
         {"baseline-create", "baseline-seal", "contract-review", "contract-approve"}
@@ -3605,6 +3612,8 @@ def _declared_files() -> list[str] | None:
         return None
     if _harness.read_verdict(ROOT / f"progress/plan_review_{leaf}.md") != "PLAN_APPROVED":
         return None
+    if _verdict.plan_approval_problem(ROOT, leaf):
+        return None
     return _harness.leaf_files(leaf) or None
 
 
@@ -4421,6 +4430,13 @@ def _sealable(leaf: str, baseline: bool) -> list[Path] | None:
     plan = _harness.read_verdict(ROOT / f"progress/plan_review_{leaf}.md")
     if plan != "PLAN_APPROVED" and not baseline:
         say("FAIL", f"cannot seal {leaf}: its plan review is not PLAN_APPROVED", sys.stderr)
+        return None
+    if plan == "PLAN_APPROVED" and (problem := _verdict.plan_approval_problem(ROOT, leaf)):
+        again = (
+            f"write its receipt (python3 harness/_verdict.py receipt plan {leaf}), which makes it "
+            f"a rejection, and run its gate again: ./harness/review_with_codex.sh plan {leaf}"
+        )
+        say("FAIL", f"cannot seal {leaf}: in its plan review, {problem}; {again}", sys.stderr)
         return None
     files = _acceptance_files(leaf)
     if not files:

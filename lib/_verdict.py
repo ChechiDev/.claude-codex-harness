@@ -57,6 +57,7 @@ from typing import Protocol
 if __name__ == "__main__":  # first: see lib/__pycache__
     sys.pycache_prefix = None
 
+import _checks
 from _harness import FEATURES_FILE as FEATURES
 from _harness import RE_VERDICT, missing_close_commits
 from _status import say
@@ -80,12 +81,27 @@ CLOSE_GATES = frozenset({"task-close", "phase-close"})
 RE_MATRIX_SECTION = re.compile(r"^## +Traceability[ \t]*$(.*?)(?=^## |\Z)", re.M | re.S)
 RE_MATRIX_SEPARATOR = re.compile(r"^\|[ \t:|-]+\|[ \t]*$")
 MATRIX_STATUS = frozenset({"met", "gap"})
+RE_PLAN_VERDICT = re.compile(r"(?:^|/)plan_review_(.+)\.md$")
 RE_CLOSE_VERDICT = re.compile(r"(?:^|/)(?:task_close_(\d+\.\d+)|phase_close_(\d+))\.md$")
 REJECTED = "CHANGES_REQUESTED"
 TMP_PREFIX = ".tmp-"
 TRASH_PREFIX = ".trash-"
 SLOT_DIR = "harness-verdict-slot"
 PARTIAL_DIR = "harness-verdict-partial"
+TWO_VERDICTS = "two verdicts, by its mixed line endings"
+LISTLESS_TITLE = "# Plan review: an approval that the harness does not accept\n"
+LISTLESS = f"""{LISTLESS_TITLE}
+**Verdict:** CHANGES_REQUESTED
+
+The reviewer approved, but {{problem}}. Nothing else is asked for: the spec does not have to
+change. Run the gate again: ./harness/review_with_codex.sh plan {{id}}
+
+In a re-plan, the sealed oracles are put back as they were, and what the reviewer made of them
+is kept in .git/harness-replan/{{id}}/refused/ (git rev-parse --git-path harness-replan).
+
+What the reviewer wrote:
+
+{{below}}"""
 PREV = "prev"
 PHASE = "phase"
 OWNER = "owner"
@@ -191,9 +207,16 @@ def _token(data: bytes) -> str:
     return match.group(1) if match else ""
 
 
+def _has_two_verdicts(data: bytes) -> bool:
+    """The first one depends on the line endings: read_verdict normalises them."""
+    return _token(data) not in ("", _token(b"\n".join(data.splitlines())))
+
+
 def checked_token(gate: str, verdict: str, data: bytes) -> str:
     """The verdict token, if this gate accepts it; InvalidVerdict otherwise."""
     token = _token(data)
+    if _has_two_verdicts(data):
+        raise InvalidVerdict(f"{verdict} has {TWO_VERDICTS}")
     accepted = (GATE_TOKENS[gate], REJECTED)
     if token not in accepted:
         found = token or "no verdict token"
@@ -202,7 +225,63 @@ def checked_token(gate: str, verdict: str, data: bytes) -> str:
         )
     if gate in CLOSE_GATES and token != REJECTED:
         _check_matrix(verdict, data.decode("utf-8", errors="replace"))
+    if gate == "plan" and token != REJECTED:
+        _check_short_list(verdict, data.decode("utf-8", errors="replace"))
     return token
+
+
+def _check_short_list(verdict: str, text: str) -> None:
+    """An approved plan says what Codex will check in its code (Track 2, _checks.py)."""
+    target = RE_PLAN_VERDICT.search(verdict)
+    problem = _checks.short_list_problem(Path.cwd(), target.group(1) if target else "", text)
+    if problem:
+        raise InvalidVerdict(f"{verdict} approves, but {problem}")
+
+
+def plan_approval_problem(root: Path, leaf: str) -> str:
+    """Why the PLAN_APPROVED on disk of a subtask is not valid, or "": the rule of its receipt,
+    for who reads the verdict itself. In manual mode one that `seal` refused is still there. A
+    receipt is no shortcut: it does not say for which files and checks it was given."""
+    return plan_problem(root, leaf, _read_regular(root / verdict_path("plan", leaf)) or b"")
+
+
+def plan_problem(root: Path, leaf: str, data: bytes) -> str:
+    if _has_two_verdicts(data):
+        return f"it has {TWO_VERDICTS}"
+    return _checks.short_list_problem(root, leaf, data.decode("utf-8", errors="replace"))
+
+
+def reject_without_list(root: Path, verdict: str) -> None:
+    """Turn the approval of a plan without a right short list, just written by its reviewer,
+    into a rejection: refused and no more, its rewritten oracle would have no record, and would
+    block every gate above it. What the reviewer wrote stays below. With two verdicts, or checks
+    that cannot be known, it may be right: nothing is rewritten, and checked_token refuses it."""
+    target = RE_PLAN_VERDICT.search(verdict)
+    data = _read_regular(root / verdict)
+    if target is None or data is None or _has_two_verdicts(data):
+        return
+    text = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    problem = _listless(root, target.group(1), text)
+    if not problem:
+        return
+    below = RE_VERDICT.sub(r"Verdict of the reviewer: \1", text)
+    body = LISTLESS.format(problem=problem, id=target.group(1), below=below)
+    put_atomic(OsFileSystem(), root / verdict, body.encode(), os.getpid())
+    say("FAIL", f"{verdict} approves, but {problem}: it counts as {REJECTED}", sys.stderr)
+
+
+def _listless(root: Path, leaf: str, text: str) -> str:
+    if _token(text.encode()) != GATE_TOKENS["plan"]:
+        return ""
+    try:
+        return _checks.list_problem(root, leaf, text)
+    except _checks.CANNOT_KNOW:
+        return ""
+
+
+def is_listless(text: str) -> bool:
+    """The rejection that reject_without_list writes."""
+    return text.startswith(LISTLESS_TITLE)
 
 
 def matrix_statuses(text: str) -> list[str]:
@@ -650,6 +729,8 @@ def _begin(slot: Slot) -> int:
 
 
 def _commit(slot: Slot) -> int:
+    if slot.gate == "plan" and slot.owns_active():
+        reject_without_list(slot.root, slot.verdict)
     try:
         token = slot.commit()
     except InvalidVerdict as exc:
@@ -677,6 +758,8 @@ def _receipt(gate: str, item_id: str) -> int:
     """Manual mode, human only: validate a hand-run verdict and write its receipt."""
     root = Path.cwd()
     verdict = verdict_path(gate, item_id)
+    if gate == "plan":
+        reject_without_list(root, verdict)
     data = _read_regular(root / verdict)
     if data is None:
         raise InvalidVerdict(f"{verdict} is missing or not a regular file")

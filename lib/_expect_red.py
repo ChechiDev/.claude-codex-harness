@@ -78,6 +78,7 @@ import _harness
 import _migrate
 import _oracle
 import _plan_seal
+import _verdict
 
 # Paths the gate can pass to pytest/make exactly: no whitespace, quotes, globs or `$`.
 SAFE_PATH = re.compile(r"^[A-Za-z0-9._/+-]+$")
@@ -111,7 +112,15 @@ def _open(root: Path, leaf: dict[str, Any]) -> bool:
         leaf["status"] == "in_progress"
         and _harness.read_verdict(progress / f"plan_review_{sid}.md") == "PLAN_APPROVED"
         and _harness.read_verdict(progress / f"review_{sid}.md") != "APPROVED"
+        and not _refused(root, sid)
     )
+
+
+def _refused(root: Path, sid: str) -> bool:
+    """`seal` refuses its approval, which has no right short list of checks, and no seal covers
+    its oracle. One that is sealed still counts: with its oracle in no run, no gate above it
+    could be approved."""
+    return bool(_verdict.plan_approval_problem(root, sid)) and not _sealed_once(root, sid)
 
 
 def _plain(root: Path, path: Path) -> bool:
