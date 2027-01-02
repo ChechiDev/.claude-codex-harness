@@ -32,7 +32,19 @@
           {
             "type": "command",
             "command": "bash \"$CLAUDE_PROJECT_DIR/harness/guard_bash.sh\"",
-            "description": "Blocks Claude commits, agent attribution, and shell writes to protected paths.",
+            "description": "Blocks Claude commits, agent attribution, shell writes to protected paths and reads of what is only for Codex.",
+            "onFailure": "block",
+            "timeout": 15
+          }
+        ]
+      },
+      {
+        "matcher": "Read|Grep|Glob",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"$CLAUDE_PROJECT_DIR/harness/guard_read.sh\"",
+            "description": "Blocks the reads that reach what is only for Codex: the text of its checks.",
             "onFailure": "block",
             "timeout": 15
           }

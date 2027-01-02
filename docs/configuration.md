@@ -638,6 +638,43 @@ the plan gate have to get better: `grep -rF '[not announced]' progress/review_hi
   to a temporary file and prints only where it is: follow it with `tail -f` if you want to. In
   manual mode the gate has to print the prompt, paths included, for you to launch it.
 
+### Claude cannot open the checks
+
+In an installed project the hooks refuse any call of Claude, or of a subagent, that reaches
+`codex/checks/`. Nothing has to be run for it: it comes with the toolkit. Codex and the scripts
+of the harness read the folder as before, and so can a session opened in the toolkit itself,
+where Claude reviews what Codex writes.
+
+| Refused | Still allowed |
+|---|---|
+| `Read` of a file in it, through a link (`.claude/codex`, `.harness/toolkit`, `harness/..`) or by its real path | The rest of the toolkit: `harness/`, the skills, `.claude/codex/reviewer.md` |
+| `Grep` and `Glob` in it or in a folder above it: the whole toolkit, `.claude/codex`, your home | `Grep` and `Glob` in the project: they do not follow its links |
+| A Bash line that names it, or gets there with `cd`, a variable, a glob or a nested shell | Lines that do not go near the toolkit |
+| A search or copy of all that is below such a folder, also through links: `grep -R x .`, `zip -r x.zip .` | `grep -r x .` |
+| What prints the content of the toolkit's git history: `show`, `diff`, `log -p`, `grep` | `status`, `log --oneline`, `pull` |
+| The sessions of Codex, which have what it read: the file where a gate leaves one (`harness-codex-…` in the temporary folder), and `sessions/`, `archived_sessions/` and the `*.sqlite*` databases of `~/.codex` and of `$CODEX_HOME` | The rest of `~/.codex`: `config.toml`, `skills/` |
+| A search or copy of all `~/.codex`, or of a folder above it, such as your home | `ls ~/.codex`, `grep -r x ~/.codex/skills` |
+
+A Bash line that only mentions `codex/checks` as text is refused too, and so is code given on
+the line (`python3 -c`) with `codex` and `checks` as whole strings or as parts of a path, even
+of two different paths. The same goes for `.codex/sessions`.
+
+If `$CODEX_HOME` is inside the project, a search of the whole project reaches the sessions and is
+refused: search `src/` or another folder. To look at a session of Codex, use a
+shell of yours ([how](usage.md#checking-that-codex-really-ran)).
+
+**What stays open.** The hooks look at the call, not at what a program does once it runs:
+
+- a test or a `make` recipe; a script of the project that builds the path in pieces or searches
+  a folder above, or code on the line that searches all your home; a list of paths kept in a file; a line that hides the path on purpose (base64);
+- a `$CODEX_HOME` that Claude Code does not have: the hooks know the one in the environment of Claude Code;
+- the files that you mention with `@` in a message: Claude Code adds them without any hook;
+- tools of other MCP servers that read files, and the web page of the toolkit's repository;
+- copies under another name, if they were made outside Claude.
+
+There is no `Read(...)` rule in `permissions.deny`: Claude Code may also apply those to its
+[sandbox](design/I3c-sandbox.md), and there the scripts of the harness could not read the folder.
+
 ## GitHub Project mirror (`harness.toml` `[project]`)
 
 Opt-in. `make project-sync` mirrors the plan into a GitHub Project (Projects v2):
@@ -1241,7 +1278,8 @@ small allowlist:
 | Hook | Script | Effect |
 |------|--------|--------|
 | `PreToolUse` `Edit\|Write\|MultiEdit\|NotebookEdit` | `harness/guard_write.sh` | blocks protected and out-of-scope writes; a call from the `claude-planner` subagent (`agent_type` in the hook payload) may write only `docs/plan/**` and `CLAUDE.md` |
-| `PreToolUse` `Bash` | `harness/guard_bash.sh` | blocks commits, attribution and shell writes to protected paths |
+| `PreToolUse` `Bash` | `harness/guard_bash.sh` | blocks commits, attribution, shell writes to protected paths and reads of the toolkit's `codex/checks/` or of the sessions of Codex |
+| `PreToolUse` `Read\|Grep\|Glob` | `harness/guard_read.sh` | blocks reads of the toolkit's `codex/checks/` or of the sessions of Codex ([above](#claude-cannot-open-the-checks)) |
 | `PostToolUse` `Edit\|Write` | `harness/post_write.sh` | `make lint` only after each write; never blocks |
 | `SessionStart` | `harness/workflow_sync.sh` | makes `.harness/WORKFLOW.md`, the rules `CLAUDE.md` imports, equal to the toolkit's; writes nothing in a project not migrated; never blocks |
 | `Stop` | `harness/stop_gate.sh` | advisory, every turn: warns when there is no green record (`.git/harness-check.ok`) for the current state; never blocks, never runs `make check` |

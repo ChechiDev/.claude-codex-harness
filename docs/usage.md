@@ -872,7 +872,8 @@ never reaches a commit. Details in
 
 Every gate is a `codex exec` session with the project as its working dir. Its
 log is under `~/.codex/sessions/<yyyy>/<mm>/<dd>/rollout-*.jsonl`, and its start
-time matches the verdict file's mtime:
+time matches the verdict file's mtime. Look from a shell of yours: the hooks
+[close those sessions](configuration.md#claude-cannot-open-the-checks) to Claude.
 
 ```bash
 ls -lt ~/.codex/sessions/$(date +%Y/%m/%d)/ | head
@@ -985,13 +986,14 @@ instead of running Codex. After an approved stack, roadmap, phase or plan gate,
 
 ## Hooks
 
-`settings.json` wires five hooks, each with an explicit `timeout` (seconds) so a
+`settings.json` wires six hooks, each with an explicit `timeout` (seconds) so a
 hung hook cannot stall a session for Claude Code's 600 s default:
 
 | Event | Matcher | Script | Timeout | On failure / timeout |
 |---|---|---|---|---|
 | PreToolUse | `Edit\|Write\|MultiEdit\|NotebookEdit` | `guard_write.sh` | 15 | blocks (`onFailure: "block"`) |
 | PreToolUse | `Bash` | `guard_bash.sh` | 15 | blocks (`onFailure: "block"`) |
+| PreToolUse | `Read\|Grep\|Glob` | `guard_read.sh` | 15 | blocks (`onFailure: "block"`) |
 | PostToolUse | `Edit\|Write\|MultiEdit\|NotebookEdit` | `post_write.sh` | 120 | never blocks (feedback only) |
 | Stop | — | `stop_gate.sh` | 15 | never blocks (advisory) |
 | SessionStart | — | `workflow_sync.sh` | 15 | never blocks (see [the workflow copy](#the-workflow-copy-each-clone)) |
@@ -1060,7 +1062,7 @@ merge it before the task-close is green. If it is red only because a service is 
 
 ## Recovery when a hook blocks Claude
 
-The two guards (`guard_write.sh`, `guard_bash.sh`) fail closed: if they cannot
+The three guards (`guard_write.sh`, `guard_bash.sh`, `guard_read.sh`) fail closed: if they cannot
 start, crash, time out or get an unreadable payload, the tool call is blocked
 (`BLOCKED: harness hook … failed` / `harness guard error`). Claude Code
 >= 2.1.295 is required for the start-up and timeout cases (`onFailure: "block"`
@@ -1090,12 +1092,13 @@ instead, yourself, from a shell outside Claude:
 
    Or revert the bad merge (`git -C "$TOOLKIT" revert -m 1 <merge>`) and push it.
    That needs no local restore.
-4. Check that both guards answer a harmless payload with exit 0:
+4. Check that the guards answer a harmless payload with exit 0:
 
    ```bash
    cd <project>
    echo '{"tool_input":{"command":"ls"}}' | bash harness/guard_bash.sh; echo $?
    echo "{\"tool_input\":{\"file_path\":\"$PWD/notes.md\"}}" | bash harness/guard_write.sh; echo $?
+   echo "{\"tool_name\":\"Read\",\"tool_input\":{\"file_path\":\"$PWD/notes.md\"}}" | bash harness/guard_read.sh; echo $?
    ```
 
 5. Once a fix is merged, return to normal. Drop the temporary restore first:

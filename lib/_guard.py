@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Harness guard decisions: PreToolUse hooks + the check.sh integrity backstop.
+The Bash hook enters by _bash_guard.py, which calls guard_bash.
 
 Usage: python3 _guard.py <command> [args]
 Commands:
   write        PreToolUse (Edit|Write|MultiEdit|NotebookEdit); hook JSON on stdin
-  bash         PreToolUse (Bash); hook JSON on stdin
   integrity    backstop for check.sh: src/ scope vs plan + sealed acceptance tests
                + sealed (approved) roadmap and phase breakdowns
   seal <id>         record progress/acceptance_<id>.sha256 (needs PLAN_APPROVED) and
@@ -2188,7 +2188,7 @@ class BashAnalyzer:
         expands `{a,b}` / `{1..3}` before the command runs: each word is checked.
         `reads`: the pair does not judge it (a find that removes nothing; the directory of
         a copy, whose files are judged one by one)."""
-        alternatives = _brace_alternatives(raw)
+        alternatives = _shell.brace_alternatives(raw)
         if raw in self._dynamic:
             self._dynamic |= set(alternatives)
         for alternative in alternatives:
@@ -3329,23 +3329,6 @@ def _alone(raw: str, verb: str) -> bool:
         return False
     first = commands[0].words[0].raw
     return first == verb.split()[0]
-
-
-def _brace_alternatives(raw: str) -> list[str]:
-    """The words Bash brace expansion makes of `raw` (`a{b,c}` -> ab ac); a range
-    (`{1..3}`) stands for any text there (a glob). Quoting is not known here: a
-    literal brace is expanded too (fail closed)."""
-    match = re.search(r"\{([^{}]*)\}", raw)
-    if match is None:
-        return [raw]
-    body, head, tail = match.group(1), raw[: match.start()], raw[match.end() :]
-    if "," in body:
-        options = body.split(",")
-    elif ".." in body:
-        options = ["*"]
-    else:  # `{x}`: no expansion; keep looking after it
-        return [head + "{" + body + "}" + t for t in _brace_alternatives(tail)]
-    return [w for option in options for w in _brace_alternatives(head + option + tail)]
 
 
 def _operands(args: list[str]) -> list[str]:
@@ -5008,13 +4991,13 @@ def fingerprint() -> int:
 # ── Entry point ──────────────────────────────────────────────────────────────
 
 
-def _run_guard(kind: str) -> int:
+def _run_guard() -> int:
     try:
         payload = json.loads(sys.stdin.read() or "{}")
     except json.JSONDecodeError:
         payload = None  # fail closed (I9): an unreadable payload is a guard error
     try:
-        (guard_write if kind == "write" else guard_bash)(payload)
+        guard_write(payload)
     except Blocked as blocked:
         print(blocked, file=sys.stderr)
         return BLOCK
@@ -5047,8 +5030,7 @@ def commit_message(path: str, leaf: str) -> int:
 
 
 COMMANDS: dict[str, Callable[[list[str]], int]] = {
-    "write": lambda _: _run_guard("write"),
-    "bash": lambda _: _run_guard("bash"),
+    "write": lambda _: _run_guard(),
     "integrity": lambda _: integrity(),
     "seal": seal_command,
     "fingerprint": lambda _: fingerprint(),

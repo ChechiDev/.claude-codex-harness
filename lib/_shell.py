@@ -407,3 +407,20 @@ def split_checked(text: str) -> tuple[list[Command], bool]:
     """The commands, and whether the lexer met a construct it may misread."""
     lexer = Lexer(text)
     return lexer.run(), lexer.unsure
+
+
+def brace_alternatives(raw: str) -> list[str]:
+    """The words Bash brace expansion makes of `raw` (`a{b,c}` -> ab ac); a range
+    (`{1..3}`) stands for any text there (a glob). Quoting is not known here: a
+    literal brace is expanded too (fail closed)."""
+    match = re.search(r"\{([^{}]*)\}", raw)
+    if match is None:
+        return [raw]
+    body, head, tail = match.group(1), raw[: match.start()], raw[match.end() :]
+    if "," in body:
+        options = body.split(",")
+    elif ".." in body:
+        options = ["*"]
+    else:  # `{x}`: no expansion; keep looking after it
+        return [head + "{" + body + "}" + t for t in brace_alternatives(tail)]
+    return [w for option in options for w in brace_alternatives(head + option + tail)]
