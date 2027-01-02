@@ -126,13 +126,16 @@ GUARD = (
     " >&2; exit 1\n"
     "harness-link:\n"
     '\t@if [ -n "$${CLAUDECODE:-}$${CLAUDE_CODE_ENTRYPOINT:-}$${CODEX_SANDBOX:-}'
-    '$${CODEX_SANDBOX_NETWORK_DISABLED:-}" ]; then echo "make harness-link is the human\'s:'
+    "$${CODEX_SANDBOX_NETWORK_DISABLED:-}$${CODEX_SESSION_ID:-}$${CODEX_THREAD_ID:-}"
+    '" ]; then echo "make harness-link is the human\'s:'
     ' refused inside an agent session" >&2; exit 1; fi\n'
     '\t@[ -f "$(HARNESS_HOME)/install.sh" ] || { echo "no harness toolkit at $(HARNESS_HOME):'
     ' clone it there, or run make harness-link HARNESS_HOME=<toolkit>" >&2; exit 1; }\n'
     '\t@bash "$(HARNESS_HOME)/install.sh" "$(CURDIR)" --link\n'
     "endif\n"
 )
+# The third shape: its harness-link did not know a Codex session without a sandbox.
+GUARD_V3 = GUARD.replace("$${CODEX_SESSION_ID:-}$${CODEX_THREAD_ID:-}", "")
 # The second shape: its fallback named no command that links a clone.
 GUARD_V2 = (
     "\n# Harness targets, shared by every project (keep this block last). harness/ is a\n"
@@ -154,7 +157,7 @@ LEGACY_GUARD = (
     "endif\n"
     f"{INCLUDE}\n"
 )
-LEGACY_GUARDS = (GUARD_V2, LEGACY_GUARD)
+LEGACY_GUARDS = (GUARD_V3, GUARD_V2, LEGACY_GUARD)
 POINTER = (
     "\n> Shared workflow, the same in every project (leader role, gates, issues lane):\n"
     "> `harness/WORKFLOW.md`.\n"
@@ -287,7 +290,8 @@ def migrated_makefile(text: str, python_lint: bool = False) -> str | None:
     if python_lint:
         text = _upgraded_lint(text)
     for legacy in LEGACY_GUARDS:
-        text = text.replace(legacy, GUARD)
+        block = rf"^{re.escape(legacy.strip(chr(10)))}$"  # whole lines, wherever they are
+        text = re.sub(block, lambda _: GUARD.strip("\n"), text, flags=re.MULTILINE)
     lines = text.splitlines()
     shared = _harness_recipes()
     guard = _guard_lines(lines)

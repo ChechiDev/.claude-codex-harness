@@ -35,7 +35,8 @@ before activation a started project keeps its own `CHANGELOG.md` and `changelog.
 - **Started project**: `install.sh <project> --changelog` (dry-run: prints the
   plan) · `--apply` (shows the plan, confirms, then confirms the merge) ·
   `--apply --yes` (no questions). Human only: `--apply` runs only from the human's
-  own terminal (stdin a terminal, no agent session variable such as `CLAUDECODE`),
+  own terminal (stdin a terminal, no agent session variable such as `CLAUDECODE`
+  or `CODEX_THREAD_ID`),
   `--yes` included, so `!` in the Claude console is refused.
   1. Works in a temporary git worktree of the base branch (`origin/HEAD`, else
      `main`): the user's checkout is never touched.

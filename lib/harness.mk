@@ -43,7 +43,7 @@ override HARNESS_HOME := $(value HARNESS_HOME)
 endif
 
 harness-link:
-	@if [ -n "$${CLAUDECODE:-}$${CLAUDE_CODE_ENTRYPOINT:-}$${CODEX_SANDBOX:-}$${CODEX_SANDBOX_NETWORK_DISABLED:-}" ]; then echo "make harness-link is the human's: refused inside an agent session" >&2; exit 1; fi
+	@if [ -n "$${CLAUDECODE:-}$${CLAUDE_CODE_ENTRYPOINT:-}$${CODEX_SANDBOX:-}$${CODEX_SANDBOX_NETWORK_DISABLED:-}$${CODEX_SESSION_ID:-}$${CODEX_THREAD_ID:-}" ]; then echo "make harness-link is the human's: refused inside an agent session" >&2; exit 1; fi
 	@[ -f $(call harness_quote,$(HARNESS_HOME)/install.sh) ] || { printf '%s\n' $(call harness_quote,no harness toolkit at $(HARNESS_HOME): clone it there$(harness_comma) or run make harness-link HARNESS_HOME=<toolkit>) >&2; exit 1; }
 	@bash $(call harness_quote,$(HARNESS_HOME)/install.sh) $(call harness_quote,$(CURDIR)) --link
 

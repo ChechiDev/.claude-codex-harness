@@ -185,6 +185,22 @@ def test_the_legacy_guard_path_also_upgrades_the_lint() -> None:
     assert new is not None and "$(LINT_FILES)" in new and up.GUARD in new
 
 
+@pytest.mark.parametrize("version", ["2", "3"])
+def test_an_earlier_block_migrates_wherever_it_is(version: str) -> None:
+    """At the start of the Makefile, or with no newline at the end: still a known block."""
+    bases = TEMPLATE.parent / "_bases/makefile-guard"
+    old, new = ((bases / v).read_text() for v in (version, "4"))
+    assert _migrated(old) == new
+    assert _migrated(HEAD + "\n" + old.rstrip("\n")) == HEAD + "\n" + new.rstrip("\n")
+    assert _migrated(HEAD + "\n" + old) == HEAD + "\n" + new
+    assert _migrated(new) is None
+
+
+def test_only_whole_lines_are_an_earlier_block() -> None:
+    text = HEAD + "define EXAMPLE" + up.LEGACY_GUARD.rstrip("\n") + ".example\nendef\n"
+    assert _migrated(text + up.GUARD_V3) == text + up.GUARD
+
+
 def test_no_note_when_the_lint_is_scoped() -> None:
     scoped = "LINT_FILES ?= .\nlint:\n\truff check $(LINT_FILES)\n"
     assert up.lint_note(scoped) is None

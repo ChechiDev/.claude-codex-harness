@@ -874,12 +874,16 @@ def _activation_note(act: Activation) -> str:
 
 
 # Set in an agent session's shell: Claude Code's Bash tool (CLAUDECODE,
-# CLAUDE_CODE_ENTRYPOINT) and Codex's sandboxed commands. A human's terminal has none.
+# CLAUDE_CODE_ENTRYPOINT), and Codex's commands, in its sandbox (CODEX_SANDBOX*) or
+# without it (CODEX_SESSION_ID, CODEX_THREAD_ID). A human's terminal has none. The
+# recipes of harness-link (harness.mk, _upgrade.GUARD, the template Makefiles) repeat it.
 AGENT_ENV = (
     "CLAUDECODE",
     "CLAUDE_CODE_ENTRYPOINT",
     "CODEX_SANDBOX",
     "CODEX_SANDBOX_NETWORK_DISABLED",
+    "CODEX_SESSION_ID",
+    "CODEX_THREAD_ID",
 )
 
 

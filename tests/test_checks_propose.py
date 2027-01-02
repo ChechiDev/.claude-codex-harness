@@ -376,7 +376,7 @@ def test_the_proposal_says_what_codex_had_and_not_what_there_is_now(
     assert "no docs/stack.md" in tomllib.loads(world.proposal.read_text())["based_on"]
 
 
-@pytest.mark.parametrize("who", ["an agent", "no terminal"])
+@pytest.mark.parametrize("who", [*AGENT_ENV, "no terminal"])
 def test_only_the_human_imports_an_answer(
     world: World,
     tmp_path: Path,
@@ -388,8 +388,8 @@ def test_only_the_human_imports_an_answer(
     (tmp_path / "a.json").write_text(json.dumps(library()))
     world.write("harness.toml", '[codex]\nmode = "manual"\n')
     assert propose() == 0
-    if who == "an agent":
-        monkeypatch.setenv("CLAUDECODE", "1")
+    if who in AGENT_ENV:
+        monkeypatch.setenv(who, "1")
     else:
         monkeypatch.setattr(sys.stdin, "isatty", lambda: False, raising=False)
     assert _checks_propose.main(["import", str(tmp_path / "a.json")]) == 1

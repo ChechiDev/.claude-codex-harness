@@ -22,7 +22,7 @@ from pathlib import Path
 import _config
 import project_sync
 import pytest
-from conftest import TOOLKIT
+from conftest import AGENT_ENV, TOOLKIT
 from test_parallel_real_e2e import (
     FIRST,
     REF,
@@ -102,7 +102,8 @@ def clones(tmp_path: Path) -> Clones:
     bea.git(tmp_path, "clone", "-q", str(ana.origin), "bea")
     # make harness-link: bea's, from her own terminal, never a session's.
     link = ["bash", str(toolkit / "install.sh"), str(bea.main), "--link"]
-    bea.ok(tmp_path, "env", "-u", "CLAUDECODE", *link)
+    unset = [word for var in AGENT_ENV for word in ("-u", var)]
+    bea.ok(tmp_path, "env", *unset, *link)
     bea.ok(bea.main, "uv", "sync", "--all-groups", "--quiet", "--offline")
     (tmp_path / "project.toml.d").mkdir()
     (tmp_path / "project.toml.d/harness.toml").write_text(PROJECT_TOML)
