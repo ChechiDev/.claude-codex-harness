@@ -46,7 +46,7 @@ import sys
 import time
 import urllib.parse
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cache, partial
 from pathlib import Path
 from typing import Any
@@ -145,6 +145,8 @@ VERDICT_SLOTS = (
     "harness-check.log",
     # The record of a partial check (run_check.sh --subset), never valid as the green one.
     "harness-check-partial.log",
+    # What Codex proposes for [checks] and [standards] (_checks_propose.py).
+    "harness-checks",
 )
 
 MSG_HARNESS = (
@@ -204,8 +206,9 @@ MSG_SEAL = (
     "the legacy inventory or the attempt ledger) is done by the Codex gate itself (or by the "
     "human in manual mode), never by Claude. The changelog activation (install.sh "
     "--changelog), linking a clone to a toolkit (install.sh --link, make harness-link), the "
-    "links and skills migrations (install.sh --migrate-links, --migrate-skills) and "
-    "`_changelog.py consolidate --apply` are the human's too."
+    "links and skills migrations (install.sh --migrate-links, --migrate-skills), "
+    "`_changelog.py consolidate --apply` and taking the proposal of checks to harness.toml "
+    "(make checks-apply) are the human's too."
 )
 MSG_DELEGATED = (
     "BLOCKED: '{cmd}' runs work in another terminal, pane or agent session, where neither "
@@ -376,6 +379,58 @@ MAKE_FORMS: dict[str, tuple[tuple[str, ...], str]] = {
     "parallel-update": (("SHOW", "APPROVED"), "[SHOW=1 | APPROVED=<print>]"),
     "parallel-release": (("ABANDON",), "[ABANDON=<N.M|ISS-n>]"),
 }
+# No rule of settings.json covers this one: it leaves a file that is the harness's, so it runs
+# as it is, with no PATH that has another codex, wherever the target goes in the command.
+PROPOSE = "checks-propose"
+JUDGED_FORMS = {**MAKE_FORMS, PROPOSE: ((), "")}
+# The target that only the human runs, in any form of the call.
+APPLY = "checks-apply"
+RE_CHECKS_CALL = re.compile(rf"\bg?make\b[^;&|\n]*[\s'\"\\](?:\./+)*({APPLY}|{PROPOSE})(?![\w-])")
+# A line about the proposal of checks: it is judged a second time, strictly (`strict`).
+RE_CHECKS_LINE = re.compile(
+    rf"\b(?:harness-checks|{APPLY}|{PROPOSE}|_checks_propose|_checks_apply)\b"
+)
+RE_NEGATED = re.compile(r"(?<!\S)!\s")  # `! cd x && y`: y runs if the shell did not move
+RE_HERE = re.compile(r"(?:\./+)+")  # make reads the goal `./x` as `x`
+# Substitutions that only give a number or the path of a folder, never a goal.
+PLAIN_COMMAND = (
+    r"(?:nproc(?: --all| --ignore[= ]\d+)?|getconf _?NPROCESSORS_(?:ONLN|CONF)"
+    r"|sysctl -n hw\.\w+|pwd|git rev-parse --show-toplevel)(?: 2> ?/dev/null)?"
+)
+PLAIN_OUTPUT = rf"{PLAIN_COMMAND}(?: \|\| {PLAIN_COMMAND})*(?: \|\| echo \d+)?"
+RE_PLAIN_OUTPUT = re.compile(rf"\$\( ?{PLAIN_OUTPUT} ?\)|`{PLAIN_OUTPUT}`")
+# A line that gives one of those names another meaning.
+PLAIN_NAMES = r"(?:nproc|getconf|sysctl|pwd|git|echo)"
+RE_PLAIN_REDEFINED = re.compile(
+    rf"(?<![\w-]){PLAIN_NAMES}\s*\(\s*\)|\bfunction\s+{PLAIN_NAMES}\b"
+    rf"|\balias\b[^;&|]*\b{PLAIN_NAMES}="
+)
+RE_ARITHMETIC = re.compile(r"\$\(\([\w\s$+*/%<>?:-]*\)\)")
+RE_VARIABLE = re.compile(r"\$(?:\{([A-Za-z]\w*)(?::?-\w*)?\}|([A-Za-z]\w*))")
+# Commands that set no variable of the shell and run no text that they read: on a line with
+# nothing else, the name of a variable is only text (`_sets_no_variable`).
+SETS_NOTHING = frozenset(
+    {"make", "gmake", "grep", "egrep", "fgrep", "rg", "cat", "head", "tail", "sort", "uniq", "wc"}
+    | {"echo", "cd", "ls", "true"}
+)
+# An assignment of make whose braces, out of quotes, only give more assignments to the same
+# variable: `FILES=src/{a,b}.py`. Not one of the variables that say what make runs.
+RE_BRACED_SET = re.compile(r"(?!\w*(?:MAKE|SHELL))[A-Za-z_]\w*[:+?]?=[\w./,{}*@%+:=-]*", re.ASCII)
+# Those that Bash itself sets, from what ran before on the line.
+RE_BASH_SETS = re.compile(r"REPLY|MAPFILE|OPTARG|COPROC|BASH\w*")
+# What each word of a make command is: a goal, the value of the option before it, the number
+# that -j and -l may have, or an option or assignment.
+GOAL, VALUE, NUMBER, OPTION = "goal", "value", "number", "option"
+MAKE_VALUE_LETTERS = frozenset("CEfIoW")
+MAKE_LONG_OPTIONS = {
+    **dict.fromkeys(("--directory", "--file", "--makefile", "--include-dir", "--eval"), VALUE),
+    **dict.fromkeys(("--old-file", "--assume-old", "--new-file", "--assume-new"), VALUE),
+    "--what-if": VALUE,
+    **dict.fromkeys(("--jobs", "--load-average", "--max-load"), NUMBER),
+}
+RE_MAKE_SET = re.compile(r"\"?[^=\s$\"'`]+=")
+RE_MAKE_NUMBER = re.compile(r"[0-9]")
+RE_DOUBLE_QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"')
 MAKES = frozenset({"make", "gmake"})
 # Text that is neither Make nor shell code. Which value is right, the target itself says.
 RE_MAKE_VALUE = re.compile(r"([A-Z]+)=[A-Za-z0-9._@-]*")
@@ -387,12 +442,12 @@ RE_OTHER_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\[[^]]*\]\+?|\+)=")
 RE_ANY_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\[[^]]*\])?\+?=")
 # On a line the lexer may misread: a call to one of them, by its text.
 RE_MAKE_CALL = re.compile(
-    r"\bg?make\b[\s'\"\\]+(" + "|".join(sorted(MAKE_FORMS, key=len, reverse=True)) + r")(?![\w-])"
+    r"\bg?make\b[\s'\"\\]+(" + "|".join(sorted(JUDGED_FORMS, key=len, reverse=True)) + r")(?![\w-])"
 )
 MSG_MAKE = (
-    "BLOCKED: `make {target}` runs outside the sandbox or without a prompt, so Claude may run "
-    "only its documented form: `{form}`. Not accepted: {what}. Run it alone, with literal "
-    "values; anything else is the human's to run."
+    "BLOCKED: `make {target}` runs outside the sandbox or without a prompt, or writes what is "
+    "the harness's, so Claude may run only its documented form: `{form}`. Not accepted: {what}. "
+    "Run it alone, with literal values; anything else is the human's to run."
 )
 
 
@@ -917,7 +972,7 @@ UV_RUN_FLAGS = frozenset(
 OPAQUE_FLAGS = frozenset({"-S", "--split-string"})  # env: the value is the command line
 SEALER_NAMES = (
     r"(_legacy|_guard|_verdict|_oracle|_contract|_gate_run|legacy_inventory|review_with_codex"
-    r"|_resume|_changelog|_releases|_green_seal|install\.sh)\b"
+    r"|_resume|_changelog|_releases|_green_seal|_checks_propose|_checks_apply|install\.sh)\b"
 )
 RE_SEALER_NAME = re.compile(r"(^|[\s/'\"=])" + SEALER_NAMES)
 RE_SEALER_ANYWHERE = re.compile(SEALER_NAMES)
@@ -1026,7 +1081,7 @@ def _opaque_wrapper(words: list[str]) -> None:
     or a delegator."""
     # `-S'cmd'`: the opaque value starts inside the flag's word
     joined = " ".join(re.sub(r"^-S(?=.)", "-S ", w) for w in words)
-    if RE_SEALER_NAME.search(joined):
+    if RE_SEALER_NAME.search(joined) or RE_CHECKS_CALL.search(joined):
         raise Refused(MSG_SEAL)
     if found := RE_DELEGATOR.search(joined):  # `env -S "tmux …"`
         raise Refused(MSG_DELEGATED.format(cmd=f"{words[0]} … {found.group(1)}"))
@@ -1232,6 +1287,7 @@ RE_MENTIONS_STATE = (
     r"|issue_migrations_|task_migrations_|oracle_migrations\b|project_items\b|close_"
     r"|[^/\s'\"]*\.sha256)|\.harness\b"
     r"|\.git/harness-"
+    r"|harness-checks\b"  # as git names it: $(git rev-parse --git-path harness-checks)
 )
 RE_WRITE_CALL = re.compile(
     r"\b(write|write_text|write_bytes|unlink|remove|rename|replace|rmtree|truncate|chmod|"
@@ -1341,6 +1397,10 @@ SEALERS: dict[str, frozenset[str]] = {
     # --migrate-skills, which replaces .claude/skills.
     "install.sh": frozenset(),
     "_migrate_skills.py": frozenset({"convert", "undo"}),
+    # The proposal of checks: Claude only gets one with `make checks-propose` as it is (no
+    # PATH with another codex), and only the human brings an answer or applies it.
+    "_checks_propose.py": frozenset({"propose", "import"}),
+    "_checks_apply.py": frozenset({"apply"}),
 }
 # A subcommand that seals only with one of these flags, anywhere after it ("" = no
 # subcommand).
@@ -1710,13 +1770,14 @@ def _mask_executed(text: str, executed: list[str]) -> str:
 
 class _Subshells:
     """`(cd ../b && git log); make`: what a subshell changes ends with it. Only with marks
-    of a pair; without them its `cd` still counts for the rest of the line, as before. A
-    `)` that closes a `case` pattern looks the same: such a line is not followed either."""
+    of a pair, or strictly; without them its `cd` still counts for the rest of the line, as
+    before. A `)` that closes a `case` pattern looks the same: such a line is not followed
+    either."""
 
     def __init__(self, analyzer: BashAnalyzer, commands: list[_shell.Command]) -> None:
         self.analyzer = analyzer
         cases = any(c.words and c.words[0].raw == "case" for c in commands)
-        self.on = pair() is not None and not cases
+        self.on = (pair() is not None or analyzer.strict) and not cases
         self.saved: list[tuple[int, Frame]] = []  # each open subshell, the frame outside it
 
     def enter(self, subshell: tuple[int, ...]) -> None:
@@ -1752,6 +1813,12 @@ class BashAnalyzer:
         self._via_operands = False  # the git call runs with paths xargs / find -exec add
         self._wrapped = False  # the current command runs under a wrapper (env, command, …)
         self._expanded: set[str] = set()  # the current command's words made by expansion
+        self._unquoted: set[str] = set()  # those of them that Bash splits at their blanks
+        self._braced: set[str] = set()  # the current command's words with a `{` out of quotes
+        # A second reading of a line of RE_CHECKS_LINE, which only adds what it refuses: what
+        # follows a shell word (`then rm x`) and the here-doc of a shell are commands too.
+        self.strict = False
+        self._env_set = False  # `env X=y` before the command, or before the shell it is in
         self._cwd_moved = False  # a `cd` / `pushd` ran on this line (see _sure_path)
         # a literal line, of `cd DIR` and `python3 ARG…` alone up to the current command:
         # nothing changed the shell or what `python3` is
@@ -1825,15 +1892,17 @@ class BashAnalyzer:
     def _nested(self, body: str, depth: int, everything: bool, cwd: Path | None = None) -> None:
         """Analyse `body` in its own frame: its `cd` and assignments do not leak."""
         saved, dynamic, stdin = self.frame, self._dynamic, (self._stdin, self._stdin_expands)
-        expanded = self._expanded
-        self.frame = saved.child(everything)
+        expanded, unquoted, env_set = self._expanded, self._unquoted, self._env_set
+        braced = self._braced
+        self.frame = saved.child(everything or self.strict)  # PATH is exported already
         if cwd is not None:
             self.frame.cwd, self.frame.cwd_dynamic = cwd, False
         try:
             self.run(body, depth + 1)
         finally:
             self.frame, self._dynamic, (self._stdin, self._stdin_expands) = saved, dynamic, stdin
-            self._expanded = expanded
+            self._expanded, self._unquoted, self._env_set = expanded, unquoted, env_set
+            self._braced = braced
 
     def _word(self, word: _shell.Word, depth: int) -> tuple[str, bool]:
         """(text, dynamic): the word expanded in the current frame. Substitutions are
@@ -1877,8 +1946,15 @@ class BashAnalyzer:
                 words.append(text)
                 if is_dynamic:
                     dynamic.add(text)
+                braces = any(part.kind == _shell.LIT and "{" in part.text for part in word.parts)
+                if braces and not RE_BRACED_SET.fullmatch(word.raw):
+                    self._braced.add(text)
                 if any(part.kind not in (_shell.LIT, _shell.QUOTED) for part in word.parts):
                     self._expanded.add(text)  # a variable's value: it may be a skipped one
+                    if re.search(r"[$`]", RE_DOUBLE_QUOTED.sub("", word.raw)):
+                        self._unquoted.add(text)  # Bash splits it in words
+        if self.strict:
+            words = _parallel_guard.uv_run(words, UV_RUN_VALUE_FLAGS)
         return words, dynamic, prefix
 
     def _targets(self, simple: _shell.Command, depth: int) -> list[tuple[str, bool]]:
@@ -1888,11 +1964,23 @@ class BashAnalyzer:
         targets = [(word, self._word(word, depth)) for word in simple.out_targets]
         return [expanded for word, expanded in targets if not word.is_proc]
 
+    def _past_keywords(self, simple: _shell.Command) -> _shell.Command:
+        """Strict: the command after shell words, without the words of a line continuation."""
+        if not self.strict:
+            return simple
+        words = [word for word in simple.words if word.parts]
+        first = next(
+            (i for i, w in enumerate(words) if w.raw not in _parallel_guard.KEYWORDS), len(words)
+        )
+        return replace(simple, words=words[first:])
+
     def _simple(self, simple: _shell.Command, depth: int) -> None:
         frame = self.frame
+        simple = self._past_keywords(simple)
         first = simple.words[0].raw if len(simple.words) > 1 else ""
         self._all_plain &= depth == 0 and first in ("cd", "python3")
-        self._expanded = set()
+        self._expanded, self._unquoted, env_set = set(), set(), self._env_set
+        self._braced = set()
         words, dynamic, prefix = self._words(simple, depth, frame)
         if self._all_plain and first == "cd":  # the path as written: does the `cd` work?
             self._all_plain = os.path.isdir(words[1]) and os.access(words[1], os.X_OK)
@@ -1925,9 +2013,11 @@ class BashAnalyzer:
                     _opaque_wrapper(words)
                 if stripped:
                     before = words[: len(words) - len(stripped)]
+                    self._env_set |= any(RE_ASSIGNMENT.match(word) for word in before)
                     chdir = self._pair_chdir(before, _env_chdir(before))
                     self._command_in(chdir, stripped, depth)
         finally:
+            self._env_set = env_set
             if self.frame is not frame:  # prefix assignments end with the command
                 frame.cwd, frame.cwd_dynamic = self.frame.cwd, self.frame.cwd_dynamic
                 self.frame = frame
@@ -2100,7 +2190,10 @@ class BashAnalyzer:
 
     def _pair_command(self, words: list[str]) -> None:
         clone = pair()
-        if clone is None or os.path.basename(words[0]) == "git":  # _pair_git, past its alias
+        if os.path.basename(words[0]) == "git":  # _pair_git, past its alias
+            return
+        if clone is None:
+            self._strict_outputs(words)
             return
         call = self._pair_call(words)
         if why := _parallel_guard.judge(clone, call):
@@ -2115,15 +2208,33 @@ class BashAnalyzer:
             program = " ".join(call.args)
             self._pair_unresolved(program, program)
 
+    def _strict_outputs(self, words: list[str]) -> None:
+        """Strict: the files that the options of a command write (`curl -o FILE`)."""
+        call = self._pair_call(words) if self.strict else None
+        written = (_parallel_guard.outputs, _parallel_guard.rewritten, _parallel_guard.backups)
+        for raw in (raw for files in written for raw in files(call)) if call else ():
+            self._check(raw, destructive=False)
+
     def _pair_stdin(self, args: list[str], depth: int) -> None:
         """`bash <<EOF`: its here-doc is judged like the body of `bash -c`; what comes from
         a pipe, by the line."""
-        if pair() is None or (_shell_script(args) is not None and "-s" not in args):
+        if _shell_script(args) is not None and "-s" not in args:
+            return
+        if pair() is None and not self.strict:
             return
         if not self._stdin and not any(re.match(r"-[a-z]*n|--(?:version|help)", a) for a in args):
             self._pair_unresolved(self.raw, self.raw)
+            self._piped_checks()
         for body in self._stdin:
             self._nested(body, depth, everything=True)
+
+    def _piped_checks(self) -> None:
+        """Strict: `… | bash` runs what the line says, as far as the guard can know."""
+        if not self.strict:
+            return
+        self._unresolved(self.raw)
+        if RE_CHECKS_CALL.search(self.raw):
+            raise Refused(MSG_SEAL)
 
     def _pair_fed(self, words: list[str]) -> None:
         """`… | xargs rm`: the files come from the line, which says what they may be."""
@@ -2304,32 +2415,84 @@ class BashAnalyzer:
             self._file_verbs(name, args)
 
     def _make_form(self, simple: _shell.Command, words: list[str]) -> None:
-        """Issue #199: a call to a target of MAKE_FORMS, past shell words and wrappers, has
+        """Issue #199: a call to a target of JUDGED_FORMS, past shell words and wrappers, has
         its documented form and nothing on the line sets a variable that make could read.
         After a `source` the variables are unknown, but no rule covers that line. A project
         script (`lenient`) is no such call either: the rules see its name."""
         # `\\` and a newline between words is one here, with no text: Bash has none
         words = [word for word in words if word]
         command, before = self._past_shell_words(words)
+        hidden = any(word.is_proc for word in simple.words)  # not among the words
+        self._checks_goals(command, before, hidden)
         is_make = len(command) > 1 and os.path.basename(command[0]) in MAKES
-        if self.lenient or not is_make or command[1] not in MAKE_FORMS:
+        if self.lenient or not is_make:
             return
-        target = command[1]
+        at = next((at for at, goal in _make_goals(command).items() if goal == PROPOSE), 1)
+        target = PROPOSE if at > 1 else RE_HERE.sub("", command[1], count=1)
+        if target not in JUDGED_FORMS:
+            return
         if "xargs" in before:
             raise Blocked(_make_refusal(target, "arguments from xargs"))
         if any(word.is_proc for word in simple.words):
             raise Blocked(_make_refusal(target, "a process substitution"))
-        for arg in command[2:]:
+        for arg in (*command[1:at], *command[at + 1 :]):
             if arg in self._dynamic or not _documented_argument(target, arg):
                 raise Blocked(_make_refusal(target, repr(arg)))
         set_before = any(RE_ANY_ASSIGNMENT.match(word) for word in before)
-        if set_before or self._assigned or self.frame.vars or self.frame.exported:
+        if set_before or self._env_set or self._assigned or self.frame.vars or self.frame.exported:
             raise Blocked(_make_refusal(target, "a variable set on the same line"))
+
+    def _checks_goals(self, command: list[str], before: list[str], more: bool = False) -> None:
+        """A call to APPLY is refused wherever the target goes, also from a script of the
+        project or `find -exec`; one to PROPOSE, if it is in one of those. If the goals cannot
+        be known for sure (`more`: the caller says so), a line that names the target is taken
+        for a call to it."""
+        if not command or os.path.basename(command[0]) not in MAKES:
+            return
+        words = zip(command[1:], _make_kinds(command[1:]), strict=True)
+        more = more or "xargs" in before or any(self._may_be_goals(w, kind) for w, kind in words)
+        goals = _make_goals(command).values()
+        if APPLY in goals or (more and APPLY in self.raw):
+            raise Refused(MSG_SEAL)
+        if more and PROPOSE in self.raw:
+            raise Refused(_make_refusal(PROPOSE, "a value that the guard cannot know"))
+        if PROPOSE in goals and self.lenient:
+            raise Refused(_make_refusal(PROPOSE, "a script"))
+
+    def _may_be_goals(self, word: str, kind: str) -> bool:
+        """Whether Bash may make of this argument of make one or more goals that are not
+        written there. Not from a number of jobs or the path of a folder (`$(nproc)`, `$(pwd)`),
+        nor from an option, its value or an assignment, if it stays one word."""
+        bare = RE_VARIABLE.sub("", RE_PLAIN_OUTPUT.sub("", word)).strip('"')
+        if (
+            kind == GOAL
+            and word in self._dynamic
+            and RE_HERE.sub("", bare, count=1) in (APPLY, PROPOSE)
+        ):
+            return True  # the expansion may give nothing
+        text = RE_VARIABLE.sub(self._from_outside, _plain_outputs(word, self.raw))
+        text = RE_ARITHMETIC.sub("4", text)
+        if word in self._braced:
+            return True
+        if word in self._dynamic:
+            unquoted = RE_DOUBLE_QUOTED.sub("", text)
+            return bool(re.search(r"[$`]", text if kind == GOAL else unquoted))
+        return word in self._unquoted and len(word.split()) != 1
+
+    def _from_outside(self, variable: re.Match[str]) -> str:
+        """A variable that the line only reads has nothing of what the line names: a plain
+        word takes its place."""
+        name, line = variable[1] or variable[2], _plain_outputs(self.raw, self.raw)
+        if RE_BASH_SETS.fullmatch(name):
+            return variable[0]
+        reads = sum(name in found.groups() for found in RE_VARIABLE.finditer(line))
+        named = len(re.findall(rf"(?<!\w){name}(?!\w)", line))
+        return variable[0] if named > reads and not _sets_no_variable(line) else "4"
 
     def _hidden_make(
         self, text: str, commands: list[_shell.Command], misread: bool, cut: bool
     ) -> None:
-        """Issue #199: where the lexer may lose a command, a call to a target of MAKE_FORMS
+        """Issue #199: where the lexer may lose a command, a call to a target of JUDGED_FORMS
         is refused by its text. A here-doc that mentions one (a commit message, a report)
         is data: it counts only if the lexer may have misplaced the here-doc itself."""
         outside = text
@@ -2337,6 +2500,10 @@ class BashAnalyzer:
             outside = outside.replace(f"\n{body}\n", "\n\n", 1)
         if self.lenient or not (misread or cut):
             return
+        if call := RE_CHECKS_CALL.search(text if misread else outside):
+            if call.group(1) == APPLY:
+                raise Refused(MSG_SEAL)
+            raise Blocked(_make_refusal(PROPOSE, "a line the guard cannot follow"))
         if call := RE_MAKE_CALL.search(text if misread else outside):
             what = "a shell construct the guard cannot follow on the same line"
             raise Blocked(_make_refusal(call.group(1), what))
@@ -2438,12 +2605,14 @@ class BashAnalyzer:
         """A script that is not there yet or that an earlier command on this line wrote
         (`cp harness/_changelog.py y.py && python3 y.py …`, a link made with `ln -s`):
         the guard cannot read what will run, so it judges by the line, fail closed."""
-        if raw in self._dynamic or _sealer_names(raw):
-            return  # unknown, or a sealer's own name: _is_seal judges its subcommand
+        if raw in self._dynamic:
+            return
         path = resolve(raw, self.cwd)
-        fresh = not os.path.lexists(_lexical(raw, self.cwd)) or bool(
-            {path, _lexical(raw, self.cwd)} & self._written
-        )
+        written = bool({path, _lexical(raw, self.cwd)} & self._written)
+        fresh = written or not os.path.lexists(_lexical(raw, self.cwd))
+        own = _sealer_names(raw) and not (fresh and RE_CHECKS_LINE.search(raw))
+        if own and not written:
+            return  # a sealer's own name: _is_seal judges its subcommand
         if fresh and RE_SEALER_NAME.search(self.raw):
             raise Refused(MSG_SEAL)
 
@@ -2591,6 +2760,7 @@ class BashAnalyzer:
         if "chdir" in code and not os.path.isabs(write.target):
             self._pair_unresolved(write.target, f"{self.raw}\n{code}")
         self._pair_target(write.target, write.target, write.destructive)
+        self._written |= {resolve(write.target, self.cwd), _lexical(write.target, self.cwd)}
         kind = protected_kind(resolve(write.target, self.cwd), write.destructive)
         if kind:
             raise Blocked(MSG_SHELL_WRITE.format(target=write.target, kind=kind))
@@ -2771,6 +2941,9 @@ class BashAnalyzer:
         place = resolve(target, self.cwd) if spelled is None else resolve(str(spelled), self.cwd)
         self._pair_moved(target, place)
         self.cwd = place
+        if self.strict:  # Bash may skip it, or it may fail
+            sure = self._sure_cd and not self._wrapped and len(args) == 1 and place.is_dir()
+            self.frame.cwd_dynamic |= not sure or RE_NEGATED.search(self.raw) is not None
         self.frame.logical = (self.cwd, spelled) if spelled else None
 
     def _pushd(self, args: list[str], depth: int) -> None:
@@ -2811,6 +2984,9 @@ class BashAnalyzer:
             return
         verb, verb_args = os.path.basename(words[0]), words[1:]
         self._delegation(verb, words)
+        self._checks_goals(words, [])
+        if verb in MAKES and PROPOSE in _make_goals(words).values():
+            raise Blocked(_make_refusal(PROPOSE, "a call from another command"))
         self._pair_appended(words)
         # xargs appends its operands, find -exec puts the path at `{}`: both unknown
         operands = [*verb_args, XARGS_OPERAND]
@@ -3225,16 +3401,76 @@ class BashAnalyzer:
         self._git_config_files |= child._git_config_files
 
 
+def _plain_outputs(text: str, line: str) -> str:
+    """`text` with a number in the place of each substitution of RE_PLAIN_OUTPUT, unless the
+    line gives one of its commands another meaning."""
+    return text if RE_PLAIN_REDEFINED.search(line) else RE_PLAIN_OUTPUT.sub("4", text)
+
+
+def _sets_no_variable(line: str) -> bool:
+    """Whether nothing on the line can set a variable: only commands of SETS_NOTHING, with no
+    substitution, here-doc or expansion other than a plain read."""
+    text = RE_VARIABLE.sub("4", RE_ARITHMETIC.sub("4", line))
+    if re.search(r"[$`]|[<>]\(", text):
+        return False
+    lexer = _shell.Lexer(text)
+    commands = lexer.run()
+    known = all(c.words and c.words[0].raw in SETS_NOTHING and not c.stdin for c in commands)
+    return known and not (lexer.unsure or lexer.mispaired)
+
+
+def _make_kinds(args: list[str]) -> list[str]:
+    """What each argument of a make command is, as make reads them."""
+    kinds: list[str] = []
+    expected, only_goals = GOAL, False
+    for arg in args:
+        if expected == VALUE or (expected == NUMBER and RE_MAKE_NUMBER.match(arg)):
+            kinds.append(expected)
+            expected = GOAL
+            continue
+        expected = GOAL
+        if RE_MAKE_SET.match(arg):
+            kinds.append(OPTION)
+        elif only_goals or not arg.startswith("-"):
+            kinds.append(GOAL)
+        else:
+            kinds.append(OPTION)
+            only_goals, expected = arg == "--", _make_expects(arg)
+    return kinds
+
+
+def _make_expects(option: str) -> str:
+    """What may come after an option as its own word: VALUE, NUMBER or, if nothing, GOAL."""
+    if option.startswith("--"):
+        return MAKE_LONG_OPTIONS.get(option, GOAL)
+    for at, letter in enumerate(option[1:], start=2):
+        if letter in MAKE_VALUE_LETTERS:
+            return VALUE if at == len(option) else GOAL
+        if letter in "jl":
+            return NUMBER if at == len(option) else GOAL
+    return GOAL
+
+
+def _make_goals(command: list[str]) -> dict[int, str]:
+    """The goals of `make …`, by their place in it."""
+    kinds = _make_kinds(command[1:])
+    return {
+        at: RE_HERE.sub("", command[at], count=1)
+        for at, kind in enumerate(kinds, start=1)
+        if kind == GOAL
+    }
+
+
 def _documented_argument(target: str, arg: str) -> bool:
     """Whether <arg> belongs to the documented form of `make <target>`."""
     if target in MAKE_WITH_GOALS and RE_MAKE_GOAL.fullmatch(arg):
         return True
     value = RE_MAKE_VALUE.fullmatch(arg)
-    return value is not None and value.group(1) in MAKE_FORMS[target][0]
+    return value is not None and value.group(1) in JUDGED_FORMS[target][0]
 
 
 def _make_refusal(target: str, what: str) -> str:
-    form = f"make {target} {MAKE_FORMS[target][1]}".rstrip()
+    form = f"make {target} {JUDGED_FORMS[target][1]}".rstrip()
     return MSG_MAKE.format(target=target, form=form, what=what)
 
 
@@ -3711,6 +3947,7 @@ def guard_bash(payload: object) -> None:
     analyzer = BashAnalyzer(command)
     analyzer.frame.cwd = _shell_cwd(payload) or analyzer.frame.cwd
     found = analyzer.run()
+    _judge_strictly(payload, command)
     if (found.commits or found.publishes) and RE_ATTRIBUTION.search(command):
         raise Blocked(MSG_ATTRIBUTION)
     notes = list(found.warnings.values())
@@ -3719,6 +3956,17 @@ def guard_bash(payload: object) -> None:
         notes = [note, *notes] if note else notes
     if notes:
         _emit_warning("\n".join(notes))
+
+
+def _judge_strictly(payload: object, command: str) -> None:
+    """The second reading of a line about the proposal of checks (RE_CHECKS_LINE), from where
+    the shell really is."""
+    cwd = payload.get("cwd") if isinstance(payload, dict) else None
+    where = str(resolve(cwd, ROOT)) if isinstance(cwd, str) and cwd else str(ROOT)
+    if RE_CHECKS_LINE.search(command) or RE_CHECKS_LINE.search(where):
+        analyzer = BashAnalyzer(command)
+        analyzer.frame.cwd, analyzer.strict = Path(where), True
+        analyzer.run()
 
 
 def _commit_valve() -> str | None:

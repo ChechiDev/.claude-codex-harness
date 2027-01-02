@@ -195,6 +195,19 @@ project-clean:
 project-init:
 	@python3 -B harness/project_init.py $(PROJECT_INIT_FLAGS)
 
+# The checks and coding standards that fit this project, according to Codex (read-only): it
+# leaves a proposal and harness.toml does not change. checks-apply takes it there: run by the
+# human in a terminal, it shows each change and asks.
+.PHONY: checks-propose checks-apply
+checks-propose checks-apply: override SHELL := /bin/sh
+checks-propose checks-apply: override .SHELLFLAGS := -c
+
+checks-propose:
+	@python3 -B -E -s harness/_checks_propose.py propose
+
+checks-apply:
+	@python3 -B -E -s harness/_checks_apply.py apply
+
 # A pair of parallel lines (docs: WORKFLOW.md "A pair of parallel lines"):
 #   make parallel-start T=1.5 [FOR=<login>] start the second line: worktree, pair, session
 #   make parallel-join T=1.5                take your line of a pair: worktree, session

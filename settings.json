@@ -110,6 +110,7 @@
       "Bash(./harness/legacy_inventory.sh create:*)",
       "Bash(./harness/legacy_inventory.sh review:*)",
       "Bash(./harness/legacy_inventory.sh seal:*)",
+      "Bash(make checks-apply:*)",
       "Edit(/harness/**)",
       "Edit(/.claude/**)",
       "Edit(/tests/acceptance/**)",
