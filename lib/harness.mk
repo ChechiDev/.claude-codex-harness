@@ -43,7 +43,7 @@ override HARNESS_HOME := $(value HARNESS_HOME)
 endif
 
 harness-link:
-	@if [ -n "$${CLAUDECODE:-}$${CLAUDE_CODE_ENTRYPOINT:-}$${CODEX_SANDBOX:-}$${CODEX_SANDBOX_NETWORK_DISABLED:-}" ]; then echo "make harness-link is the human's: refused inside an agent session" >&2; exit 1; fi
+	@if [ -n "$${CLAUDECODE:-}$${CLAUDE_CODE_ENTRYPOINT:-}$${CODEX_SANDBOX:-}$${CODEX_SANDBOX_NETWORK_DISABLED:-}$${CODEX_SESSION_ID:-}$${CODEX_THREAD_ID:-}" ]; then echo "make harness-link is the human's: refused inside an agent session" >&2; exit 1; fi
 	@[ -f $(call harness_quote,$(HARNESS_HOME)/install.sh) ] || { printf '%s\n' $(call harness_quote,no harness toolkit at $(HARNESS_HOME): clone it there$(harness_comma) or run make harness-link HARNESS_HOME=<toolkit>) >&2; exit 1; }
 	@bash $(call harness_quote,$(HARNESS_HOME)/install.sh) $(call harness_quote,$(CURDIR)) --link
 
@@ -194,6 +194,19 @@ project-clean:
 .PHONY: project-init
 project-init:
 	@python3 -B harness/project_init.py $(PROJECT_INIT_FLAGS)
+
+# The checks and coding standards that fit this project, according to Codex (read-only): it
+# leaves a proposal and harness.toml does not change. checks-apply takes it there: run by the
+# human in a terminal, it shows each change and asks.
+.PHONY: checks-propose checks-apply
+checks-propose checks-apply: override SHELL := /bin/sh
+checks-propose checks-apply: override .SHELLFLAGS := -c
+
+checks-propose:
+	@python3 -B -E -s harness/_checks_propose.py propose
+
+checks-apply:
+	@python3 -B -E -s harness/_checks_apply.py apply
 
 # A pair of parallel lines (docs: WORKFLOW.md "A pair of parallel lines"):
 #   make parallel-start T=1.5 [FOR=<login>] start the second line: worktree, pair, session

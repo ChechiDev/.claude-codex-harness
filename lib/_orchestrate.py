@@ -34,6 +34,7 @@ from typing import Final
 if __name__ == "__main__":  # first: see lib/__pycache__
     sys.pycache_prefix = None
 
+import _changelog
 import _harness
 import _parallel
 import _parallel_launch
@@ -66,7 +67,6 @@ FIRST: Final = "Say in a few lines where the project is (make status) and wait f
 PRINT: Final = 12  # characters of the commit that the user approves
 LAUNCHABLE: Final = (Stage.KICKOFF, Stage.SUBTASK, Stage.GAPS)
 NO_ANSWER: Final = (State.BLOCKED, State.NO_AGENT, State.GONE)
-AGENT_VARS: Final = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_SANDBOX")
 WHAT_NOW: Final = {
     Stage.KICKOFF: "launch {tid}",
     Stage.SUBTASK: "launch {tid}",
@@ -89,7 +89,7 @@ def _warn_sandbox() -> None:
 
 def _open(_: argparse.Namespace) -> int:
     """Become the agent, in this very terminal."""
-    if any(os.environ.get(name) for name in AGENT_VARS):
+    if any(os.environ.get(name) for name in _changelog.AGENT_ENV):
         raise Halt("this is an agent session", "the user opens it, in a terminal of their own")
     Herdr.connect()
     if not _harness.FEATURES_FILE.exists():

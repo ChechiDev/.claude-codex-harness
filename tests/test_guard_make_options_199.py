@@ -40,6 +40,7 @@ DOCUMENTED = [
     "make parallel-release",
     "make parallel-release ABANDON=1.5",
     "make parallel-release ABANDON=ISS-14",
+    "make checks-propose",
     "make issue-new 2>&1 | tail -3",
     "timeout 600 make parallel-update",
     "make issue-start N=14 && make check",
@@ -86,6 +87,7 @@ TARGETS = [
     "parallel-join",
     "parallel-update",
     "parallel-release",
+    "checks-propose",
 ]
 
 ENVIRONMENT = [

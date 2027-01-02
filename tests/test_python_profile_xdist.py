@@ -168,7 +168,7 @@ def test_the_harness_block_is_still_the_current_managed_base() -> None:
     # The upgrade manages only the harness block (fragment makefile-guard): the test
     # targets are the project's, so installed projects see no change and no migration.
     text = MAKEFILE.read_text(encoding="utf-8")
-    current = (BASES / "3").read_text(encoding="utf-8")
+    current = (BASES / "4").read_text(encoding="utf-8")
     assert current.strip() in text
 
 

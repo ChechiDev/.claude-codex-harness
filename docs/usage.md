@@ -85,6 +85,11 @@ discovery and `claude-planner` read it and never ask for the stack again.
   before the stack step that has no `docs/stack.md` and no approved plan yet,
   starts with the stack step.
 
+With the stack approved, you can ask which checks and coding standards fit the project:
+`make checks-propose`, and then `make checks-apply` in your own terminal
+([how](configuration.md#a-proposal-for-your-project)). It is optional: without it the base checks
+apply.
+
 ## 2. Plan the roadmap
 
 Tell the leader what to build. It reads `docs/stack.md` and the repo first if

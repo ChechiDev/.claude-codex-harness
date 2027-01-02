@@ -10,7 +10,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import TOOLKIT, human_env
+from conftest import AGENT_ENV, TOOLKIT, human_env
 
 HARNESS_TARGETS = (
     "plan",
@@ -189,9 +189,12 @@ def test_make_harness_link_links_a_fresh_clone(tmp_path: Path, template: str) ->
 
 @pytest.mark.parametrize("template", TEMPLATES)
 @pytest.mark.parametrize("linked", [False, True])
-def test_make_harness_link_is_the_humans(tmp_path: Path, template: str, linked: bool) -> None:
+@pytest.mark.parametrize("var", AGENT_ENV)
+def test_make_harness_link_is_the_humans(
+    tmp_path: Path, template: str, linked: bool, var: str
+) -> None:
     root = _project(tmp_path, (TOOLKIT / template / "Makefile").read_text(), link=linked)
-    env = {**human_env(), "CLAUDECODE": "1"}
+    env = {**human_env(), var: "1"}
     res = subprocess.run(
         ["make", "harness-link", "HARNESS_HOME=/tmp/some-copy"],
         cwd=root,
@@ -612,14 +615,13 @@ def test_the_fallback_still_fails_when_a_file_has_a_target_name(tmp_path: Path) 
 
 @pytest.mark.e2e
 @pytest.mark.parametrize("template", TEMPLATES)
-def test_migrate_upgrades_the_guard_to_name_make_harness_link(
-    tmp_path: Path, template: str
-) -> None:
+@pytest.mark.parametrize("version", ["2", "3"])
+def test_migrate_upgrades_an_earlier_guard(tmp_path: Path, template: str, version: str) -> None:
     current = (TOOLKIT / template / "Makefile").read_text()
-    v2 = (TOOLKIT / template / "_bases/makefile-guard/2").read_text()
-    v3 = (TOOLKIT / template / "_bases/makefile-guard/3").read_text()
-    assert v3 in current
-    root = _project(tmp_path, current.replace(v3, v2))
+    earlier = (TOOLKIT / template / "_bases/makefile-guard" / version).read_text()
+    v4 = (TOOLKIT / template / "_bases/makefile-guard/4").read_text()
+    assert v4 in current
+    root = _project(tmp_path, current.replace(v4, earlier))
     res = _migrate(root)
     assert res.returncode == 0, res.stdout + res.stderr
     assert (root / "Makefile").read_text() == current

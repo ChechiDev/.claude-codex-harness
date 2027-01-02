@@ -19,6 +19,7 @@ from test_changelog_releases import _activate, _fragment
 
 sys.path.insert(0, str(TOOLKIT / "lib"))
 import _changelog  # noqa: E402
+import _upgrade  # noqa: E402
 
 
 class _Terminal(io.StringIO):
@@ -51,6 +52,15 @@ def test_require_human_refuses_an_agent_session(
     monkeypatch.setenv(var, "1")
     with pytest.raises(_changelog.ChangelogError, match="agent session"):
         _changelog.require_human("the changelog activation")
+
+
+def test_every_copy_of_the_list_is_the_same() -> None:
+    """The Make recipes cannot import it: each one names the same variables."""
+    assert set(_changelog.AGENT_ENV) == set(AGENT_ENV)
+    condition = f'if [ -n "{"".join(f"$${{{var}:-}}" for var in _changelog.AGENT_ENV)}" ]'
+    for rel in ("lib/harness.mk", "templates/Makefile", "templates-c/Makefile"):
+        assert (TOOLKIT / rel).read_text().count(condition) == 1, rel
+    assert _upgrade.GUARD.count(condition) == 1
 
 
 @pytest.mark.parametrize("var", [None, *AGENT_ENV])

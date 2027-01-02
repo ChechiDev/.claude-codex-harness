@@ -16,7 +16,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import TOOLKIT, human_env
+from conftest import AGENT_ENV, TOOLKIT, human_env
 
 UPGRADE = TOOLKIT / "lib" / "_upgrade.py"
 ANCHOR = ".harness/toolkit"
@@ -324,8 +324,9 @@ def test_migrate_links_apply_moves_to_the_portable_shape(tmp_path: Path) -> None
     assert done.returncode == 0 and "already portable" in done.stdout
 
 
-def test_migrate_links_apply_is_the_humans(tmp_path: Path) -> None:
-    env = _env(tmp_path, CLAUDECODE="1")
+@pytest.mark.parametrize("var", AGENT_ENV)
+def test_migrate_links_apply_is_the_humans(tmp_path: Path, var: str) -> None:
+    env = _env(tmp_path, **{var: "1"})
     root = _legacy_project(tmp_path, env)
 
     res = _upgrade(env, "migrate-links", str(root), "--apply", "--yes")
@@ -391,8 +392,9 @@ def test_commands_need_a_project(tmp_path: Path, cmd: list[str]) -> None:
 # ── review R1: refusals and edge cases ───────────────────────────────────────
 
 
-def test_link_is_the_humans(tmp_path: Path) -> None:
-    env = _env(tmp_path, CLAUDECODE="1")
+@pytest.mark.parametrize("var", AGENT_ENV)
+def test_link_is_the_humans(tmp_path: Path, var: str) -> None:
+    env = _env(tmp_path, **{var: "1"})
     origin = _portable_project(tmp_path, env)
     res = _upgrade(env, "link", str(origin))
     assert res.returncode == 1
@@ -487,10 +489,11 @@ def test_link_never_deletes_a_file_named_like_its_temporary(tmp_path: Path) -> N
 # ── review R2 ────────────────────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize("var", AGENT_ENV)
 def test_the_installer_step_may_create_but_never_retarget_in_an_agent_session(
-    tmp_path: Path,
+    tmp_path: Path, var: str
 ) -> None:
-    agent = _env(tmp_path, CLAUDECODE="1")
+    agent = _env(tmp_path, **{var: "1"})
     fresh = tmp_path / "fresh"
     fresh.mkdir()
     assert _upgrade(agent, "link", str(fresh), "--installer").returncode == 0  # py-init
@@ -511,9 +514,9 @@ def _old_guard_project(
     """Installed before: the v2 Makefile guard and absolute links into `toolkit`."""
     root = _repo(tmp_path, env)
     _legacy_links(root, toolkit)
-    v3 = (TOOLKIT / "templates/_bases/makefile-guard/3").read_text()
+    v4 = (TOOLKIT / "templates/_bases/makefile-guard/4").read_text()
     v2 = (TOOLKIT / "templates/_bases/makefile-guard/2").read_text()
-    (root / "Makefile").write_text((TOOLKIT / "templates/Makefile").read_text().replace(v3, v2))
+    (root / "Makefile").write_text((TOOLKIT / "templates/Makefile").read_text().replace(v4, v2))
     (root / "CLAUDE.md").write_text(f"{line}\n\n# Project\n")
     (root / ".gitignore").write_text(".env\n")
     _commit(root, env, "chore: install harness")
@@ -534,13 +537,13 @@ def test_both_migrations_work_on_a_machine_where_the_old_links_are_broken(
     _assert_linked(root)
     second = _upgrade(env, "migrate", str(root), "--apply", "--yes")
     assert second.returncode == 0, second.stdout + second.stderr
-    v3 = (TOOLKIT / "templates/_bases/makefile-guard/3").read_text()
-    assert v3 in (root / "Makefile").read_text()
+    v4 = (TOOLKIT / "templates/_bases/makefile-guard/4").read_text()
+    assert v4 in (root / "Makefile").read_text()
     # The printed steps commit both migrations together, nothing left behind.
     written, review = _steps(first.stdout)
     assert "harness" in written and "Makefile" in review
     _follow(root, env, first.stdout)
-    assert v3.strip() in _git(root, env, "show", "HEAD:Makefile")
+    assert v4.strip() in _git(root, env, "show", "HEAD:Makefile")
     assert _git(root, env, "cat-file", "blob", "HEAD:harness") == RELATIVE["harness"]
     leftover = _git(root, env, "status", "--porcelain").splitlines()
     assert not [ln for ln in leftover if not ln.endswith(".harness/migrations/")], leftover
@@ -584,8 +587,8 @@ def test_commands_never_create_the_project(tmp_path: Path, cmd: str) -> None:
 def test_the_guard_note_reads_the_committed_makefile(tmp_path: Path) -> None:
     env = _env(tmp_path)
     root = _old_guard_project(tmp_path, env, TOOLKIT)
-    v3 = (TOOLKIT / "templates/_bases/makefile-guard/3").read_text()
-    (root / "Makefile").write_text(v3)  # migrated, not committed
+    v4 = (TOOLKIT / "templates/_bases/makefile-guard/4").read_text()
+    (root / "Makefile").write_text(v4)  # migrated, not committed
 
     for args in ([], ["--apply", "--yes"]):
         res = _upgrade(env, "migrate-links", str(root), *args)
@@ -793,8 +796,8 @@ def test_a_rerun_after_both_migrations_commits_both(tmp_path: Path) -> None:
     assert {"Makefile", "harness"} <= set(review)
     assert ".harness/templates.json" in written  # new since HEAD: `git add -p` would skip it
     _follow(root, env, again.stdout)
-    v3 = (TOOLKIT / "templates/_bases/makefile-guard/3").read_text()
-    assert v3.strip() in _git(root, env, "show", "HEAD:Makefile")
+    v4 = (TOOLKIT / "templates/_bases/makefile-guard/4").read_text()
+    assert v4.strip() in _git(root, env, "show", "HEAD:Makefile")
     done = _upgrade(env, "migrate-links", str(root))
     assert "already portable" in done.stdout
 
@@ -897,5 +900,5 @@ def test_a_monorepo_rerun_names_paths_from_the_project(tmp_path: Path) -> None:
     assert "Makefile" in review and ".harness/templates.json" in written
     assert not [rel for rel in written + review if rel.startswith("backend/")]
     _follow(backend, env, again.stdout)
-    v3 = (TOOLKIT / "templates/_bases/makefile-guard/3").read_text()
-    assert v3.strip() in _git(mono, env, "show", "HEAD:backend/Makefile")
+    v4 = (TOOLKIT / "templates/_bases/makefile-guard/4").read_text()
+    assert v4.strip() in _git(mono, env, "show", "HEAD:backend/Makefile")

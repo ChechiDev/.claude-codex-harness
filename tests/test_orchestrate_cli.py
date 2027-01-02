@@ -11,7 +11,7 @@ import _orchestrate as cli
 import pytest
 from _orchestrate_herdr import Herdr, State
 from _orchestrate_store import Entry, Kind, alone, take_seat
-from conftest import TOOLKIT, Project, bash_payload
+from conftest import AGENT_ENV, TOOLKIT, Project, bash_payload, human_env
 from orchestrate_world import TID, Lab, git, lab, lab_template
 
 __all__ = ["lab", "lab_template"]
@@ -176,7 +176,7 @@ def test_a_wrong_command_says_how(seated: Lab, capsys: Out, args: tuple[str, ...
 def opened(lab: Lab, monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     """What `open` turns into, in a terminal of the user inside herdr."""
     ran: list[list[str]] = []
-    for name in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
+    for name in AGENT_ENV:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("HERDR_PANE_ID", "w1:p0")
     monkeypatch.setattr(Herdr, "connect", classmethod(lambda cls: lab.panes))
@@ -191,10 +191,11 @@ def test_open_becomes_the_agent(opened: list[list[str]], capsys: Out) -> None:
     assert "dangerously" not in words and "bypass" not in words
 
 
+@pytest.mark.parametrize("var", AGENT_ENV)
 def test_an_agent_does_not_open_an_orchestrator(
-    opened: list[list[str]], capsys: Out, monkeypatch: pytest.MonkeyPatch
+    opened: list[list[str]], capsys: Out, monkeypatch: pytest.MonkeyPatch, var: str
 ) -> None:
-    monkeypatch.setenv("CLAUDECODE", "1")
+    monkeypatch.setenv(var, "1")
     rc, out = _run(capsys, "open")
     assert (rc, opened, "terminal" in out) == (1, [], True)
 
@@ -203,7 +204,7 @@ def test_without_herdr_make_orchestrate_does_nothing(lab: Lab, tmp_path: Path) -
     (lab.root / "harness").symlink_to(TOOLKIT / "lib")
     (lab.root / "Makefile").write_text("include harness/harness.mk\n")
     hidden = ("HERDR_", "CLAUDE")
-    env = {name: value for name, value in os.environ.items() if not name.startswith(hidden)}
+    env = {name: value for name, value in human_env().items() if not name.startswith(hidden)}
     res = subprocess.run(
         ["make", "orchestrate"], cwd=lab.root, env=env, capture_output=True, text=True, check=False
     )

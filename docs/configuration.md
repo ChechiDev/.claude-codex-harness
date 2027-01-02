@@ -581,6 +581,62 @@ changing the plan, run `make plan` first. If the subtask or a name is unknown, o
 the index or `feature_list.json` cannot be read, it prints no list: `[FAIL]` with the reason
 and exit 1.
 
+### A proposal for your project
+
+Instead of choosing by hand, ask Codex what fits. Two steps, the second only yours:
+
+```bash
+make checks-propose   # Codex reads the project and leaves a proposal; harness.toml does not change
+make checks-apply     # in your own terminal: shows each change, asks, and writes harness.toml
+```
+
+**`checks-propose`** runs Codex in a read-only sandbox, whatever `[codex] sandbox` says, with the
+names, summaries and points of the two indexes (checks and packs), `docs/stack.md` and the
+dependency manifests it finds. It prints a reason for each yes and each no, and the points that do
+not apply here:
+
+```
+Based on: docs/stack.md; pyproject.toml; the files of the project
+
+Base checks (they always apply):
+  yes stability: reading the file can fail
+        does not apply: stability.timeouts: the command makes no network calls
+Checks to choose:
+  no  contract: it has no API
+```
+
+- **Without `docs/stack.md`** it works from the manifests and the files, and the proposal says so.
+  It also says when `docs/stack.md` is not approved.
+- A check that only runs at releases is offered only if there is a `docs/releases.md`.
+- **The proposal** is a TOML file outside your commits (`.git/harness-checks/proposal.toml`, one per
+  project in a monorepo; the command prints the path). You can edit it before applying it.
+- If Codex fails or its answer breaks a rule, there is no new proposal and the earlier one stays.
+- With `[codex] mode = "manual"` it prints the command and the prompt. Save the answer of Codex and
+  bring it with `python3 harness/_checks_propose.py import <file>`.
+- Claude can run `make checks-propose`, exactly like that. With the
+  [sandbox](design/I3c-sandbox.md) on, run it yourself: it has no exception there.
+
+**`checks-apply`** writes `[checks]` and `[standards]`, and the rest of the file stays as it was:
+
+| | What it does |
+|---|---|
+| A check or a pack that the proposal uses | Adds it |
+| A point that does not apply | Adds it with its reason. If you had given one, yours stays |
+| A point you had left out and the proposal says does apply | Takes it out of `[checks.not_applicable]`, and shows it |
+| A check or a pack you chose and the proposal does not | It stays, and says so |
+| `off` | Never touched. Only you take a base check away, by hand |
+| A base check left without any point | `[WARN]`: nothing of it will be checked |
+
+- **The proposal is not trusted.** It is checked again when it is applied: an unknown name or
+  point, a base check taken away, or a point of "any project" left out, and nothing is written.
+  If the toolkit has a check that the proposal does not mention, run `make checks-propose` again.
+- **Claude can neither apply it nor write it:** the hooks refuse it, and the command does not run
+  in an agent session nor without a terminal.
+- If the section has comments of yours, or is written inline, it changes nothing and prints what to
+  write.
+- After new packs, follow the command it prints (`make harness-link`, or `--migrate-skills` in a
+  project with the single link). Then commit `harness.toml`.
+
 ### The short list of a plan
 
 Only Codex reads the text of a check. What Claude knows of them is a short list that Codex
