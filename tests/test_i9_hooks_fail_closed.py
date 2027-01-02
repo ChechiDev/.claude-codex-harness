@@ -1,4 +1,4 @@
-"""I9: the two PreToolUse guards block (exit 2) whenever they cannot do their job.
+"""I9: the three PreToolUse guards block (exit 2) whenever they cannot do their job.
 
 Claude Code only blocks a PreToolUse call on exit 2; any other non-zero exit lets the
 action through. Every failure mode below must therefore end in exit 2 with a message.
@@ -17,13 +17,26 @@ import pytest
 from conftest import TOOLKIT, Project, bash_payload, write_payload
 
 BLOCK = 2
-GUARDS = ("guard_write.sh", "guard_bash.sh")
+GUARDS = ("guard_write.sh", "guard_bash.sh", "guard_read.sh")
+# What each guard loads: a failure in any of them has to block.
+MODULES = {
+    "guard_write.sh": ("_guard.py", "_harness.py", "_attribution.py"),
+    "guard_bash.sh": ("_guard.py", "_harness.py", "_attribution.py", "_bash_guard.py"),
+    "guard_read.sh": ("_read_guard.py", "_shell.py"),
+}
+BREAKS = (
+    "raise RuntimeError('broken on import')\n",
+    "def broken(:\n",
+    "import os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n",
+)
 FUTURE = "from __future__ import annotations\n"
 
 
 def _harmless(project: Project, guard: str) -> dict[str, Any]:
     if guard == "guard_write.sh":
         return write_payload(project.root / "notes.md")
+    if guard == "guard_read.sh":
+        return {"tool_name": "Read", "tool_input": {"file_path": str(project.root / "notes.md")}}
     return bash_payload("ls")
 
 
@@ -117,15 +130,9 @@ def test_guard_bash_still_allows_an_empty_command(project: Project, command: str
 # ── start-up failures (throwaway toolkit copy) ──────────────────────────────
 
 
-@pytest.mark.parametrize("guard", GUARDS)
+@pytest.mark.parametrize("code", BREAKS)
 @pytest.mark.parametrize(
-    ("module", "code"),
-    [
-        ("_guard.py", "raise RuntimeError('broken on import')\n"),
-        ("_harness.py", "raise ImportError('broken dependency')\n"),
-        ("_attribution.py", "def broken(:\n"),  # syntax error in an imported module
-        ("_guard.py", "import os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n"),
-    ],
+    ("guard", "module"), [(guard, module) for guard in GUARDS for module in MODULES[guard]]
 )
 def test_a_guard_that_cannot_start_blocks(
     project: Project, tmp_path: Path, guard: str, module: str, code: str
@@ -181,7 +188,7 @@ def _handlers() -> dict[str, dict[str, Any]]:
     }
 
 
-def test_both_guards_block_on_hook_failure() -> None:
+def test_every_guard_blocks_on_hook_failure() -> None:
     handlers = _handlers()
     for guard in GUARDS:
         assert handlers[guard].get("onFailure") == "block", guard

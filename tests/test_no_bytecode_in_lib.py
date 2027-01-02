@@ -229,7 +229,8 @@ def test_no_python_option_leaves_bytecode(
 
 HOOK = json.dumps({"tool_name": "Bash", "tool_input": {"command": "ls", "file_path": "a.txt"}})
 SHELL_ENTRIES = [
-    *("guard_bash.sh", "guard_write.sh", "post_write.sh", "stop_gate.sh", "workflow_sync.sh"),
+    *("guard_bash.sh", "guard_read.sh", "guard_write.sh", "post_write.sh", "stop_gate.sh"),
+    "workflow_sync.sh",
     *("gate.sh", "doc_gate.sh", "status.sh", "issue.sh", "session_launch.sh"),
     *("legacy_inventory.sh", "review_with_codex.sh"),
 ]

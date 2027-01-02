@@ -240,9 +240,9 @@ full: [issues lane](docs/design/issues-lane.md).
 
 ### Hooks
 
-`settings.json` wires five hooks, each with an explicit timeout: `guard_write.sh`
-and `guard_bash.sh` (PreToolUse, 15 s, fail closed: a crash or timeout blocks the
-call), `post_write.sh` (PostToolUse, 120 s, `make lint` feedback, never blocks),
+`settings.json` wires six hooks, each with an explicit timeout: `guard_write.sh`,
+`guard_bash.sh` and `guard_read.sh` (PreToolUse, 15 s, fail closed: a crash or timeout
+blocks the call), `post_write.sh` (PostToolUse, 120 s, `make lint` feedback, never blocks),
 `stop_gate.sh` (Stop, 15 s, advisory) and `workflow_sync.sh` (SessionStart, 15 s, the
 copy of the workflow rules, never blocks). Claude Code >= 2.1.295 is required.
 Details and recovery: [usage, hooks](docs/usage.md#hooks).

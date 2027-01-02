@@ -15,7 +15,14 @@ import subprocess
 import pytest
 from conftest import TOOLKIT, Project, bash_payload, write_payload
 
-HOOKS = {"guard_write.sh", "guard_bash.sh", "post_write.sh", "stop_gate.sh", "workflow_sync.sh"}
+HOOKS = {
+    "guard_write.sh",
+    "guard_bash.sh",
+    "guard_read.sh",
+    "post_write.sh",
+    "stop_gate.sh",
+    "workflow_sync.sh",
+}
 MALFORMED = ("not json{", "")
 
 

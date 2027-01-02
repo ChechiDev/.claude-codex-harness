@@ -11,11 +11,12 @@ import pytest
 from conftest import LEAF_ID, TOOLKIT, Project, write_payload
 
 WRITE_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
-GUARDS = ("guard_write.sh", "guard_bash.sh")
+GUARDS = ("guard_write.sh", "guard_bash.sh", "guard_read.sh")
 # Upper bounds per hook (seconds): guards short, advisory Stop short, lint moderate.
 MAX_TIMEOUT = {
     "guard_write.sh": 30,
     "guard_bash.sh": 30,
+    "guard_read.sh": 30,
     "stop_gate.sh": 30,
     "post_write.sh": 180,
     "workflow_sync.sh": 30,
