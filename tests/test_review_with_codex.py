@@ -67,7 +67,7 @@ def test_full_access_is_an_explicit_override(project: Project) -> None:
     assert "writable_roots" not in out
 
 
-def _write_leaf_spec(project: Project) -> None:
+def _write_leaf_spec(project: Project, rating: str = "") -> None:
     """Phase 01 and the spec of the fixture's leaf: the phase gate lints it (3b)."""
     project.write(
         "docs/plan/phase-01-users.md",
@@ -76,7 +76,7 @@ def _write_leaf_spec(project: Project) -> None:
     project.write(
         f"docs/plan/phase-01-users/{LEAF_ID}-user-entity.md",
         f"# {LEAF_ID} User entity\n- status: in_progress\n- layer: domain\n- depends: none\n"
-        f"- files:\n  - {DECLARED}\n"
+        f"{rating}- files:\n  - {DECLARED}\n"
         f"- acceptance:\n  - AC1 | works | tests/acceptance/test_{LEAF_ID}.py::test_ac1\n",
     )
 

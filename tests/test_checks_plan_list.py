@@ -21,11 +21,19 @@ import _verdict
 import conftest
 import plan_status
 import pytest
-from conftest import LEAF_ID, Plan, Project, review_text, write_control, write_payload
+from conftest import (
+    LEAF_ID,
+    SHORT_LIST,
+    Plan,
+    Project,
+    review_text,
+    write_control,
+    write_payload,
+)
 from test_checks import INDEX, NOT_APPLICABLE, _index, _toml, _toolkit
 from test_regate_coupled_125 import ORACLE, PHASE_DIR, _approve, _spec_text
 from test_regate_deadlock import _commit, _seal, _sh, _write
-from test_rejected_replan import APPROVED as CHANGED
+from test_rejected_replan import APPROVED as CHANGED_AND_LISTED
 from test_rejected_replan import GOOD as SEALED_E2E
 from test_rejected_replan import (
     OPEN,
@@ -49,6 +57,8 @@ GOOD = """## Will be checked
 - stability.errors: an unknown product raises CartError, not KeyError
 - stability.timeouts: the price request gives up after its limit
 """
+# The approval of a re-plan without its list: the one it has is of the real checks.
+CHANGED = CHANGED_AND_LISTED.removesuffix(SHORT_LIST)
 
 
 def _texts(toolkit: Path, size: int = 10) -> None:
@@ -760,7 +770,9 @@ def test_a_refused_re_plan_with_a_changed_configuration_can_be_approved(
     (installed.root / "harness").unlink()
     (installed.root / "harness").symlink_to(toolkit / "lib")
     res = _plan_round(installed, tmp_path, TO_BUILD, CHANGED)
-    assert "it counts as CHANGES_REQUESTED" in res.stderr, res.stdout + res.stderr
+    assert "no `## Will be checked` section: it counts as CHANGES_REQUESTED" in res.stderr, (
+        res.stdout + res.stderr
+    )
     assert (installed.root / ORACLE).read_text() == SEALED_E2E
     res = _plan_round(installed, tmp_path, TO_BUILD, f"{CHANGED}\n{GOOD}")
     assert res.returncode == 0, res.stdout + res.stderr

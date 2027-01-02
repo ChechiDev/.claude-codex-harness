@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from conftest import TOOLKIT, Plan, Project, write_control
 from i0_projects import install_project
+from test_review_with_codex import _write_leaf_spec
 
 SCRIPT = TOOLKIT / "lib" / "review_with_codex.sh"
 LEAF_ID = "1.1.1"
@@ -47,8 +48,7 @@ def test_the_default_context_no_longer_asks_for_the_plan_index() -> None:
 
 
 def _gate(project: Project, phase: str) -> subprocess.CompletedProcess[str]:
-    project.write(f"docs/plan/phase-01-users/{LEAF_ID}-user-entity.md",
-                  f"# {LEAF_ID} user entity\n- status: in_progress\n")  # fmt: skip
+    _write_leaf_spec(project)  # a plan that parses: the gate reads the checks of its subtask
     write_control(project.root, '[codex]\nmode = "manual"\n')
     return project.run(
         "review_with_codex.sh", None, phase, LEAF_ID, env={"HARNESS_CHECK_CMD": "true"}

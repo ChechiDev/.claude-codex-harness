@@ -24,6 +24,7 @@ import _plan_seal
 import _review_risk
 import pytest
 from conftest import LEAF_ID, TOOLKIT, Plan, Project, write_control
+from test_review_with_codex import _write_leaf_spec
 
 SPEC_DIR = "docs/plan/phase-01-p01"
 SPEC = f"{SPEC_DIR}/1.1.1-s.md"
@@ -469,8 +470,7 @@ def test_validate_is_silent_without_ratings(plan: Plan) -> None:
 
 
 def _gate(project: Project, phase: str, rating: str) -> subprocess.CompletedProcess[str]:
-    project.write(f"docs/plan/phase-01-users/{LEAF_ID}-user-entity.md",
-                  f"# {LEAF_ID} user entity\n- status: in_progress\n{rating}")  # fmt: skip
+    _write_leaf_spec(project, rating)  # a plan that parses: the gate reads its checks
     write_control(project.root, '[codex]\nmode = "manual"\n')
     return project.run(
         "review_with_codex.sh", None, phase, LEAF_ID, env={"HARNESS_CHECK_CMD": "true"}
