@@ -14,4 +14,5 @@
 #   formerly = ["react-patterns"]       # names it had before: a project that still uses one
 #                                       # is told the new name
 #
-# A pack never takes the name of a skill of skills/. No packs yet.
+# A pack never takes the name of a skill of skills/. Its folder also has PROVENANCE.toml: see
+# "Packs" in docs/architecture.md; tests/test_pack_rules.py checks it. No packs yet.

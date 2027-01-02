@@ -84,6 +84,63 @@ with ripgrep (to search it on purpose: `rg --no-ignore`).
 `tests/test_ecc_catalog.py` checks all of it, and that the catalog has no link, no
 executable and no file a tool loads by itself (`CLAUDE.md`, `AGENTS.md`, `.claude/`…).
 A scanner added to this repository has to leave `catalog/` out too.
+[`docs/ecc-catalog.md`](ecc-catalog.md) has a row for each skill and agent: what it is for,
+which role of ours it clashes with, its risk and the ECC names it cites.
+
+### Packs (`packs/`)
+
+A pack is a coding standard that a project can choose
+([`[standards]`](configuration.md#standards-harnesstoml-standards)). **There are none yet.** Each one is a folder
+`packs/<name>/` with exactly two files, plus its entry in `packs/index.toml`:
+
+| File | Has |
+|------|-----|
+| `SKILL.md` | The standard, all that an agent gets: 12,000 bytes at most. Its front matter only has `name` (that of the folder) and `description` (one line without quotes): no tools, model or hooks |
+| `PROVENANCE.toml` | Where it comes from, what was changed and the approval of Codex |
+
+```toml
+repo = "https://github.com/affaan-m/ECC"
+commit = "d2ea884e813acaef74362f09a53f4a5d6626ecdd"   # the one it was adapted from
+license = "MIT"                                       # its text: catalog/ecc/LICENSE
+sources = ["skills/react-patterns", "agents/react-build-resolver"]
+
+[review]                  # of Codex
+verdict = "APPROVED"
+date = 2027-01-02
+sha256 = "…"              # of the SKILL.md it approved: an edit needs another review
+
+[[changes]]               # one per replaced reference
+before = "`react-reviewer`"
+after = "the `code` gate"  # "" if the sentence went away
+```
+
+A few skills of ECC have another license or another author; no pack can come from them
+(`NOT_UNDER_MIT_OF_ECC` in `tests/pack_rules.py`).
+
+`tests/test_pack_rules.py` checks the format of every pack, and the names in it and in
+`codex/checks/*.md`. It fails if one:
+
+- **still cites ECC**: a name of `names.toml` in code marks, as a `/command`, in a path or next
+  to "agent", "skill", "hook" or "command". A name that means nothing else
+  (`react-reviewer`, `react-testing`) is found anywhere; an ordinary one (`docs`,
+  "error-handling") only in those forms;
+- **cites something the harness does not have**: an agent, gate, skill, `make` target or path;
+- has hidden characters, or a command that Claude Code would run on loading it.
+
+What to write instead:
+
+| In ECC | In a pack |
+|---|---|
+| Agents that review | The gate of Codex: `plan` or `code` |
+| Agents that plan | `claude-planner` |
+| Agents that write or repair code | `implementer` |
+| Agents that document | The `documenter` of Codex |
+| Commands | The `make` target or the gate that does it |
+| Hooks | Nothing: a pack has none |
+| Other skills | Our pack or `py-*`, if there is one; if not, nothing |
+
+If the rules find a word that is not a reference, write it another way. They are a lint:
+instructions about the workflow, for example, are for Codex to find in its review.
 
 ## Planning model
 
