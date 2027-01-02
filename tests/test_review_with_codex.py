@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import DECLARED, LEAF_ID, Project, write_control
+from conftest import DECLARED, LEAF_ID, Project, with_short_list, write_control
 
 UV_CACHE = "/tmp/fake-uv-cache"
 
@@ -90,7 +90,9 @@ def _fake_codex(tmp: Path, verdict: str) -> Path:
         f"mkdir -p tests/acceptance && echo 'def test_ac1(): assert False' "
         f"> tests/acceptance/test_{LEAF_ID}.py\n"
         f"printf '# r\\n\\n**Verdict:** {verdict}\\n' > progress/plan_review_{LEAF_ID}.md\n"
+        f"add_list {verdict} progress/plan_review_{LEAF_ID}.md\n"
     )
+    codex.write_text(with_short_list(codex.read_text()))
     codex.chmod(0o755)
     return bin_dir
 

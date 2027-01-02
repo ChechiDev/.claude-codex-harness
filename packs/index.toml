@@ -15,4 +15,16 @@
 #                                       # is told the new name
 #
 # A pack never takes the name of a skill of skills/. Its folder also has PROVENANCE.toml: see
-# "Packs" in docs/architecture.md; tests/test_pack_rules.py checks it. No packs yet.
+# "Packs" in docs/architecture.md; tests/test_pack_rules.py checks it.
+
+[security]
+summary = "Untrusted input, identity, secrets, files and calls to other systems, in code"
+globs = [
+    "**/*.py", "**/*.pyi", "**/*.ts", "**/*.tsx", "**/*.js", "**/*.jsx", "**/*.mjs", "**/*.cjs",
+    "**/*.vue", "**/*.svelte", "**/*.html", "**/*.go", "**/*.java", "**/*.kt", "**/*.php",
+    "**/*.rb", "**/*.rs", "**/*.cs", "**/*.swift", "**/*.dart", "**/*.c", "**/*.h", "**/*.cc",
+    "**/*.cpp", "**/*.hpp", "**/*.sh", "**/*.bash", "**/*.sql", "**/*.mts", "**/*.cts", "**/*.astro",
+    "**/*.scala", "**/*.ex", "**/*.exs", "**/*.lua",
+]
+gates = ["plan", "code"]
+size = 9160

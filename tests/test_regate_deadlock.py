@@ -18,7 +18,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import TOOLKIT, bash_payload, bind_code_approval, write_control
+from conftest import TOOLKIT, bash_payload, bind_code_approval, review_text, write_control
 from i0_projects import Installed, install_project
 
 VAR = "HARNESS_ASSUME_APPROVED"
@@ -80,7 +80,7 @@ def _write(project: Installed, rel: str, text: str) -> None:
 
 
 def _verdict(project: Installed, name: str, verdict: str) -> None:
-    _write(project, f"progress/{name}", f"# Review\n\n**Verdict:** {verdict}\n")
+    _write(project, f"progress/{name}", review_text(verdict))
 
 
 def _seal(project: Installed, *what: str) -> None:

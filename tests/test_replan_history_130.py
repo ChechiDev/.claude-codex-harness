@@ -24,7 +24,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import TOOLKIT, Plan, Project, bash_payload, write_payload
+from conftest import TOOLKIT, Plan, Project, bash_payload, with_short_list, write_payload
 from test_regate_coupled_125 import _git, _guard, _replan_plan, _write_oracle
 from test_regate_deadlock import _gate_env, _phase_project, _run_env
 
@@ -491,12 +491,13 @@ def test_another_checkouts_snapshot_is_refused(plan: Plan, tmp_path: Path) -> No
 
 # ── e2e: the retry after a failed history write, auto mode ───────────────────
 
-FAKE_REPLAN = r"""#!/usr/bin/env bash
+FAKE_REPLAN = with_short_list(r"""#!/usr/bin/env bash
 cat > /dev/null
 cp "$FAKE_ORACLE" tests/acceptance/test_1.1.2.py
 printf '# Review\n\n**Verdict:** PLAN_APPROVED\n\n## Oracle changes\n- test_ac2: added.\n' \
   > progress/plan_review_1.1.2.md
-"""
+add_list PLAN_APPROVED progress/plan_review_1.1.2.md
+""")
 
 
 @pytest.mark.e2e

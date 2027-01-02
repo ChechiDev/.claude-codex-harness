@@ -20,7 +20,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import TOOLKIT, Plan, Project, bash_payload
+from conftest import SHORT_LIST, TOOLKIT, Plan, Project, bash_payload
 from i0_projects import Installed, install_project
 from test_regate_coupled_125 import (
     ORACLE,
@@ -400,8 +400,8 @@ printf '%s' "$FAKE_VERDICT" > progress/{PLAN_REVIEW}
 REJECTED = "# Plan review\n\n**Verdict:** CHANGES_REQUESTED\n\n## Summary\n- AC1 must change.\n"
 APPROVED = (
     "# Plan review\n\n**Verdict:** PLAN_APPROVED\n\n## Summary\n- ok.\n\n"
-    "## Oracle changes\n- test_ac1: defect at copy:3 → still proves AC1.\n"
-)
+    "## Oracle changes\n- test_ac1: defect at copy:3 → still proves AC1.\n\n"
+) + SHORT_LIST
 
 
 def _sealed_project(tmp: Path) -> Installed:

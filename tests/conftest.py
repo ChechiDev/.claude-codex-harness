@@ -20,6 +20,27 @@ from xdist.scheduler.loadscope import LoadScopeScheduling  # type: ignore[import
 TOOLKIT = Path(__file__).resolve().parents[1]
 LEAF_ID = "1.1.1"
 DECLARED = "src/pkg/domain/user.py"
+# Every project gets the base checks of the toolkit (codex/checks/), so an approved plan is only
+# valid with this section: three points that apply to any subtask.
+SHORT_LIST = (
+    "## Will be checked\n- unit.behaviour: the result of the changed function\n"
+    "- acceptance.criteria: AC1 has its observable result\n"
+    "- stability.errors: a failure reaches the caller\n"
+)
+
+
+def review_text(verdict: str, extra: str = "") -> str:
+    """What Codex writes in a gate; an approved plan, with its short list."""
+    listed = f"\n{SHORT_LIST}" if verdict == "PLAN_APPROVED" else ""
+    return f"# Review\n\n**Verdict:** {verdict}\n{extra}{listed}"
+
+
+def with_short_list(script: str) -> str:
+    """A fake codex (bash) that can do the same: `add_list "$token" "$file"` after its verdict."""
+    first, _, rest = script.partition("\n")
+    printed = SHORT_LIST.replace("\n", "\\n")
+    added = f'add_list() {{ [ "$1" != PLAN_APPROVED ] || printf \'\\n{printed}\' >> "$2"; }}'
+    return f"{first}\n{added}\n{rest}"
 
 
 # ── suite tiers (#68): e2e guard ──────────────────────────────────────────────
@@ -181,9 +202,7 @@ class Project:
         """with_gate_record: also bind a green code-gate record of the CURRENT tree, as
         an approved code gate would (issue #39); the close refuses an approval without."""
         name = "plan_review" if kind == "plan" else "review"
-        self.write(
-            f"progress/{name}_{LEAF_ID}.md", f"# Review\n\n**Verdict:** {verdict}\n\n{extra}\n"
-        )
+        self.write(f"progress/{name}_{LEAF_ID}.md", review_text(verdict, f"\n{extra}\n"))
         if with_gate_record:
             bind_code_approval(self.root, LEAF_ID)
 
@@ -330,7 +349,7 @@ class Plan:
         return self
 
     def verdict(self, name: str, verdict: str) -> Plan:
-        (self.root / "progress" / name).write_text(f"# Review\n\n**Verdict:** {verdict}\n")
+        (self.root / "progress" / name).write_text(review_text(verdict))
         return self
 
     def approve_roadmap(self) -> Plan:

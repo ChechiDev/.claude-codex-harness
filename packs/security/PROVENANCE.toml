@@ -1,0 +1,15 @@
+# Rewritten for any language: the rules of both texts, without their code for one framework, their
+# commands, their list for deployment nor the part about a blockchain.
+repo = "https://github.com/affaan-m/ECC"
+commit = "d2ea884e813acaef74362f09a53f4a5d6626ecdd"
+license = "MIT"
+sources = ["skills/security-review", "agents/security-reviewer"]
+
+[review]
+verdict = "APPROVED"
+date = 2027-01-02
+sha256 = "01c860bba6ae075f4eb38c271116c0ee7f1bd725c981d3ae21d3c14eeea3029d"
+
+[[changes]]
+before = "see skill: `security-review`"
+after = ""

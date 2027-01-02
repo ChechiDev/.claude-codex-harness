@@ -20,7 +20,16 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-from conftest import TOOLKIT, Plan, Project, bash_payload, write_control, write_payload
+from conftest import (
+    TOOLKIT,
+    Plan,
+    Project,
+    bash_payload,
+    review_text,
+    with_short_list,
+    write_control,
+    write_payload,
+)
 from i3a_helpers import BLOCKED, git
 
 pytestmark = pytest.mark.e2e  # real install.sh / make check (#68)
@@ -44,12 +53,13 @@ INTERRUPTED = "{}: interrupted migration seal; finish it before re-gating the is
 CHANGED = f"issue {IID} changed after its approval; re-run its gate"
 MISMATCH = "{}: the migration record does not match its approved migrates:"
 
-FAKE = r"""#!/usr/bin/env bash
+FAKE = with_short_list(r"""#!/usr/bin/env bash
 cat > /dev/null
 [ -z "${FAKE_EDIT:-}" ] || bash -c "$FAKE_EDIT"
 printf '# Review\n\n**Verdict:** %s\n\n%s\n' "$FAKE_TOKEN" "${FAKE_NOTE:-}" > "$FAKE_VERDICT"
+add_list "$FAKE_TOKEN" "$FAKE_VERDICT"
 exit 0
-"""
+""")
 
 
 def _sha(path: Path) -> str:
@@ -685,7 +695,7 @@ def test_a_plan_seal_after_a_change_since_the_commit_fails(
     proj = _superseded(plan, tmp_path)
     proj.write(OWN[LEAF], "def test_ac1() -> None: ...\n")
     proj.write(B, proj.read(B) + "# migrated\n")
-    proj.commit_by_hand("plan", LEAF, "# Review\n\n**Verdict:** PLAN_APPROVED\n\nround 2\n")
+    proj.commit_by_hand("plan", LEAF, review_text("PLAN_APPROVED", "\nround 2\n"))
     assert proj.ticket(LEAF).is_file()
     rel = {"spec": SPEC[LEAF], "acceptance": OWN[LEAF], "carried": A, "declared": B}[changed]
     if changed == "spec":

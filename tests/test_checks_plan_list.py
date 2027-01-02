@@ -21,7 +21,7 @@ import _verdict
 import conftest
 import plan_status
 import pytest
-from conftest import LEAF_ID, Plan, Project, write_control, write_payload
+from conftest import LEAF_ID, Plan, Project, review_text, write_control, write_payload
 from test_checks import INDEX, NOT_APPLICABLE, _index, _toml, _toolkit
 from test_regate_coupled_125 import ORACLE, PHASE_DIR, _approve, _spec_text
 from test_regate_deadlock import _commit, _seal, _sh, _write
@@ -270,14 +270,31 @@ def test_a_verdict_that_two_readers_read_differently_is_refused() -> None:
         _verdict.checked_token("plan", VERDICT, text)
 
 
-def test_the_readers_of_the_approval_on_disk_refuse_it_too(tmp_path: Path) -> None:
+def test_the_readers_of_the_approval_on_disk_refuse_it_too(
+    two_lanes: Plan, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """`seal` and the guards do not go through the receipt."""
-    path = tmp_path / "progress" / "plan_review_1.1.1.md"
-    path.parent.mkdir()
+    monkeypatch.chdir(two_lanes.root)
+    path = two_lanes.root / "progress" / "plan_review_1.1.1.md"
     path.write_bytes(b"**Verdict:** PLAN_APPROVED\r\n**Verdict:** CHANGES_REQUESTED\n")
-    assert "line endings" in _verdict.plan_approval_problem(tmp_path, "1.1.1")
-    path.write_bytes(b"**Verdict:** PLAN_APPROVED\r\n")  # only one, with Windows line endings
-    assert _verdict.plan_approval_problem(tmp_path, "1.1.1") == ""
+    assert "line endings" in _verdict.plan_approval_problem(two_lanes.root, "1.1.1")
+    windows = review_text("PLAN_APPROVED").replace("\n", "\r\n")  # only one verdict
+    path.write_bytes(windows.encode())
+    assert _verdict.plan_approval_problem(two_lanes.root, "1.1.1") == ""
+
+
+def test_a_subtask_with_few_points_lists_one_of_them_several_times(
+    two_lanes: Plan, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the real checks: the list of a change with no logic stays possible and true."""
+    _set_files(two_lanes, "1.1.1", "docs/usage.md")
+    monkeypatch.chdir(two_lanes.root)
+    lines = [f"- acceptance.criteria: {what}\n" for what in ("AC1 fails first", "AC2", "AC3")]
+    listed = "## Will be checked\n" + "".join(lines)
+    assert _checks.short_list_problem(two_lanes.root, "1.1.1", listed) == ""
+    assert "2 lines" in _checks.short_list_problem(
+        two_lanes.root, "1.1.1", listed.replace(lines[2], "")
+    )
 
 
 # ── what each gate gives Codex ───────────────────────────────────────────────
@@ -328,7 +345,7 @@ def test_the_gates_of_the_specs_get_only_names_and_summaries(
 def test_a_gate_without_checks_gets_nothing(
     toolkit: Path, two_lanes: Plan, gate: str, item_id: str, toml: str
 ) -> None:
-    """With the empty index of today, and with every base check off."""
+    """With an empty index, and with every base check off."""
     if not toml:
         _index(toolkit, "")
     two_lanes.config(toml)
@@ -564,7 +581,7 @@ def test_without_checks_the_gate_says_what_it_said_before(
 
 @pytest.mark.e2e
 def test_without_checks_an_approval_needs_no_list(project: Project, toolkit: Path) -> None:
-    """The empty index of today: the verdict of before is sealed."""
+    """With an empty index, the verdict of before is sealed."""
     _index(toolkit, "")
     _linked(project, toolkit, "auto")
     res, _ = _auto(project, APPROVED)

@@ -395,13 +395,14 @@ Opt-in. The coding standards (packs) the project chooses, by name:
 
 ```toml
 [standards]
-packs = ["typescript", "react"]
+packs = ["security"]
 ```
 
 The packs that exist are the ones in the toolkit's `packs/index.toml`: for each, a
 one-line summary, the globs of the files it applies to, the Codex gates that get it, its
-size and its former names. **The index has no packs yet.** The `py-*` skills are not packs
-and are not listed here.
+size and its former names. Today there is one: `security` (9 KB), how to write code that
+handles untrusted input, identity, secrets, files and other systems. The
+`py-*` skills are not packs and are not listed here.
 
 **How Claude gets them.** A project that chooses packs has, instead of the single link
 `.claude/skills`:
@@ -524,20 +525,34 @@ that gate gets, with the size warnings.
 
 ## Checks (`harness.toml` `[checks]`)
 
-What Codex has to check in this project (stability, contract, fuzz…), by name:
+What Codex has to check in this project, by name:
 
 ```toml
 [checks]
-use = ["contract", "fuzz"]   # on top of the base ones
+# use = ["<name>"]           # on top of the base ones; today all are base
 off = ["lint"]               # a base one this project does without
 
 [checks.not_applicable]
-"stability.timeouts" = "no network calls"   # point = reason
+"stability.timeouts" = "waits for nothing outside the process"   # point = reason
 ```
 
-**The toolkit has no checks yet**, so today no gate or prompt changes; the names above are
-examples. The checks that exist are the ones in the toolkit's `codex/checks/index.toml`, whose
-header explains the format.
+They are the ones in the toolkit's `codex/checks/index.toml`, whose header explains the format.
+Each has named points, and each point says for what kind of project it is. Today there are 14,
+all of them base:
+
+| Text | Checks and their points |
+|---|---|
+| `tests-base` | `unit` (`behaviour`, `edges`), `functional` (`entry`), `component` (`states`, `interaction`), `integration` (`boundary`), `acceptance` (`criteria`), `regression` (`bug`, `contract`), `smoke` (`start`), `coverage` (`branches`) |
+| `static` | `static-analysis` (`types`, `flow`), `lint` (`suppressions`, `conventions`) |
+| `security` | `penetration` (`injection`, `access`, `destinations`, `decoding`, `exposure`), `threat-model` (`entries`, `abuse`), `config` (`secrets`, `defaults`, `validation`) |
+| `stability` | `stability` (`errors`, `timeouts`, `retries`, `concurrency`, `resources`, `partial`, `exit`, `interruption`) |
+
+`component` is only for files that can hold an interface (`.tsx`, `.vue`, `.html`, `.ts`,
+`.js`…), and says itself that it does not apply to code without one; the rest, for any subtask.
+**In a project that was already running** they only look at what the subtask adds or changes:
+old faults are not findings, and what the project does not have (a runner of screen tests, a
+coverage threshold) is not asked for. All of it is for Codex to read, no tool is run. In each
+`plan` and `code` gate of a subtask they add about 4,500 tokens to what Codex reads.
 
 - **The base checks always apply,** without listing them and without the section.
 - **Only you take one away.** Claude cannot write `harness.toml`. `off` removes a whole base
@@ -575,7 +590,7 @@ writes when it approves the plan of a subtask, in `progress/plan_review_<id>.md`
 ## Will be checked
 - stability.errors: an unknown product raises CartError, not KeyError
 - stability.timeouts: the price request gives up after its limit
-- contract.schema: the reply of GET /cart keeps its fields
+- regression.contract: the reply of GET /cart keeps its fields
 ```
 
 | Gate | What its prompt says of the checks |
