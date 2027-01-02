@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-from conftest import TOOLKIT, write_control
+from conftest import TOOLKIT, review_text, write_control
 from i0_cycle import FAKE_CODEX, fake_tools, gate, git, stack_step
 from i0_projects import Installed, install_project
 
@@ -132,7 +132,7 @@ class Cycle:
         return out
 
     def verdict(self, name: str, token: str, extra: str = "") -> None:
-        self.write(f"progress/{name}", f"# Review\n\n**Verdict:** {token}\n{extra}")
+        self.write(f"progress/{name}", review_text(token, extra))
 
     def token(self, name: str) -> str:
         return (

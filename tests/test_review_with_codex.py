@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import DECLARED, LEAF_ID, Project, write_control
+from conftest import DECLARED, LEAF_ID, Project, with_short_list, write_control
 
 UV_CACHE = "/tmp/fake-uv-cache"
 
@@ -67,7 +67,7 @@ def test_full_access_is_an_explicit_override(project: Project) -> None:
     assert "writable_roots" not in out
 
 
-def _write_leaf_spec(project: Project) -> None:
+def _write_leaf_spec(project: Project, rating: str = "") -> None:
     """Phase 01 and the spec of the fixture's leaf: the phase gate lints it (3b)."""
     project.write(
         "docs/plan/phase-01-users.md",
@@ -76,7 +76,7 @@ def _write_leaf_spec(project: Project) -> None:
     project.write(
         f"docs/plan/phase-01-users/{LEAF_ID}-user-entity.md",
         f"# {LEAF_ID} User entity\n- status: in_progress\n- layer: domain\n- depends: none\n"
-        f"- files:\n  - {DECLARED}\n"
+        f"{rating}- files:\n  - {DECLARED}\n"
         f"- acceptance:\n  - AC1 | works | tests/acceptance/test_{LEAF_ID}.py::test_ac1\n",
     )
 
@@ -90,7 +90,9 @@ def _fake_codex(tmp: Path, verdict: str) -> Path:
         f"mkdir -p tests/acceptance && echo 'def test_ac1(): assert False' "
         f"> tests/acceptance/test_{LEAF_ID}.py\n"
         f"printf '# r\\n\\n**Verdict:** {verdict}\\n' > progress/plan_review_{LEAF_ID}.md\n"
+        f"add_list {verdict} progress/plan_review_{LEAF_ID}.md\n"
     )
+    codex.write_text(with_short_list(codex.read_text()))
     codex.chmod(0o755)
     return bin_dir
 

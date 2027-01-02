@@ -23,7 +23,7 @@ from pathlib import Path
 
 import _verdict
 import pytest
-from conftest import TOOLKIT, Plan, Project, bash_payload
+from conftest import TOOLKIT, Plan, Project, bash_payload, with_short_list
 from i0_cycle import gate, git, hook
 from i0_projects import Installed
 from test_regate_deadlock import COUNTERFACTUAL
@@ -428,13 +428,14 @@ RIGHT = _oracle("1.1.1", "Hi")
 UNFORMATTED = RIGHT.replace("assert greet", "assert  greet")
 ACCOUNTED = f"- {NAME}::test_ac1_greets: criterion changed → proves AC1.\n"
 # Rewrites what the test asks, then writes the verdict (the gate's id is 2.1.1).
-PLAN_CODEX = f"""#!/usr/bin/env bash
+PLAN_CODEX = with_short_list(f"""#!/usr/bin/env bash
 cat > "$PROMPT_OUT"
 [ -z "${{R_OWN:-}}" ] || printf '%s' "$R_OWN" > {ORACLE2}
 [ -z "${{R_MIGRATED:-}}" ] || printf '%s' "$R_MIGRATED" > {ORACLE}
 printf '# Plan review\\n\\n**Verdict:** %s\\n\\n## Oracle changes\\n%s\\n' \\
   "$R_VERDICT" "${{R_CHANGES:-}}" > {VERDICT}
-"""
+add_list "$R_VERDICT" {VERDICT}
+""")
 
 
 class Flow:

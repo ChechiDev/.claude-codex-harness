@@ -13,6 +13,7 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+from conftest import with_short_list
 from i0_projects import Installed
 
 SID = "1.1.1"
@@ -51,14 +52,14 @@ def spec(files: list[str], test: str, status: str = "pending", changelog: bool =
     )
 
 
-FAKE_CODEX = r"""#!/usr/bin/env bash
+FAKE_CODEX = with_short_list(r"""#!/usr/bin/env bash
 # Fake Codex for I0: acts per gate, like the real reviewer/documenter would.
 prompt="$(cat)"
 phase="$(printf '%s\n' "$prompt" | sed -n 's/^Phase: //p' | head -1)"
 id="$(printf '%s\n' "$prompt" | sed -n 's/^Feature: id=\([^ ]*\).*/\1/p' | head -1)"
 printf '%s\n' "$phase $id" >> "$I0_LOG"
 printf '%s\n' "$prompt" > "$I0_LOG.prompt.$phase"
-verdict() { printf '# Review\n\n**Verdict:** %s\n' "$2" > "$1"; }
+verdict() { printf '# Review\n\n**Verdict:** %s\n' "$2" > "$1"; add_list "$2" "$1"; }
 case "$phase" in
   stack)   verdict progress/stack_review.md STACK_APPROVED ;;
   roadmap) verdict progress/roadmap_review.md ROADMAP_APPROVED ;;
@@ -96,7 +97,7 @@ DOC
            owner="${I0_PR_OWNER:-task}"
            printf '## Overview\nGreeting %s.\n' "$owner" > "progress/pr_${I0_PR_OWNER:-1.1}.md" ;;
 esac
-"""
+""")
 
 FAKE_GH = r"""#!/usr/bin/env bash
 echo "$*" >> "$I0_GH_LOG"

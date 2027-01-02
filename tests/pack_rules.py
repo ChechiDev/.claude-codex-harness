@@ -503,9 +503,9 @@ def check_faults(checks: Path, ours: Ours) -> list[str]:
     """What is wrong with the texts of codex/checks/: names, hidden text and commands."""
     out = []
     for path in sorted(checks.iterdir()):
-        text = None if path.name == INDEX or path.suffix != ".md" else _read(path)
-        if path.name == INDEX:
+        if path.name in {INDEX, PROVENANCE}:
             continue
+        text = _read(path) if path.suffix == ".md" else None
         faults = ["not a plain .md"] if text is None else _text_faults(text, ours)
         out += [f"{path.name}: {fault}" for fault in faults]
     return out

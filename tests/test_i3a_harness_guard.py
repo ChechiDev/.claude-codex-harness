@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import DECLARED, TOOLKIT, Project, bash_payload, write_payload
+from conftest import DECLARED, TOOLKIT, Project, bash_payload, review_text, write_payload
 from i3a_helpers import (
     BLOCKED,
     HARNESS_MSG,
@@ -237,7 +237,7 @@ def test_project_inside_toolkit_writes_own_files(tmp_path: Path) -> None:
     proj.write(".gitignore", "harness\n.claude/\n")
     proj.write(DECLARED, "")
     proj.set_leaf()
-    proj.write("progress/plan_review_1.1.1.md", "# Review\n\n**Verdict:** PLAN_APPROVED\n")
+    proj.write("progress/plan_review_1.1.1.md", review_text("PLAN_APPROVED"))
     own = _run_hook(tk / "lib/guard_write.sh", root, write_payload(DECLARED), {})
     assert own.returncode == 0, own.stderr
     harness = _run_hook(tk / "lib/guard_write.sh", root, write_payload("harness/_guard.py"), {})

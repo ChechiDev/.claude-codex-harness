@@ -3,8 +3,8 @@
 `_config.load_checks` is the only reader of `[checks]` and `codex/checks/index.toml` of the
 toolkit describes the checks that exist. The base ones apply without being chosen, also
 without the section; only harness.toml, which is the human's, takes one away (`off`) or
-says that a point does not apply, with its reason. No real check exists yet: these tests
-use their own index.
+says that a point does not apply, with its reason. These tests use their own index; the
+real checks have theirs (test_checks_base.py).
 """
 
 from __future__ import annotations

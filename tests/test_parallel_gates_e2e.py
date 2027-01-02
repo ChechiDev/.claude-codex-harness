@@ -13,7 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from conftest import TOOLKIT, Plan, bind_code_approval
+from conftest import TOOLKIT, Plan, bind_code_approval, review_text, with_short_list
 from test_parallel_gates import A_FILE, A_SPEC, B_FILE, B_SPEC, clash_by_hand, declare, edit, oid
 from test_parallel_kickoff import CLAIM_5, plan_at, specs
 from test_parallel_lock import finish, issue_specs, refused
@@ -40,7 +40,7 @@ SECTIONS = ("concept", "planning", "execution", "problems", "files")
 GOOD_DOC = FRONT + "".join(f"<!-- section: {name} -->\ntext\n" for name in SECTIONS)
 
 # Keeps what origin says of the pair while the reviewer runs, and the prompt.
-CODEX = r"""#!/usr/bin/env bash
+CODEX = with_short_list(r"""#!/usr/bin/env bash
 prompt="$(cat)"
 echo run >> "$FAKE/runs"
 printf '%s\n' "$prompt" > "$FAKE/prompt"
@@ -54,9 +54,10 @@ case "$(printf '%s\n' "$prompt" | sed -n 's/^Phase: //p' | head -1)" in
     printf '%s\n\nWhy it matters.\n' "$CODEX_SUBJECT" > "$CODEX_MSG" ;;
   "doc (repair)") cp "$FAKE/doc.md" "$CODEX_DOC" ;;
   *) printf '# Review\n\n**Verdict:** %s\n\n## Traceability\n\n%s\n%s\n%s\n' "$CODEX_TOKEN" \
-       '| Point | Test | Status |' '|---|---|---|' '| goal | t | met |' > "$CODEX_VERDICT" ;;
+       '| Point | Test | Status |' '|---|---|---|' '| goal | t | met |' > "$CODEX_VERDICT"
+     add_list "$CODEX_TOKEN" "$CODEX_VERDICT" ;;
 esac
-"""
+""")
 
 
 def gate(
@@ -118,7 +119,7 @@ def passed(res: subprocess.CompletedProcess[str]) -> None:
 
 
 def verdict(world: World, who: str, name: str, text: str) -> None:
-    (installed(world, who) / f"progress/{name}.md").write_text(f"# R\n\n**Verdict:** {text}\n")
+    (installed(world, who) / f"progress/{name}.md").write_text(review_text(text))
 
 
 def paired(world: World) -> None:

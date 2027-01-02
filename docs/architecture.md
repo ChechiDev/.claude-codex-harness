@@ -90,7 +90,8 @@ which role of ours it clashes with, its risk and the ECC names it cites.
 ### Packs (`packs/`)
 
 A pack is a coding standard that a project can choose
-([`[standards]`](configuration.md#standards-harnesstoml-standards)). **There are none yet.** Each one is a folder
+([`[standards]`](configuration.md#standards-harnesstoml-standards)). Today there is one,
+`security`. Each one is a folder
 `packs/<name>/` with exactly two files, plus its entry in `packs/index.toml`:
 
 | File | Has |
@@ -141,6 +142,19 @@ What to write instead:
 
 If the rules find a word that is not a reference, write it another way. They are a lint:
 instructions about the workflow, for example, are for Codex to find in its review.
+
+### Checks (`codex/checks/`)
+
+What Codex looks at in a subtask ([`[checks]`](configuration.md#checks-harnesstoml-checks)). The
+roles are the other way round: **Codex writes each text and Claude accepts it**, because only
+Codex uses them. `index.toml` has the checks and their points; `PROVENANCE.toml`, for each text,
+who wrote it, when it was accepted and its `sha256`: an edit, by whoever, has to be accepted
+again. `tests/test_checks_base.py` checks it, and that:
+
+- the index and the texts have the same points, and each one says when it does not apply;
+- a text has 6,000 bytes at most, and all the base ones fit in a gate with the largest pack;
+- no point changes its name: projects write them in `harness.toml`, and they are in approved
+  plans. To rename a check, `formerly` of the index.
 
 ## Planning model
 

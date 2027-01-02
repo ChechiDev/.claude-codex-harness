@@ -21,7 +21,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import TOOLKIT, Plan, Project, bash_payload
+from conftest import SHORT_LIST, TOOLKIT, Plan, Project, bash_payload
 from i0_projects import Installed
 from test_regate_coupled_125 import _config_plan, _guard, _write_oracle
 from test_regate_deadlock import (
@@ -400,9 +400,12 @@ printf '%s' "$FAKE_VERDICT" > progress/plan_review_1.1.2.md
 """
 ACCOUNTED = (
     "# Plan review — subtask 1.1.2\n\n**Verdict:** PLAN_APPROVED\n\n## Summary\n- ok.\n\n"
-    "## Oracle changes\n- test_ac1: defect at copy:3 (format) → still proves AC1.\n"
+    "## Oracle changes\n- test_ac1: defect at copy:3 (format) → still proves AC1.\n\n"
+) + SHORT_LIST
+SILENT = (
+    "# Plan review — subtask 1.1.2\n\n**Verdict:** PLAN_APPROVED\n\n## Summary\n- ok.\n\n"
+    + SHORT_LIST
 )
-SILENT = "# Plan review — subtask 1.1.2\n\n**Verdict:** PLAN_APPROVED\n\n## Summary\n- ok.\n"
 
 
 def _round_a(tmp: Path, rewrite: str) -> Installed:

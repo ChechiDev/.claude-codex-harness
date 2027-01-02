@@ -18,18 +18,18 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-from conftest import LEAF_ID, TOOLKIT, Project
+from conftest import LEAF_ID, TOOLKIT, Project, with_short_list
 from test_review_issue_gates import DRAFT, _with_issue
 
 PREV = "# Review\n\n**Verdict:** CHANGES_REQUESTED\n\nold round\n"
 
-FAKE = r"""#!/usr/bin/env bash
+FAKE = with_short_list(r"""#!/usr/bin/env bash
 if [ "$FAKE_MODE" = closestdin ]; then exec 0<&-; else cat > "$FAKE_LOG.prompt"; fi
 echo run >> "$FAKE_LOG"
 prev="$(sed -n 's/^Previous verdict (read-only copy): //p' "$FAKE_LOG.prompt" 2>/dev/null)"
 [ -z "$prev" ] || cp "$prev" "$FAKE_LOG.prev"
 v="$FAKE_VERDICT"
-write() { printf '# Review\n\n**Verdict:** %s\n' "$1" > "$v"; }
+write() { printf '# Review\n\n**Verdict:** %s\n' "$1" > "$v"; add_list "$1" "$v"; }
 if [ -n "${FAKE_ACCEPT:-}" ]; then
   mkdir -p tests/acceptance
   printf 'def test_ac1_works() -> None:\n    assert True\n' > "$FAKE_ACCEPT"
@@ -43,7 +43,7 @@ case "$FAKE_MODE" in
   sleep) printf 'half written\n' > "$v"; touch "$FAKE_LOG.started"; sleep 3 ;;
 esac
 exit 0
-"""
+""")
 
 
 @dataclass(frozen=True)

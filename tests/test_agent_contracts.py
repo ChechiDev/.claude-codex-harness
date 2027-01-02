@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import TOOLKIT, Project, bash_payload
+from conftest import TOOLKIT, Project, bash_payload, with_short_list
 
 IMPLEMENT = TOOLKIT / "skills" / "implement" / "SKILL.md"
 IMPLEMENTER = TOOLKIT / "agents" / "implementer.md"
@@ -452,14 +452,19 @@ def test_gate_prompt_names_the_routed_role_file(
     codex.write_text(
         f"#!/usr/bin/env bash\ncat > '{prompt}'\n"
         f"printf '# r\\n\\n**Verdict:** {verdict}\\n' > {verdict_file}\n"
+        f"add_list {verdict} {verdict_file}\n"
+        "mkdir -p tests/acceptance\n"
+        "echo 'def test_ac1(): assert False' > tests/acceptance/test_1.1.1.py\n"
     )
+    codex.write_text(with_short_list(codex.read_text()))
     codex.chmod(0o755)
-    project.write("docs/plan/PLAN.md", "# Plan\n")
+    if gate == "roadmap":  # the other plan is only feature_list.json
+        project.write("docs/plan/PLAN.md", "# Plan\n")
     args = [gate] if gate == "roadmap" else [gate, "1.1.1"]
     res = project.run(
         "review_with_codex.sh", None, *args, env={"PATH": f"{bin_dir}:{os.environ['PATH']}"}
     )
-    assert prompt.is_file(), res.stdout + res.stderr
+    assert prompt.is_file() and res.returncode == 0, res.stdout + res.stderr
     lines = [ln for ln in prompt.read_text().splitlines() if "according to your role" in ln]
     assert len(lines) == 1, prompt.read_text()
     assert lines[0].endswith(f"/codex/{role}"), lines[0]

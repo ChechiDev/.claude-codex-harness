@@ -10,12 +10,13 @@ prompt is the one of before.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
 import _standards
 import pytest
-from conftest import LEAF_ID, Plan, Project, write_control
+from conftest import LEAF_ID, TOOLKIT, Plan, Project, write_control
 from test_standards import _set_files, _toml, _toolkit
 
 PY_SKILLS = ("py-style", "py-typing", "py-pydantic", "py-pytest")
@@ -225,7 +226,11 @@ def test_only_the_plan_and_code_gates_have_standards(
 
 
 def _linked(project: Project, toolkit: Path, files: list[str], toml: str = "") -> None:
-    """The project over the toolkit with test packs, in manual mode."""
+    """The project over the toolkit with test packs and no base checks (they are not what these
+    tests are about, and add their own paths to the prompt), in manual mode."""
+    (toolkit / "codex").unlink()
+    shutil.copytree(TOOLKIT / "codex", toolkit / "codex")
+    (toolkit / "codex" / "checks" / "index.toml").write_text("")
     (project.root / "harness").unlink()
     (project.root / "harness").symlink_to(toolkit / "lib")
     project.write(f"docs/plan/phase-01-users/{LEAF_ID}-user-entity.md",

@@ -14,6 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
+import _checks
 import _verdict
 import pytest
 from _verdict import GATE_TOKENS, InvalidVerdict, OsFileSystem, Slot, SlotBusy
@@ -211,8 +212,12 @@ def test_gate_tokens_cover_every_review_gate() -> None:
 
 @pytest.mark.parametrize("gate", sorted(GATE_TOKENS))
 @pytest.mark.parametrize("token", ["approval", "CHANGES_REQUESTED"])
-def test_commit_accepts_the_gate_tokens(env: Env, gate: str, token: str) -> None:
+def test_commit_accepts_the_gate_tokens(
+    env: Env, gate: str, token: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     accepted = GATE_TOKENS[gate] if token == "approval" else token
+    # No plan here to know the checks of; the short list has its tests (test_checks_plan_list.py).
+    monkeypatch.setattr(_checks, "short_list_problem", lambda *_: "")
     slot = env.slot(gate=gate)
     slot.begin()
     matrix = "\n## Traceability\n\n| Point | Test | Status |\n|---|---|---|\n| g | t | met |\n"

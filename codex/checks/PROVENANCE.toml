@@ -1,0 +1,26 @@
+# What Claude accepted of the texts that Codex wrote (see "Checks" in docs/architecture.md).
+# sha256: of the accepted text; an edit has to be accepted again.
+
+[tests-base]
+written_by = "Codex"
+accepted_by = "Claude"
+accepted = 2027-01-02
+sha256 = "6a2fa7e35b95f5f4aa43c610affe95ba66eab5c780676e92a3251002c1530eed"
+
+[static]
+written_by = "Codex"
+accepted_by = "Claude"
+accepted = 2027-01-02
+sha256 = "ff8618b2158a02a75285d6a29fd9998e41328e393d854d1c3bfc03d0aeaf91f7"
+
+[security]
+written_by = "Codex"
+accepted_by = "Claude"
+accepted = 2027-01-02
+sha256 = "ad438e6fa661c0561144f3d7ab13d31f1b48bc352012b8a384b1697116cb7052"
+
+[stability]
+written_by = "Codex"
+accepted_by = "Claude"
+accepted = 2027-01-02
+sha256 = "8017d2432a29c291fc552247f48ca161ed46f2f1c6719f94ee6c2c75b957e527"

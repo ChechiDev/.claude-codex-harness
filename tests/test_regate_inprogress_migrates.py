@@ -20,7 +20,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import Plan
+from conftest import Plan, with_short_list
 from i0_cycle import fake_tools, gate, git, stack_step
 from i0_projects import install_project
 from test_regate_coupled_125 import PHASE_DIR, PHASE_FILE, PHASE_MD, _approve
@@ -311,13 +311,14 @@ CHANGES = (
     "- test_ac1: defect, it left no room for the others → proves AC1.\n"
 )
 # Writes what the test asks as the reviewer of the plan gate of 1.1.3.
-PLAN_CODEX = f"""#!/usr/bin/env bash
+PLAN_CODEX = with_short_list(f"""#!/usr/bin/env bash
 cat > "$I0_LOG.prompt.plan"
 [ -z "${{R_OWN:-}}" ] || printf '%s' "$R_OWN" > {OWN}
 [ -z "${{R_MIGRATED:-}}" ] || printf '%s' "$R_MIGRATED" > {BROKEN}
 printf '# Plan review\\n\\n**Verdict:** %s\\n\\n## Oracle changes\\n%s\\n' \\
   "$R_VERDICT" "${{R_CHANGES:-}}" > {PLAN_VERDICT}
-"""
+add_list "$R_VERDICT" {PLAN_VERDICT}
+""")
 
 
 def _spec(sid: str, status: str, depends: str, lists: str = "") -> str:

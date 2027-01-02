@@ -5,7 +5,7 @@
 #   use = ["fuzz"]                      # on top of the base ones
 #   off = ["lint"]                      # a base one it does without
 #   [checks.not_applicable]
-#   "stability.timeouts" = "no network calls"
+#   "stability.timeouts" = "waits for nothing outside the process"
 #
 # One table per check; its text is a section of codex/checks/<file>.md. Read by
 # lib/_checks.py, which refuses an unknown key. Required: summary, globs, gates and size.
@@ -24,7 +24,163 @@
 #   size = 5120                         # bytes of its .md (the same in all that share it)
 #   formerly = ["resilience"]           # names it had before: a project that still uses one
 #                                       # is told the new name
-#   [stability.points]                  # its points, each with the kind of project it is for
-#   timeouts = "makes network calls: API, worker, scraper"
+#   [stability.points]                  # its points, each with a trait visible in project code
+#   timeouts = "waits for something outside: network, process, device, database"
 #
-# No checks yet.
+[unit]
+summary = "Unit tests prove changed behavior and its input limits and errors"
+file = "tests-base"
+base = true
+globs = ["**"]
+gates = ["code"]
+size = 5133
+[unit.points]
+behaviour = "any project with executable logic"
+edges = "handles variable input or operations that can fail"
+
+[functional]
+summary = "Test each new behavior through the entry its user calls"
+file = "tests-base"
+base = true
+globs = ["**"]
+gates = ["plan", "code"]
+size = 5133
+[functional.points]
+entry = "has callable behavior with observable results"
+
+[component]
+summary = "Interface tests cover visible states and user interactions"
+file = "tests-base"
+base = true
+globs = ["**/*.tsx", "**/*.jsx", "**/*.ts", "**/*.js", "**/*.mjs", "**/*.vue", "**/*.svelte", "**/*.html", "**/*.astro"]
+gates = ["code"]
+size = 5133
+[component.points]
+states = "renders an interface with loading, empty, error, or disabled states"
+interaction = "renders an interface with actions a user can take"
+
+[integration]
+summary = "Boundary tests reflect real database, file, queue, or HTTP failures"
+file = "tests-base"
+base = true
+globs = ["**"]
+gates = ["code", "task-close"]
+size = 5133
+[integration.points]
+boundary = "uses a database, file system, queue, or HTTP boundary"
+
+[acceptance]
+summary = "Each acceptance criterion has an observable, falsifiable result"
+file = "tests-base"
+base = true
+globs = ["**"]
+gates = ["plan", "code"]
+size = 5133
+[acceptance.points]
+criteria = "every subtask has acceptance criteria with observable results"
+
+[regression]
+summary = "Bug fixes fail on the old bug and preserve existing caller contracts"
+file = "tests-base"
+base = true
+globs = ["**"]
+gates = ["code", "task-close"]
+size = 5133
+[regression.points]
+bug = "any project"
+contract = "has public entries with existing callers"
+
+[smoke]
+summary = "Real startup and wiring reach newly registered behavior"
+file = "tests-base"
+base = true
+globs = ["**"]
+gates = ["code", "task-close"]
+size = 5133
+[smoke.points]
+start = "has routes, commands, exports, or adapters"
+
+[coverage]
+summary = "Tests enter each changed decision branch with a distinct result"
+file = "tests-base"
+base = true
+globs = ["**"]
+gates = ["code"]
+size = 5133
+[coverage.points]
+branches = "has executable decisions with distinct outcomes"
+
+[static-analysis]
+summary = "Changed type assumptions and control flow must match reachable values"
+file = "static"
+base = true
+globs = ["**"]
+gates = ["code"]
+size = 2569
+[static-analysis.points]
+types = "uses types, casts, narrowing, or nullable values in executable code"
+flow = "has executable control flow"
+
+[lint]
+summary = "New suppressions stay narrow and written project conventions hold"
+file = "static"
+base = true
+globs = ["**"]
+gates = ["code"]
+size = 2569
+[lint.points]
+suppressions = "uses lint or type rules that can be suppressed"
+conventions = "has written code conventions"
+
+[penetration]
+summary = "Read changed code for concrete injection, access, destination, decoding, and disclosure failures"
+file = "security"
+base = true
+globs = ["**"]
+gates = ["code", "security"]
+size = 4649
+[penetration.points]
+injection = "builds SQL, shell, template, HTML, path, regex, or log syntax from input"
+access = "has actions protected by caller identity or object permissions"
+destinations = "accepts caller-influenced addresses, paths, or redirects"
+decoding = "decodes structured data, archives, XML, or uploads"
+exposure = "emits logs, errors, or responses containing data"
+
+[threat-model]
+summary = "Identify changed trust boundaries and concrete abuse of user actions"
+file = "security"
+base = true
+globs = ["**"]
+gates = ["task", "plan", "code", "security"]
+size = 4649
+[threat-model.points]
+entries = "accepts outside data through requests, arguments, files, messages, or services"
+abuse = "has repeatable or ordered user actions with limits or state changes"
+
+[config]
+summary = "Changed configuration keeps secrets out, safe defaults, and early validation"
+file = "security"
+base = true
+globs = ["**"]
+gates = ["code"]
+size = 4649
+[config.points]
+secrets = "uses credentials or tokens"
+defaults = "has security-relevant configurable defaults"
+validation = "has required configuration inputs"
+
+[stability]
+summary = "Changed failure, wait, concurrency, resource, and shutdown paths stay predictable"
+base = true
+globs = ["**"]
+gates = ["plan", "code", "security"]
+size = 3677
+[stability.points]
+errors = "has operations that can fail"
+timeouts = "waits for something outside: network, process, device, database"
+retries = "retries operations"
+concurrency = "has shared state or asynchronous operations"
+resources = "owns resources or accepts externally chosen sizes or unbounded growth"
+partial = "makes multi-step persistent changes"
+exit = "has commands"
+interruption = "has operations interruptible by signals, cancellation, or screen closure"

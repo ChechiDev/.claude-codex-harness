@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 
 import pytest
+from conftest import review_text
 from i0_cycle import FAKE_CODEX, fake_tools, gate, git, hook, stack_step
 from i0_projects import Installed, install_project
 
@@ -109,7 +110,7 @@ def _write(project: Installed, rel: str, text: str) -> None:
 
 
 def _verdict(project: Installed, name: str, verdict: str) -> None:
-    _write(project, f"progress/{name}", f"# Review\n\n**Verdict:** {verdict}\n")
+    _write(project, f"progress/{name}", review_text(verdict))
 
 
 def _seal(project: Installed, *what: str) -> None:
@@ -150,7 +151,7 @@ def _phase_01_done(project: Installed) -> None:
     )
     for name, verdict in (("task_close_1.1.md", "TASK_CLOSE_APPROVED"),
                           ("phase_close_01.md", "PHASE_CLOSE_APPROVED")):  # fmt: skip
-        _write(project, f"progress/{name}", f"# Review\n\n**Verdict:** {verdict}\n{matrix}")
+        _write(project, f"progress/{name}", review_text(verdict, matrix))
 
 
 def _no_open_prs(gh: Path) -> None:

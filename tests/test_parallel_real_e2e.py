@@ -16,6 +16,7 @@ from pathlib import Path
 
 import _parallel_ledger as ledger
 import pytest
+from conftest import with_short_list
 from i0_cycle import PLAN_MD, stack_step
 from i0_projects import Installed, install_project
 from test_parallel_publish_e2e import GH
@@ -76,13 +77,13 @@ class Task:
 
 FIRST, SECOND = Task("1.1", "greet"), Task("1.3", "part")
 
-CODEX = r"""#!/usr/bin/env bash
+CODEX = with_short_list(r"""#!/usr/bin/env bash
 prompt="$(cat)"
 phase="$(printf '%s\n' "$prompt" | sed -n 's/^Phase: //p' | head -1)"
 id="$(printf '%s\n' "$prompt" | sed -n 's/^Feature: id=\([^ ]*\).*/\1/p' | head -1)"
 printf '%s\n' "$phase $id" >> "$FAKE/codex.log"
 printf '%s\n' "$prompt" > "$FAKE/prompt.$phase.$id"
-verdict() { printf '# Review\n\n**Verdict:** %s\n' "$2" > "$1"; }
+verdict() { printf '# Review\n\n**Verdict:** %s\n' "$2" > "$1"; add_list "$2" "$1"; }
 case "$phase" in
   stack)   verdict progress/stack_review.md STACK_APPROVED ;;
   roadmap) verdict progress/roadmap_review.md ROADMAP_APPROVED ;;
@@ -116,7 +117,7 @@ case "$phase" in
         "tests/acceptance/test_$id.1.py::test_ac1"
     } > "progress/task_close_$id.md" ;;
 esac
-"""
+""")
 
 HERDR = r"""#!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FAKE/herdr.log"
